@@ -154,88 +154,36 @@ impl MdlMesh {
             return Err(MdlError::InvalidMagic);
         }
 
+        let mdlv_version = magic
+            .strip_prefix("MDLV")
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(MdlError::InvalidMagic)?;
+
         // 3 header u32s
-        let _h0 = cur.read_u32()?;
+        let h0 = cur.read_u32()?;
         let _h1 = cur.read_u32()?;
         let _h2 = cur.read_u32()?;
 
         let material = cur.read_cstr()?;
 
-        // 7 u32 metadata fields
-        for _ in 0..7 {
-            let _ = cur.read_u32()?;
-        }
+        let vertex_format = if mdlv_version <= 14 {
+            let _submesh_flags = cur.read_u32()?;
+            h0
+        } else if mdlv_version <= 16 {
+            let _submesh_flags = cur.read_u32()?;
+            cur.read_u32()?
+        } else {
+            // MDLV0017..MDLV0023: submesh_flags + 6-float AABB (7 u32s)
+            for _ in 0..7 {
+                let _ = cur.read_u32()?;
+            }
+            cur.read_u32()?
+        };
 
-        let vertex_format = cur.read_u32()?;
         let vertex_byte_len = cur.read_u32()? as usize;
         let vb_bytes = cur.read_bytes(vertex_byte_len)?;
 
-        let vertices = if vertex_format == 0x0180_000f || vertex_byte_len.is_multiple_of(80) {
-            if !vertex_byte_len.is_multiple_of(80) {
-                return Err(MdlError::UnsupportedVertexFormat(
-                    vertex_format,
-                    vertex_byte_len,
-                ));
-            }
-            let count = vertex_byte_len / 80;
-            let mut verts = Vec::with_capacity(count);
-            for i in 0..count {
-                let base = i * 80;
-                let pos = [
-                    read_f32_le(vb_bytes, base),
-                    read_f32_le(vb_bytes, base + 4),
-                    read_f32_le(vb_bytes, base + 8),
-                ];
-                let bone_indices = [
-                    read_u32_le(vb_bytes, base + 40),
-                    read_u32_le(vb_bytes, base + 44),
-                    read_u32_le(vb_bytes, base + 48),
-                    read_u32_le(vb_bytes, base + 52),
-                ];
-                let bone_weights = [
-                    read_f32_le(vb_bytes, base + 56),
-                    read_f32_le(vb_bytes, base + 60),
-                    read_f32_le(vb_bytes, base + 64),
-                    read_f32_le(vb_bytes, base + 68),
-                ];
-                let uv = [
-                    read_f32_le(vb_bytes, base + 72),
-                    read_f32_le(vb_bytes, base + 76),
-                ];
-                verts.push(MdlVertex {
-                    pos,
-                    bone_indices,
-                    bone_weights,
-                    uv,
-                });
-            }
-            verts
-        } else if vertex_byte_len.is_multiple_of(20) {
-            let count = vertex_byte_len / 20;
-            let mut verts = Vec::with_capacity(count);
-            for i in 0..count {
-                let base = i * 20;
-                verts.push(MdlVertex {
-                    pos: [
-                        read_f32_le(vb_bytes, base),
-                        read_f32_le(vb_bytes, base + 4),
-                        read_f32_le(vb_bytes, base + 8),
-                    ],
-                    bone_indices: [0; 4],
-                    bone_weights: [0.0; 4],
-                    uv: [
-                        read_f32_le(vb_bytes, base + 12),
-                        read_f32_le(vb_bytes, base + 16),
-                    ],
-                });
-            }
-            verts
-        } else {
-            return Err(MdlError::UnsupportedVertexFormat(
-                vertex_format,
-                vertex_byte_len,
-            ));
-        };
+        let vertices = decode_vertices(vertex_format, vb_bytes)?;
 
         let index_byte_len = cur.read_u32()? as usize;
         if !index_byte_len.is_multiple_of(2) {
@@ -839,6 +787,88 @@ fn mat4_invert(m: &[f32; 16]) -> Option<[f32; 16]> {
     Some(inv)
 }
 
+fn decode_skinned_vertices(
+    vb_bytes: &[u8],
+    stride: usize,
+    bi_off: usize,
+    bw_off: usize,
+    uv_off: usize,
+) -> Vec<MdlVertex> {
+    let count = vb_bytes.len() / stride;
+    let mut verts = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = i * stride;
+        verts.push(MdlVertex {
+            pos: [
+                read_f32_le(vb_bytes, base),
+                read_f32_le(vb_bytes, base + 4),
+                read_f32_le(vb_bytes, base + 8),
+            ],
+            bone_indices: [
+                read_u32_le(vb_bytes, base + bi_off),
+                read_u32_le(vb_bytes, base + bi_off + 4),
+                read_u32_le(vb_bytes, base + bi_off + 8),
+                read_u32_le(vb_bytes, base + bi_off + 12),
+            ],
+            bone_weights: [
+                read_f32_le(vb_bytes, base + bw_off),
+                read_f32_le(vb_bytes, base + bw_off + 4),
+                read_f32_le(vb_bytes, base + bw_off + 8),
+                read_f32_le(vb_bytes, base + bw_off + 12),
+            ],
+            uv: [
+                read_f32_le(vb_bytes, base + uv_off),
+                read_f32_le(vb_bytes, base + uv_off + 4),
+            ],
+        });
+    }
+    verts
+}
+
+fn decode_static_vertices(vb_bytes: &[u8], stride: usize, uv_off: usize) -> Vec<MdlVertex> {
+    let count = vb_bytes.len() / stride;
+    let mut verts = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = i * stride;
+        verts.push(MdlVertex {
+            pos: [
+                read_f32_le(vb_bytes, base),
+                read_f32_le(vb_bytes, base + 4),
+                read_f32_le(vb_bytes, base + 8),
+            ],
+            bone_indices: [0; 4],
+            bone_weights: [0.0; 4],
+            uv: [
+                read_f32_le(vb_bytes, base + uv_off),
+                read_f32_le(vb_bytes, base + uv_off + 4),
+            ],
+        });
+    }
+    verts
+}
+
+fn decode_vertices(vertex_format: u32, vb_bytes: &[u8]) -> Result<Vec<MdlVertex>, MdlError> {
+    let len = vb_bytes.len();
+    match vertex_format {
+        0x0180_000f if len.is_multiple_of(80) => {
+            Ok(decode_skinned_vertices(vb_bytes, 80, 40, 56, 72))
+        }
+        0x0180_0009 if len.is_multiple_of(52) => {
+            Ok(decode_skinned_vertices(vb_bytes, 52, 12, 28, 44))
+        }
+        0x0000_000f if len.is_multiple_of(48) => Ok(decode_static_vertices(vb_bytes, 48, 40)),
+        0x0000_0009 if len.is_multiple_of(20) => Ok(decode_static_vertices(vb_bytes, 20, 12)),
+        0x0180_000f | 0x0180_0009 | 0x0000_000f | 0x0000_0009 => {
+            Err(MdlError::UnsupportedVertexFormat(vertex_format, len))
+        }
+        _ if len.is_multiple_of(80) => Ok(decode_skinned_vertices(vb_bytes, 80, 40, 56, 72)),
+        _ if len.is_multiple_of(52) => Ok(decode_skinned_vertices(vb_bytes, 52, 12, 28, 44)),
+        _ if len.is_multiple_of(48) => Ok(decode_static_vertices(vb_bytes, 48, 40)),
+        _ if len.is_multiple_of(20) => Ok(decode_static_vertices(vb_bytes, 20, 12)),
+        _ => Err(MdlError::UnsupportedVertexFormat(vertex_format, len)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,5 +1070,68 @@ mod tests {
         bad_tracks[num_tracks_off..num_tracks_off + 4]
             .copy_from_slice(&0x1000_0000u32.to_le_bytes());
         assert!(MdlMesh::from_bytes(&bad_tracks).is_err());
+    }
+
+    #[test]
+    fn parses_legacy_mdlv13_mdlv16_and_static_mdlv23() {
+        // MDLV0013 with 52-byte skinned vertex format (0x0180_0009)
+        let mut v13 = Vec::new();
+        v13.extend_from_slice(b"MDLV0013\0");
+        v13.extend_from_slice(&0x0180_0009u32.to_le_bytes()); // h0 = vertex_format
+        v13.extend_from_slice(&1u32.to_le_bytes());
+        v13.extend_from_slice(&1u32.to_le_bytes());
+        v13.extend_from_slice(b"materials/v13.json\0");
+        v13.extend_from_slice(&0u32.to_le_bytes()); // 1 u32 submesh_flags
+        v13.extend_from_slice(&52u32.to_le_bytes()); // 1 vertex
+        let mut vert52 = [0u8; 52];
+        vert52[0..4].copy_from_slice(&3.5f32.to_le_bytes());
+        vert52[28..32].copy_from_slice(&1.0f32.to_le_bytes());
+        vert52[44..48].copy_from_slice(&0.5f32.to_le_bytes());
+        v13.extend_from_slice(&vert52);
+        v13.extend_from_slice(&0u32.to_le_bytes()); // 0 indices
+        let m13 = MdlMesh::from_bytes(&v13).expect("parse MDLV0013");
+        assert_eq!(m13.vertex_format, 0x0180_0009);
+        assert_eq!(m13.vertices.len(), 1);
+        assert!((m13.vertices[0].pos[0] - 3.5).abs() < 1e-6);
+        assert!((m13.vertices[0].uv[0] - 0.5).abs() < 1e-6);
+
+        // MDLV0016 with 52-byte skinned vertex format (0x0180_0009)
+        let mut v16 = Vec::new();
+        v16.extend_from_slice(b"MDLV0016\0");
+        v16.extend_from_slice(&0x0180_0009u32.to_le_bytes());
+        v16.extend_from_slice(&1u32.to_le_bytes());
+        v16.extend_from_slice(&1u32.to_le_bytes());
+        v16.extend_from_slice(b"materials/v16.json\0");
+        v16.extend_from_slice(&0u32.to_le_bytes()); // 1 u32 submesh_flags
+        v16.extend_from_slice(&0x0180_0009u32.to_le_bytes()); // explicit vertex_format
+        v16.extend_from_slice(&52u32.to_le_bytes());
+        v16.extend_from_slice(&vert52);
+        v16.extend_from_slice(&0u32.to_le_bytes());
+        let m16 = MdlMesh::from_bytes(&v16).expect("parse MDLV0016");
+        assert_eq!(m16.vertex_format, 0x0180_0009);
+        assert_eq!(m16.vertices.len(), 1);
+
+        // MDLV0023 with 48-byte static mesh vertex format (0x0000_000f)
+        let mut v23 = Vec::new();
+        v23.extend_from_slice(b"MDLV0023\0");
+        v23.extend_from_slice(&0x0000_000fu32.to_le_bytes());
+        v23.extend_from_slice(&1u32.to_le_bytes());
+        v23.extend_from_slice(&1u32.to_le_bytes());
+        v23.extend_from_slice(b"materials/static.json\0");
+        for _ in 0..7 {
+            v23.extend_from_slice(&0u32.to_le_bytes());
+        }
+        v23.extend_from_slice(&0x0000_000fu32.to_le_bytes());
+        v23.extend_from_slice(&48u32.to_le_bytes());
+        let mut vert48 = [0u8; 48];
+        vert48[0..4].copy_from_slice(&7.25f32.to_le_bytes());
+        vert48[40..44].copy_from_slice(&0.75f32.to_le_bytes());
+        v23.extend_from_slice(&vert48);
+        v23.extend_from_slice(&0u32.to_le_bytes());
+        let m23 = MdlMesh::from_bytes(&v23).expect("parse static MDLV0023");
+        assert_eq!(m23.vertex_format, 0x0000_000f);
+        assert_eq!(m23.vertices.len(), 1);
+        assert!((m23.vertices[0].pos[0] - 7.25).abs() < 1e-6);
+        assert!((m23.vertices[0].uv[0] - 0.75).abs() < 1e-6);
     }
 }
