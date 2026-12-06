@@ -1,0 +1,72 @@
+pub mod gpu;
+pub mod procedural;
+pub mod scene;
+pub mod surface;
+pub mod video;
+
+pub use gpu::GpuContext;
+pub use procedural::ProceduralWallpaper;
+pub use scene::SceneWallpaper;
+pub use surface::OutputGpuSurface;
+pub use video::{SharedVideoPool, VideoWallpaper};
+
+use anyhow::Result;
+use std::time::Duration;
+use vitrail_proto::WallpaperSpec;
+
+/// Video presentation path:
+/// - `WgpuBaseline`: guaranteed cross-GPU path rendering planar NV12/I420 via minimal `wgpu` YUV shader.
+/// - `DirectDmaBuf`: progressive zero-3D Wayland fast-path that falls back automatically to `WgpuBaseline`
+///   whenever DRM format modifiers or driver capabilities do not match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPresentationPath {
+    WgpuBaseline,
+    DirectDmaBuf,
+}
+
+/// Unified renderer interface implemented by procedural shaders (M1),
+/// video wallpapers (M2), 2D/3D scenes (M3), and external Web helpers (M6).
+pub trait WallpaperInstance: Send {
+    fn needs_audio_spectrum(&self) -> bool {
+        false
+    }
+
+    fn needs_pointer(&self) -> bool;
+
+    fn apply_spec(&mut self, spec: &WallpaperSpec);
+
+    fn set_paused(&mut self, _paused: bool) {}
+
+    /// Returns `true` when this instance has new visual content to submit to the GPU.
+    /// Procedural wallpapers always return `true` (animating at monitor VSync);
+    /// video wallpapers return `true` only when a new decoded PTS frame arrives or
+    /// parameters/surface size changed, avoiding redundant 180 Hz passes for 30/60 FPS videos.
+    fn poll_frame_ready(&mut self, _dt: Duration) -> bool {
+        true
+    }
+
+    /// Suggested wakeup delay for `calloop` when `poll_frame_ready` returned `false`.
+    fn next_wakeup_delay(&self) -> Option<Duration> {
+        None
+    }
+
+    fn video_backend_name(&self) -> Option<String> {
+        None
+    }
+
+    fn presentation_path_name(&self) -> &'static str {
+        "wgpu-procedural"
+    }
+
+    fn update(&mut self, dt: Duration, target_pointer: [f32; 2]);
+
+    fn render(
+        &mut self,
+        gpu: &GpuContext,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        physical_size: [u32; 2],
+    ) -> Result<()>;
+
+    fn release_gpu_resources(&mut self);
+}

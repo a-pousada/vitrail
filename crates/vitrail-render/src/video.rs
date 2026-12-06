@@ -1,0 +1,1574 @@
+use crate::{GpuContext, WallpaperInstance};
+use anyhow::{Context, Result};
+use bytemuck::{Pod, Zeroable};
+use ffmpeg_the_third as ffmpeg;
+use ffmpeg_the_third::ffi;
+use ffmpeg_the_third::format::Pixel;
+use ffmpeg_the_third::media::Type;
+use ffmpeg_the_third::software::{resampling, scaling};
+use ffmpeg_the_third::util::color::{Range as ColorRange, Space as ColorSpace};
+use libpulse_binding::sample::{Format as PulseFormat, Spec as PulseSpec};
+use libpulse_binding::stream::Direction as PulseDirection;
+use libpulse_simple_binding::Simple as PulseSimple;
+use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+use vitrail_proto::{VideoFitMode, WallpaperSpec};
+
+pub const VIDEO_YUV_WGSL: &str = include_str!("shaders/video_yuv.wgsl");
+
+static FFMPEG_INIT: OnceLock<()> = OnceLock::new();
+
+fn ensure_ffmpeg_initialized() {
+    FFMPEG_INIT.get_or_init(|| {
+        if let Err(err) = ffmpeg::init() {
+            warn!(%err, "ffmpeg::init reported an error");
+        }
+        unsafe {
+            ffi::av_log_set_level(ffi::AV_LOG_ERROR);
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvColorMatrix {
+    Bt709,
+    Bt601,
+}
+
+impl YuvColorMatrix {
+    fn shader_id(self) -> u32 {
+        match self {
+            Self::Bt709 => 0,
+            Self::Bt601 => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum YuvPlanes {
+    Nv12 { y: Vec<u8>, uv: Vec<u8> },
+    I420 { y: Vec<u8>, u: Vec<u8>, v: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedYuvFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub planes: YuvPlanes,
+    pub color_matrix: YuvColorMatrix,
+    pub full_range: bool,
+}
+
+impl DecodedYuvFrame {
+    pub fn chroma_dimensions(&self) -> (u32, u32) {
+        chroma_dims(self.width, self.height)
+    }
+}
+
+pub fn chroma_dims(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(2).max(1), height.div_ceil(2).max(1))
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct VideoUniforms {
+    pub surface_size: [f32; 2],
+    pub video_size: [f32; 2],
+    pub fit_mode: u32,
+    pub yuv_mode: u32,
+    pub color_matrix: u32,
+    pub full_range: u32,
+    pub target_is_srgb: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VideoStreamKey {
+    canonical_path: PathBuf,
+}
+
+struct WorkerSharedState {
+    latest_frame: Mutex<Option<Arc<DecodedYuvFrame>>>,
+    frame_seq: AtomicU64,
+    backend_name: Mutex<String>,
+    frame_interval_us: AtomicU64,
+    control: Mutex<WorkerControl>,
+    control_cvar: Condvar,
+    stop: AtomicBool,
+    active_consumers: AtomicU32,
+    paused_consumers: AtomicU32,
+}
+
+#[derive(Debug, Clone)]
+struct WorkerControl {
+    speed: f32,
+    muted: bool,
+    volume: f32,
+}
+
+impl WorkerSharedState {
+    fn is_effectively_paused(&self) -> bool {
+        let active = self.active_consumers.load(Ordering::Acquire);
+        let paused = self.paused_consumers.load(Ordering::Acquire);
+        active == 0 || paused >= active
+    }
+}
+
+/// Shared hardware/software FFmpeg stream deduplicated across monitors playing the same file.
+pub struct SharedVideoStream {
+    shared: Arc<WorkerSharedState>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SharedVideoStream {
+    fn spawn(path: PathBuf, speed: f32, muted: bool, volume: f32) -> Self {
+        ensure_ffmpeg_initialized();
+        let shared = Arc::new(WorkerSharedState {
+            latest_frame: Mutex::new(None),
+            frame_seq: AtomicU64::new(0),
+            backend_name: Mutex::new("initializing".to_string()),
+            frame_interval_us: AtomicU64::new(33_333),
+            control: Mutex::new(WorkerControl {
+                speed: speed.clamp(0.1, 4.0),
+                muted,
+                volume: volume.clamp(0.0, 1.0),
+            }),
+            control_cvar: Condvar::new(),
+            stop: AtomicBool::new(false),
+            active_consumers: AtomicU32::new(0),
+            paused_consumers: AtomicU32::new(0),
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("vitrail-video-dec".to_string())
+            .spawn(move || {
+                run_video_worker(&path, &thread_shared);
+            })
+            .expect("spawn vitrail-video-dec thread");
+
+        Self {
+            shared,
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub fn update_controls(&self, speed: f32, muted: bool, volume: f32) {
+        let mut ctrl = self.shared.control.lock();
+        ctrl.speed = speed.clamp(0.1, 4.0);
+        ctrl.muted = muted;
+        ctrl.volume = volume.clamp(0.0, 1.0);
+        self.shared.control_cvar.notify_all();
+    }
+
+    pub fn latest_frame(&self) -> Option<Arc<DecodedYuvFrame>> {
+        self.shared.latest_frame.lock().clone()
+    }
+
+    pub fn frame_seq(&self) -> u64 {
+        self.shared.frame_seq.load(Ordering::Acquire)
+    }
+
+    pub fn backend_name(&self) -> String {
+        self.shared.backend_name.lock().clone()
+    }
+
+    pub fn frame_interval(&self) -> Duration {
+        let us = self
+            .shared
+            .frame_interval_us
+            .load(Ordering::Relaxed)
+            .clamp(4_000, 100_000);
+        Duration::from_micros(us)
+    }
+}
+
+impl Drop for SharedVideoStream {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _lock = self.shared.control.lock();
+            self.shared.control_cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct SharedVideoPool {
+    streams: Arc<Mutex<HashMap<VideoStreamKey, Weak<SharedVideoStream>>>>,
+}
+
+impl SharedVideoPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn acquire(
+        &self,
+        path: &Path,
+        speed: f32,
+        muted: bool,
+        volume: f32,
+    ) -> Arc<SharedVideoStream> {
+        let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key = VideoStreamKey {
+            canonical_path: canonical_path.clone(),
+        };
+        let mut map = self.streams.lock();
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing.update_controls(speed, muted, volume);
+            return existing;
+        }
+        let created = Arc::new(SharedVideoStream::spawn(
+            canonical_path,
+            speed,
+            muted,
+            volume,
+        ));
+        map.insert(key, Arc::downgrade(&created));
+        created
+    }
+}
+
+/// Non-blocking demand-driven PulseAudio/PipeWire-Pulse sink thread.
+/// Created only while unmuted and active; dropped immediately on mute/pause so PipeWire
+/// releases the audio node and allows power saving.
+struct DemandAudioSink {
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DemandAudioSink {
+    fn new() -> Self {
+        Self {
+            tx: None,
+            thread: None,
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.tx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(10);
+        let handle = std::thread::Builder::new()
+            .name("vitrail-video-audio".to_string())
+            .spawn(move || {
+                let spec = PulseSpec {
+                    format: PulseFormat::F32le,
+                    channels: 2,
+                    rate: 48_000,
+                };
+                let Ok(simple) = PulseSimple::new(
+                    None,
+                    "Vitrail",
+                    PulseDirection::Playback,
+                    None,
+                    "Wallpaper Audio",
+                    &spec,
+                    None,
+                    None,
+                ) else {
+                    debug!("PipeWire/PulseAudio unavailable; video audio disabled");
+                    return;
+                };
+                for chunk in rx {
+                    if simple.write(&chunk).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        if handle.is_some() {
+            self.tx = Some(tx);
+            self.thread = handle;
+        }
+    }
+
+    fn push_pcm(&mut self, bytes: Vec<u8>) {
+        self.ensure_started();
+        if let Some(tx) = &self.tx {
+            // Never block the video decoder if audio lags or daemon audio is suspended.
+            let _ = tx.try_send(bytes);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DemandAudioSink {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+unsafe extern "C" fn select_hw_pix_fmt(
+    ctx: *mut ffi::AVCodecContext,
+    mut pix_fmts: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    unsafe {
+        let target_ptr = (*ctx).opaque as *const ffi::AVPixelFormat;
+        if target_ptr.is_null() || pix_fmts.is_null() {
+            return ffi::AVPixelFormat::NONE;
+        }
+        let target = *target_ptr;
+        let first = *pix_fmts;
+        while *pix_fmts != ffi::AVPixelFormat::NONE {
+            if *pix_fmts == target {
+                return target;
+            }
+            pix_fmts = pix_fmts.add(1);
+        }
+        first
+    }
+}
+
+struct OpenedVideoDecoder {
+    decoder: ffmpeg::decoder::Video,
+    hw_pix_fmt: Option<ffi::AVPixelFormat>,
+    backend_name: &'static str,
+    // Kept alive as long as `decoder` exists because `AVCodecContext.opaque` points here.
+    _opaque_pix_fmt: Option<Box<ffi::AVPixelFormat>>,
+}
+
+fn try_attach_hw_device(
+    codec: ffmpeg::Codec,
+    raw_ctx: *mut ffi::AVCodecContext,
+) -> Option<(ffi::AVPixelFormat, &'static str, Box<ffi::AVPixelFormat>)> {
+    let candidates = [
+        (ffi::AVHWDeviceType::VULKAN, "vulkan"),
+        (ffi::AVHWDeviceType::CUDA, "cuda"),
+        (ffi::AVHWDeviceType::VAAPI, "vaapi"),
+    ];
+
+    for (dev_type, name) in candidates {
+        let mut matched_pix_fmt = None;
+        let mut idx = 0i32;
+        loop {
+            let cfg = unsafe { ffi::avcodec_get_hw_config(codec.as_ptr(), idx) };
+            if cfg.is_null() {
+                break;
+            }
+            let cfg_ref = unsafe { &*cfg };
+            let uses_device_ctx =
+                (cfg_ref.methods & (ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX.0 as i32)) != 0;
+            if uses_device_ctx && cfg_ref.device_type == dev_type {
+                matched_pix_fmt = Some(cfg_ref.pix_fmt);
+                break;
+            }
+            idx += 1;
+        }
+
+        let Some(pix_fmt) = matched_pix_fmt else {
+            continue;
+        };
+
+        let mut hw_device_ctx: *mut ffi::AVBufferRef = std::ptr::null_mut();
+        let ret = unsafe {
+            ffi::av_hwdevice_ctx_create(
+                &mut hw_device_ctx,
+                dev_type,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret < 0 || hw_device_ctx.is_null() {
+            debug!(
+                backend = name,
+                ret, "HW device init unavailable; trying next"
+            );
+            continue;
+        }
+
+        let mut boxed_fmt = Box::new(pix_fmt);
+        unsafe {
+            (*raw_ctx).hw_device_ctx = ffi::av_buffer_ref(hw_device_ctx);
+            ffi::av_buffer_unref(&mut hw_device_ctx);
+            (*raw_ctx).opaque = (&mut *boxed_fmt as *mut ffi::AVPixelFormat).cast();
+            (*raw_ctx).get_format = Some(select_hw_pix_fmt);
+        }
+
+        return Some((pix_fmt, name, boxed_fmt));
+    }
+
+    None
+}
+
+fn open_video_decoder(stream: &ffmpeg::Stream<'_>, allow_hw: bool) -> Result<OpenedVideoDecoder> {
+    let params = stream.parameters();
+    let codec = ffmpeg::decoder::find(params.id())
+        .with_context(|| format!("finding FFmpeg video decoder for {:?}", params.id()))?;
+    let mut ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+    ctx.set_parameters(params)?;
+
+    let (hw_pix_fmt, backend_name, opaque_pix_fmt) = if allow_hw {
+        if let Some((fmt, name, boxed)) = try_attach_hw_device(codec, unsafe { ctx.as_mut_ptr() }) {
+            (Some(fmt), name, Some(boxed))
+        } else {
+            ctx.set_threading(ffmpeg::threading::Config {
+                kind: ffmpeg::threading::Type::Frame,
+                count: 2,
+            });
+            (None, "software", None)
+        }
+    } else {
+        ctx.set_threading(ffmpeg::threading::Config {
+            kind: ffmpeg::threading::Type::Frame,
+            count: 2,
+        });
+        (None, "software", None)
+    };
+
+    let decoder = ctx
+        .decoder()
+        .video()
+        .context("opening FFmpeg video decoder")?;
+    Ok(OpenedVideoDecoder {
+        decoder,
+        hw_pix_fmt,
+        backend_name,
+        _opaque_pix_fmt: opaque_pix_fmt,
+    })
+}
+
+fn detect_color_matrix(frame: &ffmpeg::frame::Video, height: u32) -> YuvColorMatrix {
+    match frame.color_space() {
+        ColorSpace::BT470BG | ColorSpace::SMPTE170M | ColorSpace::SMPTE240M => {
+            YuvColorMatrix::Bt601
+        }
+        ColorSpace::BT709 | ColorSpace::BT2020NCL | ColorSpace::BT2020CL => YuvColorMatrix::Bt709,
+        _ => {
+            if height >= 720 {
+                YuvColorMatrix::Bt709
+            } else {
+                YuvColorMatrix::Bt601
+            }
+        }
+    }
+}
+
+fn copy_plane_tight(src: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Vec<u8> {
+    let mut out = vec![0u8; row_bytes * rows];
+    for r in 0..rows {
+        let src_start = r * stride;
+        let dst_start = r * row_bytes;
+        if src_start + row_bytes <= src.len() {
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        }
+    }
+    out
+}
+
+/// Fast 10-bit P010LE -> 8-bit NV12 packing (takes high 8 bits of each 16-bit LE sample)
+/// so 10-bit hardware-decoded HEVC/AV1 streams run without `swscale` overhead.
+pub fn pack_p010le_plane_to_8bit(
+    src: &[u8],
+    stride: usize,
+    samples_per_row: usize,
+    rows: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; samples_per_row * rows];
+    for r in 0..rows {
+        let src_row = r * stride;
+        let dst_row = r * samples_per_row;
+        for c in 0..samples_per_row {
+            let hi_idx = src_row + c * 2 + 1;
+            if hi_idx < src.len() {
+                out[dst_row + c] = src[hi_idx];
+            }
+        }
+    }
+    out
+}
+
+fn extract_yuv_frame(
+    sw_frame: &ffmpeg::frame::Video,
+    seq: u64,
+    scaler_cache: &mut Option<(Pixel, u32, u32, scaling::Context)>,
+) -> Result<DecodedYuvFrame> {
+    let width = sw_frame.width().max(1);
+    let height = sw_frame.height().max(1);
+    let (cw, ch) = chroma_dims(width, height);
+    let fmt = sw_frame.format();
+    let color_matrix = detect_color_matrix(sw_frame, height);
+    let full_range = sw_frame.color_range() == ColorRange::JPEG
+        || matches!(fmt, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
+
+    let planes = match fmt {
+        Pixel::NV12 => {
+            let y = copy_plane_tight(
+                sw_frame.data(0),
+                sw_frame.stride(0),
+                width as usize,
+                height as usize,
+            );
+            let uv = copy_plane_tight(
+                sw_frame.data(1),
+                sw_frame.stride(1),
+                (cw as usize) * 2,
+                ch as usize,
+            );
+            YuvPlanes::Nv12 { y, uv }
+        }
+        Pixel::YUV420P | Pixel::YUVJ420P => {
+            let y = copy_plane_tight(
+                sw_frame.data(0),
+                sw_frame.stride(0),
+                width as usize,
+                height as usize,
+            );
+            let u = copy_plane_tight(
+                sw_frame.data(1),
+                sw_frame.stride(1),
+                cw as usize,
+                ch as usize,
+            );
+            let v = copy_plane_tight(
+                sw_frame.data(2),
+                sw_frame.stride(2),
+                cw as usize,
+                ch as usize,
+            );
+            YuvPlanes::I420 { y, u, v }
+        }
+        Pixel::P010LE => {
+            let y = pack_p010le_plane_to_8bit(
+                sw_frame.data(0),
+                sw_frame.stride(0),
+                width as usize,
+                height as usize,
+            );
+            let uv = pack_p010le_plane_to_8bit(
+                sw_frame.data(1),
+                sw_frame.stride(1),
+                (cw as usize) * 2,
+                ch as usize,
+            );
+            YuvPlanes::Nv12 { y, uv }
+        }
+        other => {
+            let need_new = match scaler_cache {
+                Some((f, w, h, _)) => *f != other || *w != width || *h != height,
+                None => true,
+            };
+            if need_new {
+                let sc = scaling::Context::get(
+                    other,
+                    width,
+                    height,
+                    Pixel::NV12,
+                    width,
+                    height,
+                    scaling::Flags::BILINEAR,
+                )
+                .with_context(|| format!("creating swscale converter from {other:?} to NV12"))?;
+                *scaler_cache = Some((other, width, height, sc));
+            }
+            let (_, _, _, scaler) = scaler_cache.as_mut().expect("scaler initialized");
+            let mut conv = ffmpeg::frame::Video::empty();
+            scaler.run(sw_frame, &mut conv)?;
+            let y = copy_plane_tight(
+                conv.data(0),
+                conv.stride(0),
+                width as usize,
+                height as usize,
+            );
+            let uv = copy_plane_tight(conv.data(1), conv.stride(1), (cw as usize) * 2, ch as usize);
+            YuvPlanes::Nv12 { y, uv }
+        }
+    };
+
+    Ok(DecodedYuvFrame {
+        seq,
+        width,
+        height,
+        planes,
+        color_matrix,
+        full_range,
+    })
+}
+
+fn run_video_worker(path: &Path, shared: &Arc<WorkerSharedState>) {
+    let mut allow_hw = true;
+
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        match run_video_session(path, shared, allow_hw) {
+            Ok(()) => return,
+            Err(VideoSessionOutcome::FallbackToSoftware(reason)) if allow_hw => {
+                warn!(path = %path.display(), %reason, "HW video decode failed on stream; falling back to software");
+                allow_hw = false;
+            }
+            Err(VideoSessionOutcome::FallbackToSoftware(reason))
+            | Err(VideoSessionOutcome::Fatal(reason)) => {
+                warn!(path = %path.display(), %reason, "video decoder stopped");
+                *shared.backend_name.lock() = "error".to_string();
+                return;
+            }
+        }
+    }
+}
+
+enum VideoSessionOutcome {
+    FallbackToSoftware(String),
+    Fatal(String),
+}
+
+fn run_video_session(
+    path: &Path,
+    shared: &Arc<WorkerSharedState>,
+    allow_hw: bool,
+) -> std::result::Result<(), VideoSessionOutcome> {
+    let mut ictx = ffmpeg::format::input(path)
+        .map_err(|e| VideoSessionOutcome::Fatal(format!("open input: {e}")))?;
+
+    let video_stream_idx = ictx
+        .streams()
+        .best(Type::Video)
+        .ok_or_else(|| VideoSessionOutcome::Fatal("no video stream found".to_string()))?
+        .index();
+
+    let audio_stream_idx = ictx.streams().best(Type::Audio).map(|s| s.index());
+
+    let (video_tb, avg_fps) = {
+        let stream = ictx.stream(video_stream_idx).unwrap();
+        let tb = stream.time_base();
+        let tb_f = (tb.numerator() as f64) / (tb.denominator().max(1) as f64);
+        let rate = stream.avg_frame_rate();
+        let fps = if rate.denominator() > 0 && rate.numerator() > 0 {
+            (rate.numerator() as f64 / rate.denominator() as f64).clamp(1.0, 240.0)
+        } else {
+            30.0
+        };
+        (tb_f, fps)
+    };
+
+    shared
+        .frame_interval_us
+        .store((1_000_000.0 / avg_fps).round() as u64, Ordering::Relaxed);
+
+    let mut video_dec = {
+        let stream = ictx.stream(video_stream_idx).unwrap();
+        open_video_decoder(&stream, allow_hw)
+            .map_err(|e| VideoSessionOutcome::Fatal(format!("open video decoder: {e}")))?
+    };
+
+    *shared.backend_name.lock() = video_dec.backend_name.to_string();
+    info!(
+        path = %path.display(),
+        backend = video_dec.backend_name,
+        fps = avg_fps,
+        has_audio = audio_stream_idx.is_some(),
+        "started Vitrail video stream"
+    );
+
+    let mut audio_dec: Option<ffmpeg::decoder::Audio> = audio_stream_idx.and_then(|idx| {
+        let stream = ictx.stream(idx)?;
+        let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
+        ctx.decoder().audio().ok()
+    });
+    let mut audio_resampler: Option<resampling::Context> = None;
+    let mut audio_sink = DemandAudioSink::new();
+
+    let mut raw_frame = ffmpeg::frame::Video::empty();
+    let mut sw_transfer_frame = ffmpeg::frame::Video::empty();
+    let mut audio_frame = ffmpeg::frame::Audio::empty();
+    let mut scaler_cache: Option<(Pixel, u32, u32, scaling::Context)> = None;
+
+    let mut decoded_any_frame = false;
+    let mut seq = shared.frame_seq.load(Ordering::Relaxed);
+    let mut first_pts_secs: Option<f64> = None;
+    let mut loop_anchor = Instant::now();
+    let mut last_pts_secs = 0.0_f64;
+
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        // Park cleanly at 0% CPU and close audio sink when paused.
+        if shared.is_effectively_paused() {
+            audio_sink.stop();
+            let mut ctrl = shared.control.lock();
+            while !shared.stop.load(Ordering::Acquire) && shared.is_effectively_paused() {
+                shared.control_cvar.wait(&mut ctrl);
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let speed = ctrl.speed.max(0.1) as f64;
+            loop_anchor =
+                Instant::now() - Duration::from_secs_f64((last_pts_secs / speed).max(0.0));
+        }
+
+        let mut packet = ffmpeg::Packet::empty();
+        let read_res = packet.read(&mut ictx);
+
+        let eof = match read_res {
+            Ok(()) => false,
+            Err(ffmpeg::Error::Eof) => true,
+            Err(err) => {
+                debug!(%err, "packet read error; restarting loop");
+                true
+            }
+        };
+
+        if eof {
+            let _ = video_dec.decoder.send_eof();
+            drain_video_frames(
+                &mut video_dec,
+                &mut raw_frame,
+                &mut sw_transfer_frame,
+                &mut scaler_cache,
+                shared,
+                video_tb,
+                avg_fps,
+                &mut first_pts_secs,
+                &mut loop_anchor,
+                &mut last_pts_secs,
+                &mut seq,
+                &mut decoded_any_frame,
+            )?;
+
+            // Seamless loop back to start without clearing last displayed frame.
+            let _ = ictx.seek(0, ..0);
+            video_dec.decoder.flush();
+            if let Some(ad) = &mut audio_dec {
+                ad.flush();
+            }
+            first_pts_secs = None;
+            last_pts_secs = 0.0;
+            loop_anchor = Instant::now();
+            continue;
+        }
+
+        let stream_index = packet.stream();
+        if stream_index == video_stream_idx {
+            if let Err(err) = video_dec.decoder.send_packet(&packet) {
+                if !decoded_any_frame && video_dec.hw_pix_fmt.is_some() {
+                    return Err(VideoSessionOutcome::FallbackToSoftware(format!(
+                        "HW send_packet failed: {err}"
+                    )));
+                }
+                debug!(%err, "skipping corrupt video packet");
+                continue;
+            }
+            drain_video_frames(
+                &mut video_dec,
+                &mut raw_frame,
+                &mut sw_transfer_frame,
+                &mut scaler_cache,
+                shared,
+                video_tb,
+                avg_fps,
+                &mut first_pts_secs,
+                &mut loop_anchor,
+                &mut last_pts_secs,
+                &mut seq,
+                &mut decoded_any_frame,
+            )?;
+        } else if Some(stream_index) == audio_stream_idx {
+            let (muted, volume) = {
+                let c = shared.control.lock();
+                (c.muted, c.volume)
+            };
+            if muted || volume <= 0.001 {
+                audio_sink.stop();
+                continue;
+            }
+            if let Some(ad) = &mut audio_dec
+                && ad.send_packet(&packet).is_ok()
+            {
+                while ad.receive_frame(&mut audio_frame).is_ok() {
+                    if audio_resampler.is_none() {
+                        audio_resampler = resampling::Context::get2(
+                            ad.format(),
+                            ad.ch_layout(),
+                            ad.rate(),
+                            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+                            ffmpeg::ChannelLayout::STEREO,
+                            48_000,
+                        )
+                        .ok();
+                    }
+                    if let Some(resampler) = &mut audio_resampler {
+                        let mut out_audio = ffmpeg::frame::Audio::empty();
+                        if resampler.run(&audio_frame, &mut out_audio).is_ok() {
+                            let sample_count = out_audio.samples() * 2;
+                            let raw_bytes = out_audio.data(0);
+                            let byte_len = (sample_count * 4).min(raw_bytes.len());
+                            if byte_len >= 4 {
+                                let mut scaled = Vec::with_capacity(byte_len);
+                                for chunk in raw_bytes[..byte_len].as_chunks::<4>().0 {
+                                    let s = f32::from_le_bytes(*chunk) * volume;
+                                    scaled.extend_from_slice(&s.clamp(-1.0, 1.0).to_le_bytes());
+                                }
+                                audio_sink.push_pcm(scaled);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_video_frames(
+    video_dec: &mut OpenedVideoDecoder,
+    raw_frame: &mut ffmpeg::frame::Video,
+    sw_transfer_frame: &mut ffmpeg::frame::Video,
+    scaler_cache: &mut Option<(Pixel, u32, u32, scaling::Context)>,
+    shared: &Arc<WorkerSharedState>,
+    video_tb: f64,
+    avg_fps: f64,
+    first_pts_secs: &mut Option<f64>,
+    loop_anchor: &mut Instant,
+    last_pts_secs: &mut f64,
+    seq: &mut u64,
+    decoded_any_frame: &mut bool,
+) -> std::result::Result<(), VideoSessionOutcome> {
+    loop {
+        match video_dec.decoder.receive_frame(raw_frame) {
+            Ok(()) => {
+                let frame_for_extract: &ffmpeg::frame::Video = if let Some(hw_fmt) =
+                    video_dec.hw_pix_fmt
+                    && unsafe { (*raw_frame.as_ptr()).format } == hw_fmt.0
+                {
+                    let ret = unsafe {
+                        ffi::av_frame_unref(sw_transfer_frame.as_mut_ptr());
+                        ffi::av_hwframe_transfer_data(
+                            sw_transfer_frame.as_mut_ptr(),
+                            raw_frame.as_ptr(),
+                            0,
+                        )
+                    };
+                    if ret < 0 {
+                        if !*decoded_any_frame {
+                            return Err(VideoSessionOutcome::FallbackToSoftware(format!(
+                                "av_hwframe_transfer_data failed ({ret})"
+                            )));
+                        }
+                        continue;
+                    }
+                    unsafe {
+                        let _ = ffi::av_frame_copy_props(
+                            sw_transfer_frame.as_mut_ptr(),
+                            raw_frame.as_ptr(),
+                        );
+                    }
+                    sw_transfer_frame
+                } else {
+                    raw_frame
+                };
+
+                let pts_secs = raw_frame
+                    .timestamp()
+                    .map(|ts| ts as f64 * video_tb)
+                    .unwrap_or(*last_pts_secs + (1.0 / avg_fps));
+
+                let base = *first_pts_secs.get_or_insert(pts_secs);
+                let rel_pts = (pts_secs - base).max(0.0);
+                *last_pts_secs = rel_pts;
+
+                let speed = shared.control.lock().speed.max(0.1) as f64;
+                let frame_interval_us = (1_000_000.0 / (avg_fps * speed)).round() as u64;
+                shared
+                    .frame_interval_us
+                    .store(frame_interval_us, Ordering::Relaxed);
+
+                let target_instant = *loop_anchor + Duration::from_secs_f64(rel_pts / speed);
+                let now = Instant::now();
+                if target_instant > now {
+                    let wait_dur = (target_instant - now).min(Duration::from_millis(250));
+                    let mut ctrl = shared.control.lock();
+                    if !shared.stop.load(Ordering::Acquire) && !shared.is_effectively_paused() {
+                        let _ = shared.control_cvar.wait_for(&mut ctrl, wait_dur);
+                    }
+                }
+                if shared.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+
+                *seq = seq.wrapping_add(1);
+                match extract_yuv_frame(frame_for_extract, *seq, scaler_cache) {
+                    Ok(decoded) => {
+                        *decoded_any_frame = true;
+                        *shared.latest_frame.lock() = Some(Arc::new(decoded));
+                        shared.frame_seq.store(*seq, Ordering::Release);
+                    }
+                    Err(err) => {
+                        if !*decoded_any_frame && video_dec.hw_pix_fmt.is_some() {
+                            return Err(VideoSessionOutcome::FallbackToSoftware(err.to_string()));
+                        }
+                        debug!(%err, "failed to extract YUV frame");
+                    }
+                }
+            }
+            Err(ffmpeg::Error::Other { errno })
+                if std::io::Error::from_raw_os_error(errno).kind()
+                    == std::io::ErrorKind::WouldBlock =>
+            {
+                break;
+            }
+            Err(ffmpeg::Error::Eof) => break,
+            Err(err) => {
+                if !*decoded_any_frame && video_dec.hw_pix_fmt.is_some() {
+                    return Err(VideoSessionOutcome::FallbackToSoftware(format!(
+                        "HW receive_frame failed: {err}"
+                    )));
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct VideoPipelineCache {
+    format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    uniform_buffer: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+}
+
+struct VideoTextureSet {
+    width: u32,
+    height: u32,
+    is_nv12: bool,
+    tex_y: wgpu::Texture,
+    tex_uv: wgpu::Texture,
+    tex_u: wgpu::Texture,
+    tex_v: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+pub struct VideoWallpaper {
+    pool: SharedVideoPool,
+    path: PathBuf,
+    fit: VideoFitMode,
+    speed: f32,
+    muted: bool,
+    volume: f32,
+    paused: bool,
+    stream: Arc<SharedVideoStream>,
+    uploaded_seq: u64,
+    dirty_params: bool,
+    last_surface_size: [u32; 2],
+    pipeline: Option<VideoPipelineCache>,
+    textures: Option<VideoTextureSet>,
+}
+
+impl VideoWallpaper {
+    pub fn from_spec(spec: &WallpaperSpec, pool: &SharedVideoPool) -> Result<Self> {
+        let WallpaperSpec::Video {
+            path,
+            fit,
+            speed,
+            muted,
+            volume,
+        } = spec
+        else {
+            anyhow::bail!("VideoWallpaper requires WallpaperSpec::Video");
+        };
+
+        let stream = pool.acquire(path, *speed, *muted, *volume);
+        stream
+            .shared
+            .active_consumers
+            .fetch_add(1, Ordering::AcqRel);
+        stream.shared.control_cvar.notify_all();
+
+        Ok(Self {
+            pool: pool.clone(),
+            path: path.clone(),
+            fit: *fit,
+            speed: *speed,
+            muted: *muted,
+            volume: *volume,
+            paused: false,
+            stream,
+            uploaded_seq: 0,
+            dirty_params: true,
+            last_surface_size: [0, 0],
+            pipeline: None,
+            textures: None,
+        })
+    }
+
+    fn ensure_pipeline(&mut self, gpu: &GpuContext, format: wgpu::TextureFormat) {
+        let needs_build = match &self.pipeline {
+            Some(p) => p.format != format,
+            None => true,
+        };
+        if !needs_build {
+            return;
+        }
+        self.textures = None;
+
+        let shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vitrail-video-yuv-shader"),
+                source: wgpu::ShaderSource::Wgsl(VIDEO_YUV_WGSL.into()),
+            });
+
+        let uniform_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vitrail-video-uniforms"),
+            size: std::mem::size_of::<VideoUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vitrail-video-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+
+        let bind_group_layout =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("vitrail-video-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        tex_entry(1),
+                        tex_entry(2),
+                        tex_entry(3),
+                        tex_entry(4),
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 5,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+
+        let pipeline_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vitrail-video-layout"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
+
+        let pipeline = gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vitrail-video-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        self.pipeline = Some(VideoPipelineCache {
+            format,
+            pipeline,
+            bind_group_layout,
+            uniform_buffer,
+            sampler,
+        });
+    }
+
+    fn ensure_textures(&mut self, gpu: &GpuContext, frame: &DecodedYuvFrame) {
+        let is_nv12 = matches!(frame.planes, YuvPlanes::Nv12 { .. });
+        let needs_new = match &self.textures {
+            Some(t) => t.width != frame.width || t.height != frame.height || t.is_nv12 != is_nv12,
+            None => true,
+        };
+        if !needs_new {
+            return;
+        }
+
+        let pipe = self.pipeline.as_ref().expect("pipeline ready");
+        let (cw, ch) = frame.chroma_dimensions();
+
+        let make_tex = |label, w, h, format| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+
+        let tex_y = make_tex(
+            "vitrail-y",
+            frame.width,
+            frame.height,
+            wgpu::TextureFormat::R8Unorm,
+        );
+        let (tex_uv, tex_u, tex_v) = if is_nv12 {
+            (
+                make_tex("vitrail-uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
+                make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+            )
+        } else {
+            (
+                make_tex("vitrail-uv-dummy", 1, 1, wgpu::TextureFormat::Rg8Unorm),
+                make_tex("vitrail-u", cw, ch, wgpu::TextureFormat::R8Unorm),
+                make_tex("vitrail-v", cw, ch, wgpu::TextureFormat::R8Unorm),
+            )
+        };
+
+        let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_u = tex_u.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vitrail-video-bg"),
+            layout: &pipe.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pipe.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view_uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view_u),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&view_v),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&pipe.sampler),
+                },
+            ],
+        });
+
+        self.textures = Some(VideoTextureSet {
+            width: frame.width,
+            height: frame.height,
+            is_nv12,
+            tex_y,
+            tex_uv,
+            tex_u,
+            tex_v,
+            bind_group,
+        });
+    }
+}
+
+impl Drop for VideoWallpaper {
+    fn drop(&mut self) {
+        if self.paused {
+            self.stream
+                .shared
+                .paused_consumers
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        self.stream
+            .shared
+            .active_consumers
+            .fetch_sub(1, Ordering::AcqRel);
+        self.stream.shared.control_cvar.notify_all();
+    }
+}
+
+impl WallpaperInstance for VideoWallpaper {
+    fn needs_pointer(&self) -> bool {
+        false
+    }
+
+    fn apply_spec(&mut self, spec: &WallpaperSpec) {
+        let WallpaperSpec::Video {
+            path,
+            fit,
+            speed,
+            muted,
+            volume,
+        } = spec
+        else {
+            return;
+        };
+
+        if self.path != *path {
+            if self.paused {
+                self.stream
+                    .shared
+                    .paused_consumers
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+            self.stream
+                .shared
+                .active_consumers
+                .fetch_sub(1, Ordering::AcqRel);
+            self.stream.shared.control_cvar.notify_all();
+
+            self.path = path.clone();
+            self.stream = self.pool.acquire(path, *speed, *muted, *volume);
+            self.stream
+                .shared
+                .active_consumers
+                .fetch_add(1, Ordering::AcqRel);
+            if self.paused {
+                self.stream
+                    .shared
+                    .paused_consumers
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+            self.stream.shared.control_cvar.notify_all();
+            self.uploaded_seq = 0;
+            self.textures = None;
+        } else {
+            self.stream.update_controls(*speed, *muted, *volume);
+        }
+
+        if self.fit != *fit {
+            self.fit = *fit;
+            self.dirty_params = true;
+        }
+        self.speed = *speed;
+        self.muted = *muted;
+        self.volume = *volume;
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.stream
+                .shared
+                .paused_consumers
+                .fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.stream
+                .shared
+                .paused_consumers
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        self.stream.shared.control_cvar.notify_all();
+    }
+
+    fn poll_frame_ready(&mut self, _dt: Duration) -> bool {
+        self.dirty_params || self.stream.frame_seq() != self.uploaded_seq
+    }
+
+    fn next_wakeup_delay(&self) -> Option<Duration> {
+        // Wake roughly twice per video frame interval (clamped 4..25 ms) for tight PTS latency
+        // without running redundant 180 Hz GPU passes.
+        let half = self.stream.frame_interval() / 2;
+        Some(half.clamp(Duration::from_millis(4), Duration::from_millis(25)))
+    }
+
+    fn video_backend_name(&self) -> Option<String> {
+        Some(self.stream.backend_name())
+    }
+
+    fn presentation_path_name(&self) -> &'static str {
+        "wgpu-yuv"
+    }
+
+    fn update(&mut self, _dt: Duration, _target_pointer: [f32; 2]) {}
+
+    fn render(
+        &mut self,
+        gpu: &GpuContext,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        physical_size: [u32; 2],
+    ) -> Result<()> {
+        if self.last_surface_size != physical_size {
+            self.last_surface_size = physical_size;
+            self.dirty_params = true;
+        }
+
+        let Some(frame) = self.stream.latest_frame() else {
+            // Render clean black frame while decoder decodes initial keyframe.
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("vitrail-video-clear-encoder"),
+                });
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vitrail-video-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            gpu.queue.submit(std::iter::once(encoder.finish()));
+            return Ok(());
+        };
+
+        self.ensure_pipeline(gpu, format);
+        self.ensure_textures(gpu, &frame);
+
+        let tex_set = self.textures.as_ref().expect("textures ready");
+        let pipe = self.pipeline.as_ref().expect("pipeline ready");
+
+        if frame.seq != self.uploaded_seq {
+            let (cw, ch) = frame.chroma_dimensions();
+            match &frame.planes {
+                YuvPlanes::Nv12 { y, uv } => {
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex_set.tex_y,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        y,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.width),
+                            rows_per_image: Some(frame.height),
+                        },
+                        wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex_set.tex_uv,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        uv,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(cw * 2),
+                            rows_per_image: Some(ch),
+                        },
+                        wgpu::Extent3d {
+                            width: cw,
+                            height: ch,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                YuvPlanes::I420 { y, u, v } => {
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex_set.tex_y,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        y,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.width),
+                            rows_per_image: Some(frame.height),
+                        },
+                        wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    for (tex, data) in [(&tex_set.tex_u, u), (&tex_set.tex_v, v)] {
+                        gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            data,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(cw),
+                                rows_per_image: Some(ch),
+                            },
+                            wgpu::Extent3d {
+                                width: cw,
+                                height: ch,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+            }
+            self.uploaded_seq = frame.seq;
+        }
+        self.dirty_params = false;
+
+        let uniforms = VideoUniforms {
+            surface_size: [
+                physical_size[0].max(1) as f32,
+                physical_size[1].max(1) as f32,
+            ],
+            video_size: [frame.width as f32, frame.height as f32],
+            fit_mode: self.fit.shader_id(),
+            yuv_mode: if matches!(frame.planes, YuvPlanes::Nv12 { .. }) {
+                0
+            } else {
+                1
+            },
+            color_matrix: frame.color_matrix.shader_id(),
+            full_range: u32::from(frame.full_range),
+            target_is_srgb: u32::from(format.is_srgb()),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        gpu.queue
+            .write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vitrail-video-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vitrail-video-yuv-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe.pipeline);
+            pass.set_bind_group(0, &tex_set.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit(std::iter::once(encoder.finish()));
+        Ok(())
+    }
+
+    fn release_gpu_resources(&mut self) {
+        self.textures = None;
+        self.pipeline = None;
+        self.uploaded_seq = 0;
+        self.dirty_params = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_uniforms_alignment_and_size() {
+        assert_eq!(std::mem::size_of::<VideoUniforms>(), 48);
+        assert_eq!(std::mem::align_of::<VideoUniforms>(), 4);
+    }
+
+    #[test]
+    fn chroma_dimensions_handle_odd_resolutions() {
+        assert_eq!(chroma_dims(1920, 1080), (960, 540));
+        assert_eq!(chroma_dims(1366, 768), (683, 384));
+        assert_eq!(chroma_dims(853, 479), (427, 240));
+    }
+
+    #[test]
+    fn packs_p010le_high_bytes_cleanly() {
+        // Two 16-bit LE samples: 0xAB00 and 0x34C0 -> high bytes 0xAB and 0x34.
+        let src = [0x00, 0xAB, 0xC0, 0x34, 0xFF, 0xFF]; // stride = 6 bytes, 2 samples
+        let packed = pack_p010le_plane_to_8bit(&src, 6, 2, 1);
+        assert_eq!(packed, vec![0xAB, 0x34]);
+    }
+}
