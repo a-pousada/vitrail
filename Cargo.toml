@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vitrail-proto",
+    "crates/vitrail-platform",
+    "crates/vitrail-format",
+    "crates/vitrail-shader",
+    "crates/vitrail-render",
+    "crates/vitrail-steam",
+    "crates/vitrail-catalog",
+    "crates/vitrail-daemon",
+    "crates/vitrail-cli",
+    "crates/vitrail-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+vitrail-proto = { path = "crates/vitrail-proto" }
+vitrail-platform = { path = "crates/vitrail-platform" }
+vitrail-format = { path = "crates/vitrail-format" }
+vitrail-shader = { path = "crates/vitrail-shader" }
+vitrail-render = { path = "crates/vitrail-render" }
+vitrail-steam = { path = "crates/vitrail-steam" }
+vitrail-catalog = { path = "crates/vitrail-catalog" }
+
+anyhow = "1.0"
+blake3 = "1.8"
+bytemuck = { version = "1.21", features = ["derive"] }
+calloop = { version = "0.14.3", features = ["signals"] }
+calloop-wayland-source = "0.4.1"
+clap = { version = "4.5", features = ["derive"] }
+directories = "6.0"
+ffmpeg-the-third = { version = "6.0.0", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+keyvalues-parser = "0.2.4"
+libpulse-binding = "2.29"
+libpulse-simple-binding = "2.29"
+lz4_flex = "0.14"
+naga = { version = "30.0.1", default-features = false, features = ["glsl-in", "wgsl-out"] }
+parking_lot = "0.12"
+pollster = "0.4"
+raw-window-handle = "0.6.2"
+rusqlite = "0.43"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.13"
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop"] }
+smol = "2.0"
+thiserror = "2.0"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-backend = { version = "0.3.15", features = ["client_system", "dlopen"] }
+wayland-client = "0.31.14"
+wayland-protocols = { version = "0.32.9", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+zbus = "5.5"
