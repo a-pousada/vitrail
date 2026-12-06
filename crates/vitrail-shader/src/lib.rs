@@ -179,4 +179,45 @@ void main() {
                 .any(|u| u.name == "g_Strength")
         );
     }
+
+    #[test]
+    fn compiles_mixed_type_overloads_vec4_uv_and_bool_uniform() {
+        let vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let frag = r#"
+uniform sampler2D g_Texture0;
+uniform bool u_Invert;
+uniform float u_Gamma;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 uv4 = vec4(v_TexCoord, 0.0, 1.0);
+    vec4 albedo = texSample2D(g_Texture0, uv4);
+    vec3 clamped = max(0, albedo.rgb);
+    vec3 blended = mix(albedo, clamped, 0.5);
+    vec3 gamma = pow(max(vec3(0.0001), blended), 2.2 / max(u_Gamma, 0.1));
+    if (u_Invert) {
+        gamma = vec3(1.0) - gamma;
+    }
+    gl_FragColor = vec4(gamma, albedo.a);
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile mixed-type GLSL/HLSL compatibility shader");
+        assert!(compiled.frag_wgsl.contains("@fragment"));
+        assert!(
+            compiled
+                .reflection
+                .uniforms
+                .iter()
+                .any(|u| u.name == "u_Invert" && u.ty == UniformGlslType::Bool)
+        );
+    }
 }

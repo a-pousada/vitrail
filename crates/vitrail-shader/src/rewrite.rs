@@ -387,6 +387,7 @@ pub fn rewrite_pair_to_glsl450(
         }
 
         let mut array_shadows: Vec<(String, UniformGlslType, usize)> = Vec::new();
+        let mut bool_shadows: Vec<String> = Vec::new();
         if !fields.is_empty() {
             header.push_str("layout(std140, set = 0, binding = 0) uniform VitrailUniforms {\n");
             for f in &fields {
@@ -406,6 +407,9 @@ pub fn rewrite_pair_to_glsl450(
                         ubo_ty, f.name, cnt
                     ));
                     array_shadows.push((f.name.clone(), f.ty, cnt));
+                } else if f.ty == UniformGlslType::Bool {
+                    header.push_str(&format!("    uint _vitrail_ubo_{};\n", f.name));
+                    bool_shadows.push(f.name.clone());
                 } else {
                     header.push_str(&format!("    {} {};\n", f.ty.glsl_name(), f.name));
                 }
@@ -413,6 +417,9 @@ pub fn rewrite_pair_to_glsl450(
             header.push_str("};\n");
             for (name, ty, cnt) in &array_shadows {
                 header.push_str(&format!("{} {name}[{cnt}];\n", ty.glsl_name()));
+            }
+            for name in &bool_shadows {
+                header.push_str(&format!("bool {name};\n"));
             }
         }
 
@@ -519,6 +526,9 @@ pub fn rewrite_pair_to_glsl450(
             prologue.push_str(&format!(
                 "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = {rhs}; }}\n"
             ));
+        }
+        for name in &bool_shadows {
+            prologue.push_str(&format!("    {name} = (_vitrail_ubo_{name} != 0u);\n"));
         }
         for (name, src_ty, dst_ty) in &frag_varying_copies {
             let expr = convert_vec_expr(&format!("_vitrail_in_{name}"), src_ty, dst_ty);
