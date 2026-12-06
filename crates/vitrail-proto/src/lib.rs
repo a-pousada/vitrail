@@ -225,6 +225,10 @@ pub enum WallpaperSpec {
         fit: VideoFitMode,
         #[serde(default)]
         properties: BTreeMap<String, ScenePropertyValue>,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default = "default_scene_volume")]
+        volume: f32,
     },
 }
 
@@ -242,6 +246,10 @@ fn default_intensity() -> f32 {
 
 fn default_volume() -> f32 {
     0.7
+}
+
+fn default_scene_volume() -> f32 {
+    1.0
 }
 
 fn default_primary_color() -> [f32; 3] {
@@ -309,7 +317,9 @@ impl OutputAssignment {
                 *speed = speed.clamp(0.1, 4.0);
                 *volume = volume.clamp(0.0, 1.0);
             }
-            WallpaperSpec::Scene { .. } => {}
+            WallpaperSpec::Scene { volume, .. } => {
+                *volume = volume.clamp(0.0, 1.0);
+            }
         }
         self
     }

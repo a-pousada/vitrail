@@ -87,6 +87,8 @@ pub struct VitrailApp {
     pub(crate) inspected_scene_prop_defs: Vec<ProjectPropertyDef>,
     pub(crate) staged_fit: VideoFitMode,
     pub(crate) staged_scene_props: BTreeMap<String, ScenePropertyValue>,
+    pub(crate) staged_scene_muted: bool,
+    pub(crate) staged_scene_volume: f32,
     pub(crate) staged_video_speed: f32,
     pub(crate) staged_video_muted: bool,
     pub(crate) staged_video_volume: f32,
@@ -194,14 +196,32 @@ impl VitrailApp {
                             this.staged_video_volume = vol;
                             cx.notify();
                         }
-                    } else if let WallpaperSpec::Video {
-                        volume: cur_vol, ..
-                    } = &mut this.editing_assignment.wallpaper
-                        && (*cur_vol - vol).abs() > 0.005
-                    {
-                        *cur_vol = vol;
-                        this.schedule_debounced_push(cx);
-                        cx.notify();
+                    } else if this.is_inspected_entry_scene_and_inactive() {
+                        if (this.staged_scene_volume - vol).abs() > 0.005 {
+                            this.staged_scene_volume = vol;
+                            cx.notify();
+                        }
+                    } else {
+                        let changed = match &mut this.editing_assignment.wallpaper {
+                            WallpaperSpec::Video {
+                                volume: cur_vol, ..
+                            }
+                            | WallpaperSpec::Scene {
+                                volume: cur_vol, ..
+                            } => {
+                                if (*cur_vol - vol).abs() > 0.005 {
+                                    *cur_vol = vol;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            WallpaperSpec::Procedural { .. } => false,
+                        };
+                        if changed {
+                            this.schedule_debounced_push(cx);
+                            cx.notify();
+                        }
                     }
                 }
             }),
@@ -290,6 +310,8 @@ impl VitrailApp {
             inspected_scene_prop_defs: Vec::new(),
             staged_fit: VideoFitMode::Cover,
             staged_scene_props: BTreeMap::new(),
+            staged_scene_muted: false,
+            staged_scene_volume: 1.0,
             staged_video_speed: 1.0,
             staged_video_muted: true,
             staged_video_volume: 0.7,
@@ -401,6 +423,25 @@ impl VitrailApp {
         } else {
             false
         }
+    }
+
+    fn is_inspected_entry_scene_and_inactive(&self) -> bool {
+        if let Some(entry) = self.inspected_entry() {
+            entry.wallpaper_type == WorkshopWallpaperType::Scene
+                && !self.entry_matches_editing(entry)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn inspected_scene_audio(&self) -> (bool, f32) {
+        if let Some(entry) = self.inspected_entry()
+            && self.entry_matches_editing(entry)
+            && let WallpaperSpec::Scene { muted, volume, .. } = self.editing_assignment.wallpaper
+        {
+            return (muted, volume);
+        }
+        (self.staged_scene_muted, self.staged_scene_volume)
     }
 
     pub(crate) fn inspected_fit(&self) -> VideoFitMode {
@@ -550,9 +591,13 @@ impl VitrailApp {
             WorkshopWallpaperType::Scene => {
                 let defs = parse_project_properties(&entry.root_dir.join("project.json"))
                     .unwrap_or_default();
-                let values = if is_active
+                let (values, muted, volume) = if is_active
                     && let WallpaperSpec::Scene {
-                        properties, fit, ..
+                        properties,
+                        fit,
+                        muted,
+                        volume,
+                        ..
                     } = &self.editing_assignment.wallpaper
                 {
                     self.staged_fit = *fit;
@@ -560,11 +605,16 @@ impl VitrailApp {
                     for (k, v) in properties {
                         merged.insert(k.clone(), v.clone());
                     }
-                    merged
+                    (merged, *muted, *volume)
                 } else {
                     self.staged_fit = VideoFitMode::Cover;
-                    default_property_map(&defs)
+                    (default_property_map(&defs), false, 1.0)
                 };
+
+                self.staged_scene_muted = muted;
+                self.staged_scene_volume = volume;
+                self.volume_slider
+                    .update(cx, |s, cx| s.set_value(volume, window, cx));
 
                 self.inspected_props_path = Some(entry.root_dir.clone());
                 self.inspected_scene_prop_defs = defs.clone();
@@ -771,6 +821,21 @@ impl VitrailApp {
         cx.notify();
     }
 
+    pub(crate) fn set_inspected_scene_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.staged_scene_muted = muted;
+        let is_active = self
+            .inspected_entry()
+            .map(|e| self.entry_matches_editing(e))
+            .unwrap_or(false);
+        if is_active
+            && let WallpaperSpec::Scene { muted: m, .. } = &mut self.editing_assignment.wallpaper
+        {
+            *m = muted;
+            self.push_assignment();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_inspected_fit(&mut self, fit: VideoFitMode, cx: &mut Context<Self>) {
         self.staged_fit = fit;
         let is_active = self
@@ -802,11 +867,19 @@ impl VitrailApp {
             WorkshopWallpaperType::Scene => {
                 let defaults = default_property_map(&self.inspected_scene_prop_defs);
                 self.staged_scene_props = defaults.clone();
+                self.staged_scene_muted = false;
+                self.staged_scene_volume = 1.0;
                 if is_active
-                    && let WallpaperSpec::Scene { properties, .. } =
-                        &mut self.editing_assignment.wallpaper
+                    && let WallpaperSpec::Scene {
+                        properties,
+                        muted,
+                        volume,
+                        ..
+                    } = &mut self.editing_assignment.wallpaper
                 {
                     *properties = defaults;
+                    *muted = false;
+                    *volume = 1.0;
                     self.push_assignment();
                 }
                 self.rebuild_inspected_controls(window, cx);
@@ -1111,17 +1184,24 @@ impl VitrailApp {
             WorkshopWallpaperType::Scene => {
                 let defs = parse_project_properties(&entry.root_dir.join("project.json"))
                     .unwrap_or_default();
-                let (fit, properties) = if same_inspected
+                let (fit, properties, muted, volume) = if same_inspected
                     && self.inspected_props_path.as_ref() == Some(&entry.root_dir)
                 {
-                    (self.staged_fit, self.staged_scene_props.clone())
+                    (
+                        self.staged_fit,
+                        self.staged_scene_props.clone(),
+                        self.staged_scene_muted,
+                        self.staged_scene_volume,
+                    )
                 } else {
-                    (VideoFitMode::Cover, default_property_map(&defs))
+                    (VideoFitMode::Cover, default_property_map(&defs), false, 1.0)
                 };
                 self.editing_assignment.wallpaper = WallpaperSpec::Scene {
                     path: entry.root_dir.clone(),
                     fit,
                     properties,
+                    muted,
+                    volume,
                 };
             }
             _ => {}
@@ -1178,7 +1258,10 @@ impl VitrailApp {
                 self.volume_slider
                     .update(cx, |s, cx| s.set_value(volume, window, cx));
             }
-            WallpaperSpec::Scene { .. } => {}
+            WallpaperSpec::Scene { volume, .. } => {
+                self.volume_slider
+                    .update(cx, |s, cx| s.set_value(volume, window, cx));
+            }
         }
     }
 

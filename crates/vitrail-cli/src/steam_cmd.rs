@@ -381,6 +381,8 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                         path: entry.root_dir,
                         fit,
                         properties: BTreeMap::new(),
+                        muted: false,
+                        volume: 1.0,
                     },
                     other => bail!(
                         "downloaded wallpaper '{}' is type '{other}' (Web wallpapers land in Milestone 6)",

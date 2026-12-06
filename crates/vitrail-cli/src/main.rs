@@ -284,6 +284,8 @@ fn main() -> Result<()> {
                     path: abs,
                     fit: fit.unwrap_or_default(),
                     properties: BTreeMap::new(),
+                    muted: muted.unwrap_or(false),
+                    volume: volume.unwrap_or(1.0),
                 };
             } else if let Some(video_path) = video {
                 let abs = std::fs::canonicalize(&video_path).unwrap_or(video_path);
@@ -351,9 +353,20 @@ fn main() -> Result<()> {
                         *cur_volume = v;
                     }
                 }
-                WallpaperSpec::Scene { fit: cur_fit, .. } => {
+                WallpaperSpec::Scene {
+                    fit: cur_fit,
+                    muted: cur_muted,
+                    volume: cur_volume,
+                    ..
+                } => {
                     if let Some(f) = fit {
                         *cur_fit = f;
+                    }
+                    if let Some(m) = muted {
+                        *cur_muted = m;
+                    }
+                    if let Some(v) = volume {
+                        *cur_volume = v;
                     }
                 }
             }
@@ -444,6 +457,8 @@ fn main() -> Result<()> {
                     path: abs,
                     fit,
                     properties: BTreeMap::new(),
+                    muted: false,
+                    volume,
                 }
             } else if direct_path.is_file() {
                 let abs = std::fs::canonicalize(&direct_path).unwrap_or(direct_path);
@@ -482,6 +497,8 @@ fn main() -> Result<()> {
                         path: entry.root_dir,
                         fit,
                         properties: BTreeMap::new(),
+                        muted: false,
+                        volume,
                     },
                     other => bail!(
                         "wallpaper '{}' ({}) is type '{}' (Web wallpapers land in Milestone 6)",

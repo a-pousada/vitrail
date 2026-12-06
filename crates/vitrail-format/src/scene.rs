@@ -360,6 +360,16 @@ pub struct SceneObject {
     pub model: Option<String>,
     pub text: Option<SceneValue<String>>,
     pub sound: Option<Vec<Value>>,
+    #[serde(default)]
+    pub playbackmode: Option<String>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub volume: SceneValue<f32>,
+    #[serde(default)]
+    pub mintime: f32,
+    #[serde(default)]
+    pub maxtime: f32,
+    #[serde(default)]
+    pub startsilent: bool,
     pub origin: SceneValue<String>,
     pub scale: SceneValue<String>,
     pub angles: SceneValue<String>,
@@ -379,6 +389,24 @@ pub struct SceneObject {
     pub animationlayers: Vec<AnimationLayerDef>,
     #[serde(default)]
     pub effects: Vec<LayerEffectOverride>,
+}
+
+impl SceneObject {
+    /// Extracts all non-empty sound asset paths declared in `sound: [...]`.
+    pub fn sound_paths(&self) -> Vec<String> {
+        let Some(arr) = &self.sound else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|v| match v {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -577,5 +605,31 @@ mod tests {
         );
         assert!((doc.general.cameraparallaxamount.resolve(0.5, &ov) - 0.25).abs() < 1e-4);
         assert!(!doc.objects[0].visible.resolve(true, &ov));
+    }
+
+    #[test]
+    fn parses_sound_object_with_user_bound_volume() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 72,
+                    "name": "Music",
+                    "playbackmode": "loop",
+                    "mintime": 1.0,
+                    "maxtime": 5.0,
+                    "startsilent": false,
+                    "sound": ["sounds/bgm.mp3", "sounds/bgm2.ogg"],
+                    "volume": { "user": "music", "value": 0.35 }
+                }
+            ]
+        }"#;
+        let doc: SceneDocument = parse_json_lenient(json).expect("sound parse");
+        let obj = &doc.objects[0];
+        assert_eq!(obj.sound_paths(), vec!["sounds/bgm.mp3", "sounds/bgm2.ogg"]);
+        assert_eq!(obj.playbackmode.as_deref(), Some("loop"));
+        assert!((obj.volume.resolve(1.0, &BTreeMap::new()) - 0.35).abs() < 1e-4);
+        let mut ov = BTreeMap::new();
+        ov.insert("music".to_string(), ScenePropertyValue::Float(0.8));
+        assert!((obj.volume.resolve(1.0, &ov) - 0.8).abs() < 1e-4);
     }
 }

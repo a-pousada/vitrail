@@ -5,6 +5,7 @@ use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::Slider;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_catalog::CatalogEntry;
@@ -502,6 +503,66 @@ pub fn render_inspector(
                                             .child("Fit"),
                                     )
                                     .child(fit_control),
+                            )
+                        })
+                        // Compact Scene Audio row (Mute toggle + master volume slider)
+                        .when(entry.wallpaper_type == WorkshopWallpaperType::Scene, |d| {
+                            let (scene_muted, scene_vol) = app.inspected_scene_audio();
+                            d.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("insp-scene-mute")
+                                            .flex_shrink_0()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded_full()
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_inspected_scene_muted(!scene_muted, cx);
+                                            }))
+                                            .child(theme::lucide(
+                                                if scene_muted {
+                                                    LucideIcon::VolumeX
+                                                } else {
+                                                    LucideIcon::Volume2
+                                                },
+                                                13.0,
+                                                if scene_muted {
+                                                    theme::text_muted()
+                                                } else {
+                                                    theme::text_primary()
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .when(scene_muted, |s| s.opacity(0.45))
+                                            .child(Slider::new(&app.volume_slider)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .text_right()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "{}%",
+                                                (scene_vol * 100.0).round() as u32
+                                            )),
+                                    ),
                             )
                         }),
                 )

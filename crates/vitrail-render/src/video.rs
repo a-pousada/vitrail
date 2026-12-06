@@ -1,3 +1,4 @@
+use crate::scene_audio::{SharedSceneAudioPool, StereoF32Resampler};
 use crate::{GpuContext, WallpaperInstance};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -5,7 +6,7 @@ use ffmpeg_the_third as ffmpeg;
 use ffmpeg_the_third::ffi;
 use ffmpeg_the_third::format::Pixel;
 use ffmpeg_the_third::media::Type;
-use ffmpeg_the_third::software::{resampling, scaling};
+use ffmpeg_the_third::software::scaling;
 use ffmpeg_the_third::util::color::{Range as ColorRange, Space as ColorSpace};
 use libpulse_binding::sample::{Format as PulseFormat, Spec as PulseSpec};
 use libpulse_binding::stream::Direction as PulseDirection;
@@ -208,11 +209,16 @@ impl Drop for SharedVideoStream {
 #[derive(Default, Clone)]
 pub struct SharedVideoPool {
     streams: Arc<Mutex<HashMap<VideoStreamKey, Weak<SharedVideoStream>>>>,
+    scene_audio: SharedSceneAudioPool,
 }
 
 impl SharedVideoPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn scene_audio(&self) -> &SharedSceneAudioPool {
+        &self.scene_audio
     }
 
     pub fn acquire(
@@ -694,7 +700,8 @@ fn run_video_session(
         let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
         ctx.decoder().audio().ok()
     });
-    let mut audio_resampler: Option<resampling::Context> = None;
+    let mut audio_resampler: Option<StereoF32Resampler> = None;
+    let mut audio_pcm_scratch: Vec<f32> = Vec::with_capacity(4096);
     let mut audio_sink = DemandAudioSink::new();
 
     let mut raw_frame = ffmpeg::frame::Video::empty();
@@ -828,31 +835,25 @@ fn run_video_session(
                 && ad.send_packet(&packet).is_ok()
             {
                 while ad.receive_frame(&mut audio_frame).is_ok() {
-                    if audio_resampler.is_none() {
-                        audio_resampler = resampling::Context::get2(
-                            ad.format(),
-                            ad.ch_layout(),
-                            ad.rate(),
-                            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
-                            ffmpeg::ChannelLayout::STEREO,
-                            48_000,
-                        )
-                        .ok();
+                    let need_new = audio_resampler
+                        .as_ref()
+                        .map(|r| !r.matches_frame(&audio_frame))
+                        .unwrap_or(true);
+                    if need_new {
+                        audio_resampler = StereoF32Resampler::for_frame(&audio_frame);
                     }
                     if let Some(resampler) = &mut audio_resampler {
-                        let mut out_audio = ffmpeg::frame::Audio::empty();
-                        if resampler.run(&audio_frame, &mut out_audio).is_ok() {
-                            let sample_count = out_audio.samples() * 2;
-                            let raw_bytes = out_audio.data(0);
-                            let byte_len = (sample_count * 4).min(raw_bytes.len());
-                            if byte_len >= 4 {
-                                let mut scaled = Vec::with_capacity(byte_len);
-                                for chunk in raw_bytes[..byte_len].as_chunks::<4>().0 {
-                                    let s = f32::from_le_bytes(*chunk) * volume;
-                                    scaled.extend_from_slice(&s.clamp(-1.0, 1.0).to_le_bytes());
-                                }
-                                audio_sink.push_pcm(scaled);
+                        audio_pcm_scratch.clear();
+                        if resampler.convert_frame(&audio_frame, &mut audio_pcm_scratch)
+                            && !audio_pcm_scratch.is_empty()
+                        {
+                            let mut scaled = Vec::with_capacity(audio_pcm_scratch.len() * 4);
+                            for &s in &audio_pcm_scratch {
+                                scaled.extend_from_slice(
+                                    &(s * volume).clamp(-1.0, 1.0).to_le_bytes(),
+                                );
                             }
+                            audio_sink.push_pcm(scaled);
                         }
                     }
                 }

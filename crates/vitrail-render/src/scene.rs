@@ -3,6 +3,7 @@ use crate::particles::{
     PARTICLE_WGSL, ParticleRuntimeOverrides, ParticleSystemInstance, ParticleUniforms,
     ParticleVertex, generate_soft_radial_glow_rgba,
 };
+use crate::scene_audio::{SceneAudioLease, SceneSoundTrackSpec, SoundPlaybackMode};
 use crate::scenescript::{
     ParticleOverrideField, SceneScriptEngine, ScriptBindingSpec, ScriptLayerInit, ScriptTarget,
     ScriptVal,
@@ -12,7 +13,7 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 use vitrail_format::mdl::{MdlAnimPlayback, MdlMesh};
@@ -20,8 +21,8 @@ use vitrail_format::particle::ParticleDocument;
 use vitrail_format::properties::{default_property_map, parse_project_properties_str};
 use vitrail_format::scene::{
     AnimationLayerDef, EffectDocument, MaterialDocument, ModelDocument, ParticleInstanceOverride,
-    SceneDocument, extract_shader_constant_script, parse_json_lenient, parse_vec2, parse_vec3,
-    resolve_shader_constant,
+    SceneDocument, SceneValue, extract_shader_constant_script, parse_json_lenient, parse_vec2,
+    parse_vec3, resolve_shader_constant,
 };
 use vitrail_format::tex::{TexFlags, TexFormat, TexImage, TexPayload, decode_bc_to_rgba8};
 use vitrail_format::vfs::SceneVfs;
@@ -323,9 +324,16 @@ struct SceneGpuState {
     effect_pipelines: HashMap<(usize, usize), Option<GpuEffectPass>>,
 }
 
+struct PreparedSoundLayer {
+    visible: SceneValue<bool>,
+    volume: SceneValue<f32>,
+}
+
 pub struct SceneWallpaper {
     path: PathBuf,
     fit: VideoFitMode,
+    muted: bool,
+    volume: f32,
     project_default_properties: BTreeMap<String, ScenePropertyValue>,
     properties: BTreeMap<String, ScenePropertyValue>,
     video_pool: SharedVideoPool,
@@ -336,6 +344,8 @@ pub struct SceneWallpaper {
     layers: Vec<PreparedLayer>,
     particles: Vec<PreparedParticleLayer>,
     draw_order: Vec<DrawItem>,
+    sound_layers: Vec<PreparedSoundLayer>,
+    sound_lease: Option<SceneAudioLease>,
     raw_textures: HashMap<String, TexImage>,
     effect_fbo_specs: BTreeMap<String, f32>,
     any_shader_uses_pointer: bool,
@@ -361,6 +371,61 @@ fn shader_cache_dir() -> Option<PathBuf> {
 fn tex_video_cache_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("org", "vitrail", "vitrail")
         .map(|d| d.cache_dir().join("tex_video"))
+}
+
+fn scene_audio_cache_dir() -> PathBuf {
+    directories::ProjectDirs::from("org", "vitrail", "vitrail")
+        .map(|d| d.cache_dir().join("scene_audio"))
+        .unwrap_or_else(|| std::env::temp_dir().join("vitrail-scene-audio"))
+}
+
+fn resolve_sound_layer_gain(
+    visible: &SceneValue<bool>,
+    volume: &SceneValue<f32>,
+    properties: &BTreeMap<String, ScenePropertyValue>,
+) -> f32 {
+    if !visible.resolve(true, properties) {
+        return 0.0;
+    }
+    let raw = volume.resolve(1.0, properties);
+    if raw > 1.5 {
+        (raw / 100.0).clamp(0.0, 1.5)
+    } else {
+        raw.clamp(0.0, 1.5)
+    }
+}
+
+fn cache_scene_audio_asset(vfs: &SceneVfs, asset_path: &str) -> Option<PathBuf> {
+    let clean = asset_path.trim().replace('\\', "/");
+    let bytes = vfs
+        .read_bytes(&clean)
+        .or_else(|| vfs.read_bytes(&format!("sounds/{clean}")))?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext = Path::new(&clean)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin");
+    let hash = blake3::hash(&bytes).to_hex();
+    let dir = scene_audio_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let dest = dir.join(format!("{hash}.{ext}"));
+    if !dest.is_file() {
+        let tmp = dir.join(format!("{hash}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, &dest).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                if !dest.is_file() {
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(dest)
 }
 
 fn scaled_fbo_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
@@ -1138,6 +1203,8 @@ impl SceneWallpaper {
             path,
             fit,
             properties,
+            muted,
+            volume,
         } = spec
         else {
             anyhow::bail!("SceneWallpaper requires WallpaperSpec::Scene");
@@ -1860,6 +1927,43 @@ impl SceneWallpaper {
             None
         };
 
+        let mut sound_layers = Vec::new();
+        let mut sound_track_specs = Vec::new();
+        for obj in &scene.objects {
+            let paths = obj.sound_paths();
+            if paths.is_empty() {
+                continue;
+            }
+            let cached_files: Vec<PathBuf> = paths
+                .iter()
+                .filter_map(|p| cache_scene_audio_asset(&vfs, p))
+                .collect();
+            if cached_files.is_empty() {
+                continue;
+            }
+            let initial_gain = resolve_sound_layer_gain(&obj.visible, &obj.volume, properties);
+            sound_layers.push(PreparedSoundLayer {
+                visible: obj.visible.clone(),
+                volume: obj.volume.clone(),
+            });
+            sound_track_specs.push(SceneSoundTrackSpec {
+                name: obj
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("sound-{}", sound_layers.len())),
+                files: cached_files,
+                mode: SoundPlaybackMode::parse(obj.playbackmode.as_deref()),
+                min_time: obj.mintime.max(0.0),
+                max_time: obj.maxtime.max(obj.mintime.max(0.0)),
+                start_silent: obj.startsilent,
+                initial_gain,
+            });
+        }
+        let sound_lease =
+            video_pool
+                .scene_audio()
+                .acquire(path, sound_track_specs, *muted, *volume);
+
         info!(
             path = %path.display(),
             ortho = ?(ortho_width, ortho_height),
@@ -1867,6 +1971,7 @@ impl SceneWallpaper {
             solid_layers = solid_count,
             puppets = puppet_count,
             particles = particles.len(),
+            sounds = sound_layers.len(),
             scripts = script_specs.len(),
             textures = raw_textures.len(),
             effects_ok = compiled_effects_count,
@@ -1879,6 +1984,8 @@ impl SceneWallpaper {
         Ok(Self {
             path: path.clone(),
             fit: *fit,
+            muted: *muted,
+            volume: volume.clamp(0.0, 1.0),
             project_default_properties,
             properties: effective_properties,
             video_pool: video_pool.clone(),
@@ -1889,6 +1996,8 @@ impl SceneWallpaper {
             layers,
             particles,
             draw_order,
+            sound_layers,
+            sound_lease,
             raw_textures,
             effect_fbo_specs,
             any_shader_uses_pointer,
@@ -2689,16 +2798,31 @@ impl WallpaperInstance for SceneWallpaper {
             path,
             fit,
             properties,
+            muted,
+            volume,
         } = spec
             && *path == self.path
         {
             let mut next_props = self.project_default_properties.clone();
             next_props.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())));
             let props_changed = self.properties != next_props;
+            let audio_changed = self.muted != *muted || (self.volume - *volume).abs() > 1e-4;
             self.fit = *fit;
+            self.muted = *muted;
+            self.volume = volume.clamp(0.0, 1.0);
             self.properties = next_props;
             if props_changed && let Some(eng) = &mut self.script_engine {
                 eng.update_user_properties(&self.properties);
+            }
+            if (props_changed || audio_changed)
+                && let Some(lease) = &self.sound_lease
+            {
+                let gains: Vec<f32> = self
+                    .sound_layers
+                    .iter()
+                    .map(|s| resolve_sound_layer_gain(&s.visible, &s.volume, &self.properties))
+                    .collect();
+                lease.update_controls(self.muted, self.volume, &gains);
             }
         }
     }
@@ -2707,6 +2831,9 @@ impl WallpaperInstance for SceneWallpaper {
         self.paused = paused;
         self.audio_monitor
             .set_active(self.needs_audio_spectrum() && !paused);
+        if let Some(lease) = &mut self.sound_lease {
+            lease.set_paused(paused);
+        }
         if let Some(state) = &mut self.gpu {
             for entry in state.textures.values_mut() {
                 if let Some(vid) = &mut entry.video_driver {
@@ -3717,6 +3844,9 @@ impl WallpaperInstance for SceneWallpaper {
 
     fn release_gpu_resources(&mut self) {
         self.audio_monitor.set_active(false);
+        if let Some(lease) = &mut self.sound_lease {
+            lease.set_paused(true);
+        }
         if let Some(mut state) = self.gpu.take() {
             for entry in state.textures.values_mut() {
                 if let Some(vid) = &mut entry.video_driver {

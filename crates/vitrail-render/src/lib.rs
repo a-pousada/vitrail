@@ -3,6 +3,7 @@ pub mod gpu;
 pub mod particles;
 pub mod procedural;
 pub mod scene;
+pub mod scene_audio;
 pub mod scenescript;
 pub mod surface;
 pub mod video;
@@ -10,6 +11,7 @@ pub mod video;
 pub use gpu::GpuContext;
 pub use procedural::ProceduralWallpaper;
 pub use scene::SceneWallpaper;
+pub use scene_audio::SharedSceneAudioPool;
 pub use surface::OutputGpuSurface;
 pub use video::{SharedVideoPool, VideoWallpaper};
 
