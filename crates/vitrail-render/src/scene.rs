@@ -8,6 +8,9 @@ use crate::scenescript::{
     ParticleOverrideField, SceneScriptEngine, ScriptBindingSpec, ScriptLayerInit, ScriptTarget,
     ScriptVal,
 };
+use crate::text::{
+    RasterizedText, TextDropShadow, TextHAlign, TextLayerStyle, TextRasterizer, TextVAlign,
+};
 use crate::{GpuContext, SharedVideoPool, VideoWallpaper, WallpaperInstance};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -203,6 +206,18 @@ struct PreparedPuppet {
     anim_layers: Vec<AnimationLayerDef>,
 }
 
+struct PreparedTextLayer {
+    obj_idx: usize,
+    layer_idx: usize,
+    tex_key: String,
+    text_prop: SceneValue<String>,
+    style: TextLayerStyle,
+    auto_size: bool,
+    last_text: String,
+    current_rgba: RasterizedText,
+    dirty: bool,
+}
+
 struct PreparedLayer {
     obj_idx: usize,
     name: String,
@@ -342,6 +357,8 @@ pub struct SceneWallpaper {
     ortho_height: u32,
     hierarchy: Vec<ObjectHierarchyNode>,
     layers: Vec<PreparedLayer>,
+    text_layers: Vec<PreparedTextLayer>,
+    text_rasterizer: Option<TextRasterizer>,
     particles: Vec<PreparedParticleLayer>,
     draw_order: Vec<DrawItem>,
     sound_layers: Vec<PreparedSoundLayer>,
@@ -1266,6 +1283,8 @@ impl SceneWallpaper {
         }
 
         let mut layers = Vec::new();
+        let mut text_layers = Vec::new();
+        let mut text_rasterizer: Option<TextRasterizer> = None;
         let mut particles = Vec::new();
         let mut draw_order = Vec::new();
         let mut effect_fbo_specs: BTreeMap<String, f32> = BTreeMap::new();
@@ -1806,6 +1825,97 @@ impl SceneWallpaper {
                 continue;
             }
 
+            // 1b. Text layers (rasterized via cosmic-text)
+            if obj.image.is_none()
+                && let Some(text_prop) = &obj.text
+            {
+                let rast = text_rasterizer.get_or_insert_with(TextRasterizer::new);
+                if let Some(font_path) = obj.font.as_deref()
+                    && let Some(font_bytes) = vfs.read_bytes(font_path)
+                {
+                    rast.register_vfs_font(font_path, font_bytes.into_owned());
+                }
+
+                let initial_text = text_prop.resolve_string("", properties);
+                let pointsize = obj.pointsize.resolve(32.0, properties);
+                let bg_color = obj
+                    .backgroundcolor
+                    .resolve_color([0.0, 0.0, 0.0], properties);
+                let drop_shadow =
+                    obj.parsed_dropshadow()
+                        .filter(|ds| ds.enabled)
+                        .map(|ds| TextDropShadow {
+                            alpha: ds.alpha.resolve(0.75, properties),
+                            color: ds.color.resolve_color([0.0, 0.0, 0.0], properties),
+                            distance: ds.distance.resolve(2.0, properties),
+                            direction_deg: ds.direction.resolve(45.0, properties),
+                        });
+                let padding = obj.padding.resolve(0.0, properties);
+                let limit_width = obj.limitwidth.resolve(false, properties);
+                let max_width_val = obj.maxwidth.resolve(0.0, properties);
+                let limit_rows = obj.limitrows.resolve(false, properties);
+                let max_rows_val = obj.maxrows.resolve(0.0, properties).max(0.0).round() as u32;
+                let opaque_background = obj.opaquebackground.resolve(false, properties);
+                let style = TextLayerStyle {
+                    font: obj.font.clone(),
+                    pointsize,
+                    horizontal_align: TextHAlign::from_str_opt(obj.horizontalalign.as_deref()),
+                    vertical_align: TextVAlign::from_str_opt(obj.verticalalign.as_deref()),
+                    padding,
+                    max_width: (limit_width && max_width_val > 1.0).then_some(max_width_val),
+                    max_rows: (limit_rows && max_rows_val > 0).then_some(max_rows_val),
+                    opaque_background,
+                    background_color: bg_color,
+                    drop_shadow,
+                };
+
+                let raw_size = parse_vec2(&obj.size.resolve_string("0 0", properties), [0.0, 0.0]);
+                let auto_size = raw_size[0] <= 1.0 || raw_size[1] <= 1.0;
+                let current_rgba = rast.rasterize(&initial_text, &style, raw_size);
+                let layer_size = if auto_size {
+                    [current_rgba.width as f32, current_rgba.height as f32]
+                } else {
+                    raw_size
+                };
+
+                let tex_key = format!("__vitrail_text_{idx}__");
+                let layer_idx = layers.len();
+                layers.push(PreparedLayer {
+                    obj_idx: idx,
+                    name: obj.name.clone().unwrap_or_else(|| format!("text-{idx}")),
+                    base_tex_path: tex_key.clone(),
+                    is_fullscreen_post: false,
+                    is_compose_copy_bg: false,
+                    origin,
+                    size: layer_size,
+                    scale,
+                    angles_z_rad: angles[2],
+                    parallax_depth,
+                    alpha_prop: obj.alpha.clone(),
+                    color_prop: obj.color.clone(),
+                    visible_prop: obj.visible.clone(),
+                    blend: BlendKind::Translucent,
+                    effects: Vec::new(),
+                    sprite_frames: Vec::new(),
+                    sprite_time: 0.0,
+                    sprite_idx: 0,
+                    puppet: None,
+                });
+                draw_order.push(DrawItem::ImageLayer(layer_idx));
+                text_layers.push(PreparedTextLayer {
+                    obj_idx: idx,
+                    layer_idx,
+                    tex_key,
+                    text_prop: text_prop.clone(),
+                    style,
+                    auto_size,
+                    last_text: initial_text,
+                    current_rgba,
+                    dirty: false,
+                });
+                continue;
+            }
+
             // 2. Particle systems (with recursive children sub-emitters)
             if let Some(particle_path) = obj.particle.as_deref() {
                 let mut queue: Vec<(String, [f32; 3], u8)> =
@@ -1994,6 +2104,8 @@ impl SceneWallpaper {
             ortho_height,
             hierarchy,
             layers,
+            text_layers,
+            text_rasterizer,
             particles,
             draw_order,
             sound_layers,
@@ -2014,6 +2126,91 @@ impl SceneWallpaper {
             paused: false,
             gpu: None,
         })
+    }
+
+    fn refresh_text_layers(&mut self) {
+        let Some(rast) = &mut self.text_rasterizer else {
+            return;
+        };
+        let script_layers = self.script_engine.as_ref().map(|e| &e.last_output().layers);
+        for tl in &mut self.text_layers {
+            let next_text = script_layers
+                .and_then(|ls| ls.get(tl.obj_idx))
+                .and_then(|l| l.text.as_deref())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| tl.text_prop.resolve_string("", &self.properties));
+            if next_text == tl.last_text {
+                continue;
+            }
+            let target_size = if tl.auto_size {
+                [0.0, 0.0]
+            } else {
+                self.layers[tl.layer_idx].size
+            };
+            let next_rgba = rast.rasterize(&next_text, &tl.style, target_size);
+            if tl.auto_size {
+                self.layers[tl.layer_idx].size = [next_rgba.width as f32, next_rgba.height as f32];
+            }
+            tl.last_text = next_text;
+            tl.current_rgba = next_rgba;
+            tl.dirty = true;
+        }
+    }
+
+    fn flush_dirty_text_layers(&mut self, gpu: &GpuContext) {
+        let Some(state) = &mut self.gpu else {
+            return;
+        };
+        for tl in &mut self.text_layers {
+            if !tl.dirty {
+                continue;
+            }
+            let w = tl.current_rgba.width.max(1);
+            let h = tl.current_rgba.height.max(1);
+            if let Some(entry) = state.textures.get_mut(&tl.tex_key)
+                && entry.tex_width == w
+                && entry.tex_height == h
+            {
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry._texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &tl.current_rgba.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * w),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                let tex = upload_rgba8_texture(gpu, &tl.tex_key, w, h, &tl.current_rgba.rgba);
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                state.textures.insert(
+                    tl.tex_key.clone(),
+                    GpuTexEntry {
+                        _texture: tex,
+                        view,
+                        tex_width: w,
+                        tex_height: h,
+                        img_width: w,
+                        img_height: h,
+                        tex0_format: 0,
+                        clamp_uvs: true,
+                        nearest: false,
+                        video_driver: None,
+                    },
+                );
+            }
+            tl.dirty = false;
+        }
     }
 
     fn ensure_gpu(&mut self, gpu: &GpuContext, target_format: wgpu::TextureFormat) {
@@ -2319,6 +2516,32 @@ impl SceneWallpaper {
                     warn!(texture = %vpath, %err, "failed to upload scene texture to GPU");
                 }
             }
+        }
+        for tl in &mut self.text_layers {
+            let tex = upload_rgba8_texture(
+                gpu,
+                &tl.tex_key,
+                tl.current_rgba.width,
+                tl.current_rgba.height,
+                &tl.current_rgba.rgba,
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            textures.insert(
+                tl.tex_key.clone(),
+                GpuTexEntry {
+                    _texture: tex,
+                    view,
+                    tex_width: tl.current_rgba.width,
+                    tex_height: tl.current_rgba.height,
+                    img_width: tl.current_rgba.width,
+                    img_height: tl.current_rgba.height,
+                    tex0_format: 0,
+                    clamp_uvs: true,
+                    nearest: false,
+                    video_driver: None,
+                },
+            );
+            tl.dirty = false;
         }
 
         // Particle shader & pipelines
@@ -2811,8 +3034,11 @@ impl WallpaperInstance for SceneWallpaper {
             self.muted = *muted;
             self.volume = volume.clamp(0.0, 1.0);
             self.properties = next_props;
-            if props_changed && let Some(eng) = &mut self.script_engine {
-                eng.update_user_properties(&self.properties);
+            if props_changed {
+                if let Some(eng) = &mut self.script_engine {
+                    eng.update_user_properties(&self.properties);
+                }
+                self.refresh_text_layers();
             }
             if (props_changed || audio_changed)
                 && let Some(lease) = &self.sound_lease
@@ -2902,6 +3128,7 @@ impl WallpaperInstance for SceneWallpaper {
                     &self.latest_audio,
                 );
             }
+            self.refresh_text_layers();
 
             // Step particle systems using live transforms, script overrides, cursor & FFT audio
             let script_part_ov = self
@@ -2954,6 +3181,7 @@ impl WallpaperInstance for SceneWallpaper {
         physical_size: [u32; 2],
     ) -> Result<()> {
         self.ensure_gpu(gpu, format);
+        self.flush_dirty_text_layers(gpu);
 
         let dt = Duration::from_secs_f32(self.last_dt_secs);
         // Step 1: Advance any embedded MP4-in-TEX video textures.

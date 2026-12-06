@@ -41,6 +41,7 @@ bytemuck = { version = "1.21", features = ["derive"] }
 calloop = { version = "0.14.3", features = ["signals"] }
 calloop-wayland-source = "0.4.1"
 clap = { version = "4.5", features = ["derive"] }
+cosmic-text = "0.19"
 directories = "6.0"
 ffmpeg-the-third = { version = "6.0.0", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }

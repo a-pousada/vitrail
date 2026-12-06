@@ -8860,6 +8860,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytemuck",
+ "cosmic-text",
  "directories",
  "ffmpeg-the-third",
  "libpulse-binding",

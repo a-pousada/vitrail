@@ -153,6 +153,24 @@ impl SceneValue<String> {
             .map(|s| parse_vec3(s, default))
             .unwrap_or(default)
     }
+
+    pub fn resolve_string(
+        &self,
+        default: &str,
+        overrides: &BTreeMap<String, ScenePropertyValue>,
+    ) -> String {
+        if let Some(key) = &self.user_property
+            && let Some(ov) = overrides.get(key)
+        {
+            return match ov {
+                ScenePropertyValue::String(s) => s.clone(),
+                ScenePropertyValue::Bool(b) => b.to_string(),
+                ScenePropertyValue::Float(f) => f.to_string(),
+                ScenePropertyValue::Color(c) => format!("{} {} {}", c[0], c[1], c[2]),
+            };
+        }
+        self.value.as_deref().unwrap_or(default).to_string()
+    }
 }
 
 pub fn parse_vec2(raw: &str, default: [f32; 2]) -> [f32; 2] {
@@ -351,6 +369,21 @@ pub struct AnimationLayerDef {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct TextDropShadowDef {
+    pub enabled: bool,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub alpha: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub blur: SceneValue<f32>,
+    pub color: SceneValue<String>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub distance: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub direction: SceneValue<f32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct SceneObject {
     pub id: Option<i64>,
     pub parent: Option<i64>,
@@ -359,6 +392,23 @@ pub struct SceneObject {
     pub particle: Option<String>,
     pub model: Option<String>,
     pub text: Option<SceneValue<String>>,
+    pub font: Option<String>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub pointsize: SceneValue<f32>,
+    pub horizontalalign: Option<String>,
+    pub verticalalign: Option<String>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub padding: SceneValue<f32>,
+    pub opaquebackground: SceneValue<bool>,
+    pub backgroundcolor: SceneValue<String>,
+    pub limitwidth: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub maxwidth: SceneValue<f32>,
+    pub limitrows: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub maxrows: SceneValue<f32>,
+    pub ellipsis: SceneValue<bool>,
+    pub dropshadow: Option<Value>,
     pub sound: Option<Vec<Value>>,
     #[serde(default)]
     pub playbackmode: Option<String>,
@@ -406,6 +456,19 @@ impl SceneObject {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Safely decodes `dropshadow` whether it appears as an object, boolean, or null.
+    pub fn parsed_dropshadow(&self) -> Option<TextDropShadowDef> {
+        let val = self.dropshadow.as_ref()?;
+        match val {
+            Value::Bool(true) => Some(TextDropShadowDef {
+                enabled: true,
+                ..Default::default()
+            }),
+            Value::Object(_) => serde_json::from_value::<TextDropShadowDef>(val.clone()).ok(),
+            _ => None,
+        }
     }
 }
 
@@ -631,5 +694,51 @@ mod tests {
         let mut ov = BTreeMap::new();
         ov.insert("music".to_string(), ScenePropertyValue::Float(0.8));
         assert!((obj.volume.resolve(1.0, &ov) - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_text_object_with_styling_and_dropshadow_variants() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 10,
+                    "name": "Clock",
+                    "text": { "value": "12:34", "script": "export function update(v) { return v; }" },
+                    "font": "systemfont_Arial",
+                    "pointsize": 48,
+                    "horizontalalign": "center",
+                    "verticalalign": "center",
+                    "padding": "8.0",
+                    "opaquebackground": true,
+                    "backgroundcolor": "0.1 0.2 0.3",
+                    "limitwidth": true,
+                    "maxwidth": { "value": 400.0 },
+                    "limitrows": true,
+                    "maxrows": 2,
+                    "ellipsis": true,
+                    "dropshadow": { "enabled": true, "alpha": 0.8, "blur": 4, "color": "0 0 0", "distance": 3, "direction": 45 }
+                },
+                {
+                    "id": 11,
+                    "name": "Plain",
+                    "text": "Hello",
+                    "dropshadow": false
+                }
+            ]
+        }"#;
+        let doc: SceneDocument = parse_json_lenient(json).expect("text parse");
+        let clock = &doc.objects[0];
+        assert_eq!(clock.font.as_deref(), Some("systemfont_Arial"));
+        assert!((clock.pointsize.resolve(16.0, &BTreeMap::new()) - 48.0).abs() < 1e-4);
+        assert_eq!(clock.horizontalalign.as_deref(), Some("center"));
+        assert!(clock.opaquebackground.resolve(false, &BTreeMap::new()));
+        assert!((clock.padding.resolve(0.0, &BTreeMap::new()) - 8.0).abs() < 1e-4);
+        assert!((clock.maxwidth.resolve(0.0, &BTreeMap::new()) - 400.0).abs() < 1e-4);
+        let ds = clock.parsed_dropshadow().expect("dropshadow object");
+        assert!(ds.enabled);
+        assert!((ds.distance.resolve(0.0, &BTreeMap::new()) - 3.0).abs() < 1e-4);
+
+        let plain = &doc.objects[1];
+        assert!(plain.parsed_dropshadow().is_none());
     }
 }

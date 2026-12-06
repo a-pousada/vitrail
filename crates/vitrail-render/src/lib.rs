@@ -6,6 +6,7 @@ pub mod scene;
 pub mod scene_audio;
 pub mod scenescript;
 pub mod surface;
+pub mod text;
 pub mod video;
 
 pub use audio_fft::{AudioSpectrumFrame, DemandAudioMonitor};
