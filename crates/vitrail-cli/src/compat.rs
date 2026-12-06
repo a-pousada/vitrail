@@ -2,8 +2,11 @@ use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use vitrail_format::mdl::MdlMesh;
+use vitrail_format::particle::ParticleDocument;
 use vitrail_format::scene::{
-    EffectDocument, MaterialDocument, ModelDocument, SceneDocument, parse_json_lenient,
+    EffectDocument, MaterialDocument, ModelDocument, SceneDocument, extract_shader_constant_script,
+    parse_json_lenient,
 };
 use vitrail_format::tex::{TexImage, TexPayload};
 use vitrail_format::vfs::SceneVfs;
@@ -31,12 +34,20 @@ pub struct CompatScanReport {
     pub tex_ok: usize,
     pub tex_mp4: usize,
     pub tex_embedded_image: usize,
+    pub mdl_total: usize,
+    pub mdl_ok: usize,
+    pub particles_total: usize,
+    pub particles_ok: usize,
+    pub scripts_total: usize,
+    pub solid_layers_total: usize,
     pub shader_passes_total: usize,
     pub shader_passes_ok: usize,
     pub unique_shaders_total: usize,
     pub unique_shaders_ok: usize,
     pub pkg_pass_rate_pct: f64,
     pub tex_pass_rate_pct: f64,
+    pub mdl_pass_rate_pct: f64,
+    pub particles_pass_rate_pct: f64,
     pub shader_pass_rate_pct: f64,
     pub unique_shader_pass_rate_pct: f64,
     pub top_failures: Vec<FailureBucket>,
@@ -128,6 +139,12 @@ pub fn run_compat_scan(dir: Option<PathBuf>) -> Result<CompatScanReport> {
     let mut tex_ok = 0usize;
     let mut tex_mp4 = 0usize;
     let mut tex_embedded_image = 0usize;
+    let mut mdl_total = 0usize;
+    let mut mdl_ok = 0usize;
+    let mut particles_total = 0usize;
+    let mut particles_ok = 0usize;
+    let mut scripts_total = 0usize;
+    let mut solid_layers_total = 0usize;
     let mut shader_passes_total = 0usize;
     let mut shader_passes_ok = 0usize;
 
@@ -158,10 +175,11 @@ pub fn run_compat_scan(dir: Option<PathBuf>) -> Result<CompatScanReport> {
             }
         };
 
-        // Scan every .tex entry inside scene.pkg.
+        // Scan every .tex, .mdl, and particles/*.json entry inside scene.pkg.
         if let Some(pkg) = &vfs.pkg {
             for ent in pkg.entries() {
-                if ent.path.to_ascii_lowercase().ends_with(".tex") {
+                let lower = ent.path.to_ascii_lowercase();
+                if lower.ends_with(".tex") {
                     tex_total += 1;
                     if let Some(bytes) = pkg.get(&ent.path) {
                         match TexImage::from_bytes(bytes) {
@@ -177,6 +195,35 @@ pub fn run_compat_scan(dir: Option<PathBuf>) -> Result<CompatScanReport> {
                                 record_failure(
                                     &mut failure_buckets,
                                     format!("tex-parse: {err}"),
+                                    format!("{id}:{}", ent.path),
+                                );
+                            }
+                        }
+                    }
+                } else if lower.ends_with(".mdl") {
+                    mdl_total += 1;
+                    if let Some(bytes) = pkg.get(&ent.path) {
+                        match MdlMesh::from_bytes(bytes) {
+                            Ok(_) => mdl_ok += 1,
+                            Err(err) => {
+                                record_failure(
+                                    &mut failure_buckets,
+                                    format!("mdl-parse: {err}"),
+                                    format!("{id}:{}", ent.path),
+                                );
+                            }
+                        }
+                    }
+                } else if lower.starts_with("particles/") && lower.ends_with(".json") {
+                    particles_total += 1;
+                    if let Some(bytes) = pkg.get(&ent.path) {
+                        let s = String::from_utf8_lossy(bytes);
+                        match ParticleDocument::from_json_str(&s) {
+                            Ok(_) => particles_ok += 1,
+                            Err(err) => {
+                                record_failure(
+                                    &mut failure_buckets,
+                                    format!("particle-parse: {err}"),
                                     format!("{id}:{}", ent.path),
                                 );
                             }
@@ -256,20 +303,70 @@ pub fn run_compat_scan(dir: Option<PathBuf>) -> Result<CompatScanReport> {
         };
 
         for obj in &scene.objects {
+            if obj.visible.script.is_some() {
+                scripts_total += 1;
+            }
+            if obj.alpha.script.is_some() {
+                scripts_total += 1;
+            }
+            if obj.origin.script.is_some() {
+                scripts_total += 1;
+            }
+            if obj.scale.script.is_some() {
+                scripts_total += 1;
+            }
+            if obj.angles.script.is_some() {
+                scripts_total += 1;
+            }
+            if obj.color.script.is_some() {
+                scripts_total += 1;
+            }
+            if obj.text.as_ref().is_some_and(|t| t.script.is_some()) {
+                scripts_total += 1;
+            }
+            if let Some(io) = &obj.instanceoverride {
+                for has in [
+                    io.rate.script.is_some(),
+                    io.lifetime.script.is_some(),
+                    io.alpha.script.is_some(),
+                    io.count.script.is_some(),
+                    io.size.script.is_some(),
+                    io.speed.script.is_some(),
+                ] {
+                    if has {
+                        scripts_total += 1;
+                    }
+                }
+            }
             if let Some(model_path) = obj.image.as_deref()
                 && let Some(model_str) = vfs.read_string(model_path)
                 && let Ok(model) = parse_json_lenient::<ModelDocument>(&model_str)
-                && let Some(mat_str) = vfs.read_string(&model.material)
-                && let Ok(mat) = parse_json_lenient::<MaterialDocument>(&mat_str)
             {
-                for pass in &mat.passes {
-                    if !pass.shader.is_empty() {
-                        test_shader(&pass.shader, &pass.combos);
+                if model.solidlayer {
+                    solid_layers_total += 1;
+                }
+                if let Some(mat_str) = vfs.read_string(&model.material)
+                    && let Ok(mat) = parse_json_lenient::<MaterialDocument>(&mat_str)
+                {
+                    for pass in &mat.passes {
+                        if !pass.shader.is_empty() {
+                            test_shader(&pass.shader, &pass.combos);
+                        }
                     }
                 }
             }
 
             for eff_ov in &obj.effects {
+                if eff_ov.visible.script.is_some() {
+                    scripts_total += 1;
+                }
+                for p_ov in &eff_ov.passes {
+                    for raw_val in p_ov.constantshadervalues.values() {
+                        if extract_shader_constant_script(raw_val).is_some() {
+                            scripts_total += 1;
+                        }
+                    }
+                }
                 let Some(eff_str) = vfs.read_string(&eff_ov.file) else {
                     continue;
                 };
@@ -331,12 +428,20 @@ pub fn run_compat_scan(dir: Option<PathBuf>) -> Result<CompatScanReport> {
         tex_ok,
         tex_mp4,
         tex_embedded_image,
+        mdl_total,
+        mdl_ok,
+        particles_total,
+        particles_ok,
+        scripts_total,
+        solid_layers_total,
         shader_passes_total,
         shader_passes_ok,
         unique_shaders_total,
         unique_shaders_ok,
         pkg_pass_rate_pct: pct(pkgs_ok, pkgs_total),
         tex_pass_rate_pct: pct(tex_ok, tex_total),
+        mdl_pass_rate_pct: pct(mdl_ok, mdl_total),
+        particles_pass_rate_pct: pct(particles_ok, particles_total),
         shader_pass_rate_pct: pct(shader_passes_ok, shader_passes_total),
         unique_shader_pass_rate_pct: pct(unique_shaders_ok, unique_shaders_total),
         top_failures,
@@ -366,6 +471,18 @@ pub fn print_compat_report(report: &CompatScanReport) {
         report.tex_pass_rate_pct,
         report.tex_mp4,
         report.tex_embedded_image
+    );
+    println!(
+        "MDL puppets    : {}/{} ({:.1}%)",
+        report.mdl_ok, report.mdl_total, report.mdl_pass_rate_pct
+    );
+    println!(
+        "Particles JSON : {}/{} ({:.1}%)",
+        report.particles_ok, report.particles_total, report.particles_pass_rate_pct
+    );
+    println!(
+        "SceneScripts   : {} | Solid layers: {}",
+        report.scripts_total, report.solid_layers_total
     );
     println!(
         "Shader passes  : {}/{} ({:.1}%)",

@@ -1,0 +1,43 @@
+struct ParticleUniforms {
+    mvp: mat4x4<f32>,
+    color_tint: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_part: ParticleUniforms;
+
+@group(1) @binding(0)
+var t_sprite: texture_2d<f32>;
+@group(1) @binding(1)
+var s_sprite: sampler;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) tex_coord: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.clip_pos = u_part.mvp * vec4<f32>(in.position, 1.0);
+    out.uv = in.tex_coord;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(t_sprite, s_sprite, in.uv);
+    let col = texel * in.color * u_part.color_tint;
+    if (col.a < 0.001) {
+        discard;
+    }
+    return col;
+}

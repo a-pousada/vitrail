@@ -1,3 +1,12 @@
+use crate::audio_fft::{AudioSpectrumFrame, DemandAudioMonitor};
+use crate::particles::{
+    PARTICLE_WGSL, ParticleRuntimeOverrides, ParticleSystemInstance, ParticleUniforms,
+    ParticleVertex, generate_soft_radial_glow_rgba,
+};
+use crate::scenescript::{
+    ParticleOverrideField, SceneScriptEngine, ScriptBindingSpec, ScriptLayerInit, ScriptTarget,
+    ScriptVal,
+};
 use crate::{GpuContext, SharedVideoPool, VideoWallpaper, WallpaperInstance};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -6,9 +15,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
+use vitrail_format::mdl::{MdlAnimPlayback, MdlMesh};
+use vitrail_format::particle::ParticleDocument;
 use vitrail_format::scene::{
-    EffectDocument, MaterialDocument, ModelDocument, SceneDocument, parse_json_lenient, parse_vec2,
-    parse_vec3, resolve_shader_constant,
+    AnimationLayerDef, EffectDocument, MaterialDocument, ModelDocument, ParticleInstanceOverride,
+    SceneDocument, extract_shader_constant_script, parse_json_lenient, parse_vec2, parse_vec3,
+    resolve_shader_constant,
 };
 use vitrail_format::tex::{TexFlags, TexFormat, TexImage, TexPayload, decode_bc_to_rgba8};
 use vitrail_format::vfs::SceneVfs;
@@ -22,7 +34,11 @@ pub const SCENE_BLIT_WGSL: &str = include_str!("shaders/scene_blit.wgsl");
 const MAX_SCENE_FBO_DIM: u32 = 3840;
 const MAX_EFFECT_FBO_DIM: u32 = 2048;
 const QUAD_UBO_STRIDE: u64 = 256;
-const MAX_QUAD_DRAWS: usize = 512;
+const MAX_QUAD_DRAWS: usize = 2048;
+const MAX_PARTICLE_DRAWS: usize = 256;
+const INITIAL_PARTICLE_VB_VERTS: usize = 16_384;
+const SOLID_WHITE_TEX_KEY: &str = "__vitrail_solid_white__";
+const PARTICLE_GLOW_TEX_KEY: &str = "__vitrail_particle_glow__";
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -126,6 +142,8 @@ impl BlendKind {
 }
 
 struct PreparedEffectPass {
+    effect_idx: usize,
+    pass_idx: usize,
     shader_name: String,
     program: CompiledShaderProgram,
     constants: BTreeMap<String, Value>,
@@ -134,7 +152,13 @@ struct PreparedEffectPass {
     blend: BlendKind,
 }
 
+struct PreparedPuppet {
+    mesh: MdlMesh,
+    anim_layers: Vec<AnimationLayerDef>,
+}
+
 struct PreparedLayer {
+    obj_idx: usize,
     name: String,
     base_tex_path: String,
     origin: [f32; 3],
@@ -150,6 +174,46 @@ struct PreparedLayer {
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     sprite_time: f32,
     sprite_idx: usize,
+    puppet: Option<PreparedPuppet>,
+}
+
+struct PreparedParticleLayer {
+    obj_idx: usize,
+    name: String,
+    origin: [f32; 3],
+    child_offset: [f32; 3],
+    scale: [f32; 3],
+    parallax_depth: [f32; 2],
+    alpha_prop: vitrail_format::SceneValue<f32>,
+    color_prop: vitrail_format::SceneValue<String>,
+    visible_prop: vitrail_format::SceneValue<bool>,
+    instance_override: Option<ParticleInstanceOverride>,
+    tex_path: String,
+    sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
+    atlas_size: [u32; 2],
+    blend: BlendKind,
+    system: ParticleSystemInstance,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DrawItem {
+    ImageLayer(usize),
+    ParticleLayer(usize),
+}
+
+struct ObjectHierarchyNode {
+    parent_idx: Option<usize>,
+    origin: [f32; 3],
+    scale: [f32; 3],
+    angles: [f32; 3],
+    visible_prop: vitrail_format::SceneValue<bool>,
+    alpha_prop: vitrail_format::SceneValue<f32>,
+}
+
+struct GpuPuppetBuffers {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
 }
 
 struct GpuTexEntry {
@@ -184,6 +248,13 @@ struct SceneGpuState {
     quad_bgl: wgpu::BindGroupLayout,
     quad_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
     quad_uniform_buf: wgpu::Buffer,
+    particle_u_bgl: wgpu::BindGroupLayout,
+    particle_t_bgl: wgpu::BindGroupLayout,
+    particle_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
+    particle_uniform_buf: wgpu::Buffer,
+    particle_vb: wgpu::Buffer,
+    particle_vb_cap: usize,
+    puppet_buffers: HashMap<usize, GpuPuppetBuffers>,
     present_bgl: wgpu::BindGroupLayout,
     present_pipeline: wgpu::RenderPipeline,
     present_format: wgpu::TextureFormat,
@@ -209,9 +280,18 @@ pub struct SceneWallpaper {
     scene: SceneDocument,
     ortho_width: u32,
     ortho_height: u32,
+    hierarchy: Vec<ObjectHierarchyNode>,
     layers: Vec<PreparedLayer>,
+    particles: Vec<PreparedParticleLayer>,
+    draw_order: Vec<DrawItem>,
     raw_textures: HashMap<String, TexImage>,
     any_shader_uses_pointer: bool,
+    any_shader_uses_audio: bool,
+    any_particle_uses_pointer: bool,
+    any_particle_uses_audio: bool,
+    script_engine: Option<SceneScriptEngine>,
+    audio_monitor: DemandAudioMonitor,
+    latest_audio: AudioSpectrumFrame,
     elapsed_secs: f32,
     last_dt_secs: f32,
     pointer_target: [f32; 2],
@@ -617,7 +697,12 @@ fn write_f32_slice(buf: &mut [u8], offset: usize, vals: &[f32]) {
 fn write_uniform_value(buf: &mut [u8], field: &UniformField, vals: &[f32]) {
     match field.ty {
         UniformGlslType::Float => {
-            if let Some(&v) = vals.first() {
+            if let Some(arr_len) = field.array_len {
+                // GLSL std140 array elements are 16-byte aligned (stride = 16 bytes)
+                for (i, &v) in vals.iter().take(arr_len).enumerate() {
+                    write_f32_slice(buf, field.offset + i * 16, &[v]);
+                }
+            } else if let Some(&v) = vals.first() {
                 write_f32_slice(buf, field.offset, &[v]);
             }
         }
@@ -857,6 +942,51 @@ fn create_quad_pipeline(
         })
 }
 
+fn ortho_particle_mvp(ortho_w: f32, ortho_h: f32, off_x: f32, off_y: f32) -> [[f32; 4]; 4] {
+    let sx = 2.0 / ortho_w.max(1.0);
+    let sy = 2.0 / ortho_h.max(1.0);
+    [
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [off_x * sx - 1.0, off_y * sy - 1.0, 0.0, 1.0],
+    ]
+}
+
+fn create_particle_pipeline(
+    gpu: &GpuContext,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    blend: BlendKind,
+) -> wgpu::RenderPipeline {
+    gpu.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&format!("vitrail-scene-particle-{blend:?}")),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(ParticleVertex::desc())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: blend.to_wgpu(),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+}
+
 fn create_present_pipeline(
     gpu: &GpuContext,
     shader: &wgpu::ShaderModule,
@@ -949,65 +1079,36 @@ impl SceneWallpaper {
         }
 
         let mut layers = Vec::new();
+        let mut particles = Vec::new();
+        let mut draw_order = Vec::new();
         let mut any_shader_uses_pointer = false;
+        let mut any_shader_uses_audio = false;
+        let mut any_particle_uses_pointer = false;
+        let mut any_particle_uses_audio = false;
         let mut compiled_effects_count = 0usize;
         let mut skipped_effects_count = 0usize;
+        let mut puppet_count = 0usize;
+        let mut solid_count = 0usize;
+
+        let id_to_obj_idx: HashMap<i64, usize> = scene
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.id.map(|id| (id, i)))
+            .collect();
+
+        let default_center = [ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0];
+        let mut hierarchy = Vec::with_capacity(scene.objects.len());
+        let mut script_layer_inits = Vec::with_capacity(scene.objects.len());
+        let mut script_specs: Vec<ScriptBindingSpec> = Vec::new();
 
         for (idx, obj) in scene.objects.iter().enumerate() {
-            let Some(model_path) = obj.image.as_deref() else {
-                continue;
-            };
-            let Some(model_str) = vfs.read_string(model_path) else {
-                debug!(model = %model_path, "missing image model JSON");
-                continue;
-            };
-            let Ok(model) = parse_json_lenient::<ModelDocument>(&model_str) else {
-                warn!(model = %model_path, "failed to parse image model JSON");
-                continue;
-            };
-            let Some(mat_str) = vfs.read_string(&model.material) else {
-                debug!(material = %model.material, "missing material JSON");
-                continue;
-            };
-            let Ok(material) = parse_json_lenient::<MaterialDocument>(&mat_str) else {
-                warn!(material = %model.material, "failed to parse material JSON");
-                continue;
-            };
-            let Some(base_pass) = material.passes.first() else {
-                continue;
-            };
-            let Some(base_tex_ref) = base_pass.textures.first().and_then(|t| t.as_deref()) else {
-                continue;
-            };
-            let Some(base_tex_path) = load_tex(&vfs, &mut raw_textures, base_tex_ref) else {
-                continue;
-            };
-            let tex_meta = &raw_textures[&base_tex_path];
-            let img_width = tex_meta.image_width.max(1);
-            let img_height = tex_meta.image_height.max(1);
-            let sprite_frames = tex_meta.spritesheet_frames.clone();
-
-            let default_size = [
-                model.width.unwrap_or(img_width as f32),
-                model.height.unwrap_or(img_height as f32),
-            ];
-            let size = obj
-                .size
-                .value
-                .as_deref()
-                .map(|s| parse_vec2(s, default_size))
-                .unwrap_or(default_size);
             let origin = obj
                 .origin
                 .value
                 .as_deref()
-                .map(|s| {
-                    parse_vec3(
-                        s,
-                        [ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0],
-                    )
-                })
-                .unwrap_or([ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0]);
+                .map(|s| parse_vec3(s, default_center))
+                .unwrap_or(default_center);
             let scale = obj
                 .scale
                 .value
@@ -1026,156 +1127,551 @@ impl SceneWallpaper {
                 .as_deref()
                 .map(|s| parse_vec2(s, [1.0, 1.0]))
                 .unwrap_or([1.0, 1.0]);
+            let size_hint = obj
+                .size
+                .value
+                .as_deref()
+                .map(|s| parse_vec2(s, [ortho_width as f32, ortho_height as f32]))
+                .unwrap_or([ortho_width as f32, ortho_height as f32]);
+            let visible_init = obj.visible.resolve(true, properties);
+            let alpha_init = obj.alpha.resolve(1.0, properties);
+            let color_init = obj.color.resolve_color([1.0, 1.0, 1.0], properties);
 
-            // Prepare effect passes for this image layer (keep property-bound effects live-toggleable).
-            let mut prepared_effects = Vec::new();
-            for eff_ov in &obj.effects {
-                if eff_ov.visible.user_property.is_none()
-                    && !eff_ov.visible.resolve(true, properties)
-                {
-                    continue;
+            hierarchy.push(ObjectHierarchyNode {
+                parent_idx: obj.parent.and_then(|pid| id_to_obj_idx.get(&pid).copied()),
+                origin,
+                scale,
+                angles,
+                visible_prop: obj.visible.clone(),
+                alpha_prop: obj.alpha.clone(),
+            });
+
+            script_layer_inits.push(ScriptLayerInit {
+                index: idx,
+                id: obj.id.unwrap_or(idx as i64),
+                name: obj.name.clone().unwrap_or_else(|| format!("layer-{idx}")),
+                visible: visible_init,
+                alpha: alpha_init,
+                origin,
+                scale,
+                angles,
+                size: size_hint,
+                color: color_init,
+                parallax_depth,
+                effect_names: obj
+                    .effects
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.name.clone().unwrap_or_else(|| e.file.clone()),
+                            e.visible.resolve(true, properties),
+                        )
+                    })
+                    .collect(),
+                anim_layer_names: obj
+                    .animationlayers
+                    .iter()
+                    .map(|al| {
+                        (
+                            al.name.clone().unwrap_or_default(),
+                            al.rate.resolve(1.0, properties),
+                            al.blend.resolve(1.0, properties),
+                            al.visible.resolve(true, properties),
+                        )
+                    })
+                    .collect(),
+            });
+
+            // Collect SceneScript bindings on this object
+            if let Some(src) = &obj.visible.script {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerVisible,
+                    source: src.clone(),
+                    script_properties: obj.visible.script_properties.clone(),
+                    initial_value: ScriptVal::Bool(visible_init),
+                });
+            }
+            if let Some(src) = &obj.alpha.script {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerAlpha,
+                    source: src.clone(),
+                    script_properties: obj.alpha.script_properties.clone(),
+                    initial_value: ScriptVal::Float(alpha_init),
+                });
+            }
+            if let Some(src) = &obj.origin.script {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerOrigin,
+                    source: src.clone(),
+                    script_properties: obj.origin.script_properties.clone(),
+                    initial_value: ScriptVal::Vec3(origin),
+                });
+            }
+            if let Some(src) = &obj.scale.script {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerScale,
+                    source: src.clone(),
+                    script_properties: obj.scale.script_properties.clone(),
+                    initial_value: ScriptVal::Vec3(scale),
+                });
+            }
+            if let Some(src) = &obj.angles.script {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerAngles,
+                    source: src.clone(),
+                    script_properties: obj.angles.script_properties.clone(),
+                    initial_value: ScriptVal::Vec3(angles),
+                });
+            }
+            if let Some(src) = &obj.color.script {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerColor,
+                    source: src.clone(),
+                    script_properties: obj.color.script_properties.clone(),
+                    initial_value: ScriptVal::Vec3(color_init),
+                });
+            }
+            if let Some(txt) = &obj.text
+                && let Some(src) = &txt.script
+            {
+                script_specs.push(ScriptBindingSpec {
+                    layer_index: idx,
+                    target: ScriptTarget::LayerText,
+                    source: src.clone(),
+                    script_properties: txt.script_properties.clone(),
+                    initial_value: ScriptVal::String(txt.value.clone().unwrap_or_default()),
+                });
+            }
+            for (ei, eff_ov) in obj.effects.iter().enumerate() {
+                if let Some(src) = &eff_ov.visible.script {
+                    script_specs.push(ScriptBindingSpec {
+                        layer_index: idx,
+                        target: ScriptTarget::EffectVisible { effect_index: ei },
+                        source: src.clone(),
+                        script_properties: eff_ov.visible.script_properties.clone(),
+                        initial_value: ScriptVal::Bool(eff_ov.visible.resolve(true, properties)),
+                    });
                 }
-                let Some(eff_str) = vfs.read_string(&eff_ov.file) else {
-                    skipped_effects_count += 1;
-                    continue;
-                };
-                let Ok(eff_doc) = parse_json_lenient::<EffectDocument>(&eff_str) else {
-                    skipped_effects_count += 1;
-                    continue;
-                };
-
-                for (pass_i, pass_ref) in eff_doc.passes.iter().enumerate() {
-                    let Some(mat_path) = pass_ref.material.as_deref() else {
-                        continue;
-                    };
-                    let Some(eff_mat_str) = vfs.read_string(mat_path) else {
-                        skipped_effects_count += 1;
-                        continue;
-                    };
-                    let Ok(eff_mat) = parse_json_lenient::<MaterialDocument>(&eff_mat_str) else {
-                        skipped_effects_count += 1;
-                        continue;
-                    };
-                    let Some(mat_pass) = eff_mat.passes.first() else {
-                        continue;
-                    };
-
-                    let mut combos = mat_pass.combos.clone();
-                    let mut constants = mat_pass.constantshadervalues.clone();
-                    let mut textures = mat_pass.textures.clone();
-                    if let Some(ov_pass) = eff_ov.passes.get(pass_i) {
-                        for (k, v) in &ov_pass.combos {
-                            combos.insert(k.clone(), *v);
-                        }
-                        for (k, v) in &ov_pass.constantshadervalues {
-                            constants.insert(k.clone(), v.clone());
-                        }
-                        for (slot, ov_tex) in ov_pass.textures.iter().enumerate() {
-                            if slot >= textures.len() {
-                                textures.resize(slot + 1, None);
-                            }
-                            if ov_tex.is_some() {
-                                textures[slot] = ov_tex.clone();
-                            }
-                        }
-                    }
-
-                    let Some((vert_src, frag_src)) = vfs.read_shader_sources(&mat_pass.shader)
-                    else {
-                        skipped_effects_count += 1;
-                        continue;
-                    };
-
-                    match compile_we_shader_pair(
-                        &vert_src,
-                        &frag_src,
-                        &combos,
-                        &include_loader,
-                        cache_dir.as_deref(),
-                    ) {
-                        Ok(program) => {
-                            if program.reflection.uses_pointer {
-                                any_shader_uses_pointer = true;
-                            }
-                            let max_slot = textures.len().max(
-                                program
-                                    .reflection
-                                    .textures
-                                    .iter()
-                                    .map(|tb| tb.slot as usize + 1)
-                                    .max()
-                                    .unwrap_or(0),
-                            );
-                            let mut aux_textures = Vec::with_capacity(max_slot);
-                            for slot in 0..max_slot {
-                                if slot == 0 {
-                                    aux_textures.push(None);
-                                } else {
-                                    let explicit_ref =
-                                        textures.get(slot).and_then(Option::as_deref);
-                                    let default_ref = program
-                                        .reflection
-                                        .textures
-                                        .iter()
-                                        .find(|tb| tb.slot as usize == slot)
-                                        .and_then(|tb| tb.default_texture.as_deref());
-                                    aux_textures.push(
-                                        explicit_ref
-                                            .or(default_ref)
-                                            .and_then(|r| load_tex(&vfs, &mut raw_textures, r)),
-                                    );
-                                }
-                            }
-                            compiled_effects_count += 1;
-                            prepared_effects.push(PreparedEffectPass {
-                                shader_name: mat_pass.shader.clone(),
-                                program,
-                                constants,
-                                aux_textures,
-                                visible_prop: eff_ov.visible.clone(),
-                                blend: BlendKind::Opaque,
+                for (pi, p_ov) in eff_ov.passes.iter().enumerate() {
+                    for (uname, raw_val) in &p_ov.constantshadervalues {
+                        if let Some((src, sprops)) = extract_shader_constant_script(raw_val) {
+                            let init_vals = resolve_shader_constant(raw_val, properties)
+                                .unwrap_or_else(|| vec![0.0]);
+                            script_specs.push(ScriptBindingSpec {
+                                layer_index: idx,
+                                target: ScriptTarget::EffectConstant {
+                                    effect_index: ei,
+                                    pass_index: pi,
+                                    uniform_name: uname.clone(),
+                                },
+                                source: src,
+                                script_properties: sprops,
+                                initial_value: ScriptVal::Floats(init_vals),
                             });
-                        }
-                        Err(err) => {
-                            skipped_effects_count += 1;
-                            warn!(
-                                shader = %mat_pass.shader,
-                                error = %err,
-                                "skipping effect pass that failed WGSL compilation"
-                            );
                         }
                     }
                 }
             }
+            if let Some(io) = &obj.instanceoverride {
+                let mut push_part_script =
+                    |sv: &vitrail_format::SceneValue<f32>, field: ParticleOverrideField| {
+                        if let Some(src) = &sv.script {
+                            script_specs.push(ScriptBindingSpec {
+                                layer_index: idx,
+                                target: ScriptTarget::ParticleOverride { field },
+                                source: src.clone(),
+                                script_properties: sv.script_properties.clone(),
+                                initial_value: ScriptVal::Float(sv.resolve(1.0, properties)),
+                            });
+                        }
+                    };
+                push_part_script(&io.rate, ParticleOverrideField::Rate);
+                push_part_script(&io.lifetime, ParticleOverrideField::Lifetime);
+                push_part_script(&io.alpha, ParticleOverrideField::Alpha);
+                push_part_script(&io.count, ParticleOverrideField::Count);
+                push_part_script(&io.size, ParticleOverrideField::Size);
+                push_part_script(&io.speed, ParticleOverrideField::Speed);
+            }
 
-            layers.push(PreparedLayer {
-                name: obj.name.clone().unwrap_or_else(|| format!("layer-{idx}")),
-                base_tex_path,
-                origin,
-                size,
-                scale,
-                angles_z_rad: angles[2],
-                parallax_depth,
-                alpha_prop: obj.alpha.clone(),
-                color_prop: obj.color.clone(),
-                visible_prop: obj.visible.clone(),
-                blend: BlendKind::from_we_str(base_pass.blending.as_deref()),
-                effects: prepared_effects,
-                sprite_frames,
-                sprite_time: 0.0,
-                sprite_idx: 0,
-            });
+            // 1. Image / Solid / Puppet layers
+            if let Some(model_path) = obj.image.as_deref() {
+                let Some(model_str) = vfs.read_string(model_path) else {
+                    debug!(model = %model_path, "missing image model JSON");
+                    continue;
+                };
+                let Ok(model) = parse_json_lenient::<ModelDocument>(&model_str) else {
+                    warn!(model = %model_path, "failed to parse image model JSON");
+                    continue;
+                };
+                let Some(mat_str) = vfs.read_string(&model.material) else {
+                    debug!(material = %model.material, "missing material JSON");
+                    continue;
+                };
+                let Ok(material) = parse_json_lenient::<MaterialDocument>(&mat_str) else {
+                    warn!(material = %model.material, "failed to parse material JSON");
+                    continue;
+                };
+                let Some(base_pass) = material.passes.first() else {
+                    continue;
+                };
+
+                let is_solid = model.solidlayer
+                    || base_pass.shader.eq_ignore_ascii_case("flat")
+                    || base_pass
+                        .textures
+                        .first()
+                        .and_then(|t| t.as_deref())
+                        .is_none();
+
+                let (base_tex_path, img_width, img_height, sprite_frames) = if is_solid {
+                    solid_count += 1;
+                    (
+                        SOLID_WHITE_TEX_KEY.to_string(),
+                        model.width.unwrap_or(100.0).max(1.0) as u32,
+                        model.height.unwrap_or(100.0).max(1.0) as u32,
+                        Vec::new(),
+                    )
+                } else {
+                    let Some(base_tex_ref) = base_pass.textures.first().and_then(|t| t.as_deref())
+                    else {
+                        continue;
+                    };
+                    let Some(tex_path) = load_tex(&vfs, &mut raw_textures, base_tex_ref) else {
+                        continue;
+                    };
+                    let tex_meta = &raw_textures[&tex_path];
+                    (
+                        tex_path,
+                        tex_meta.image_width.max(1),
+                        tex_meta.image_height.max(1),
+                        tex_meta.spritesheet_frames.clone(),
+                    )
+                };
+
+                let puppet = model.puppet.as_deref().and_then(|mdl_path| {
+                    let bytes = vfs.read_bytes(mdl_path)?;
+                    match MdlMesh::from_bytes(&bytes) {
+                        Ok(mesh) => {
+                            puppet_count += 1;
+                            Some(PreparedPuppet {
+                                mesh,
+                                anim_layers: obj.animationlayers.clone(),
+                            })
+                        }
+                        Err(err) => {
+                            warn!(puppet = %mdl_path, %err, "failed to parse puppet MDL mesh");
+                            None
+                        }
+                    }
+                });
+
+                let default_size = [
+                    model.width.unwrap_or(img_width as f32),
+                    model.height.unwrap_or(img_height as f32),
+                ];
+                let size = obj
+                    .size
+                    .value
+                    .as_deref()
+                    .map(|s| parse_vec2(s, default_size))
+                    .unwrap_or(default_size);
+                if let Some(init) = script_layer_inits.last_mut() {
+                    init.size = size;
+                }
+
+                // Prepare effect passes for this layer (keep property-bound or scripted effects live-toggleable).
+                let mut prepared_effects = Vec::new();
+                for (ei, eff_ov) in obj.effects.iter().enumerate() {
+                    if eff_ov.visible.user_property.is_none()
+                        && eff_ov.visible.script.is_none()
+                        && !eff_ov.visible.resolve(true, properties)
+                    {
+                        continue;
+                    }
+                    let Some(eff_str) = vfs.read_string(&eff_ov.file) else {
+                        skipped_effects_count += 1;
+                        continue;
+                    };
+                    let Ok(eff_doc) = parse_json_lenient::<EffectDocument>(&eff_str) else {
+                        skipped_effects_count += 1;
+                        continue;
+                    };
+
+                    for (pass_i, pass_ref) in eff_doc.passes.iter().enumerate() {
+                        let Some(mat_path) = pass_ref.material.as_deref() else {
+                            continue;
+                        };
+                        let Some(eff_mat_str) = vfs.read_string(mat_path) else {
+                            skipped_effects_count += 1;
+                            continue;
+                        };
+                        let Ok(eff_mat) = parse_json_lenient::<MaterialDocument>(&eff_mat_str)
+                        else {
+                            skipped_effects_count += 1;
+                            continue;
+                        };
+                        let Some(mat_pass) = eff_mat.passes.first() else {
+                            continue;
+                        };
+
+                        let mut combos = mat_pass.combos.clone();
+                        let mut constants = mat_pass.constantshadervalues.clone();
+                        let mut textures = mat_pass.textures.clone();
+                        if let Some(ov_pass) = eff_ov.passes.get(pass_i) {
+                            for (k, v) in &ov_pass.combos {
+                                combos.insert(k.clone(), *v);
+                            }
+                            for (k, v) in &ov_pass.constantshadervalues {
+                                constants.insert(k.clone(), v.clone());
+                            }
+                            for (slot, ov_tex) in ov_pass.textures.iter().enumerate() {
+                                if slot >= textures.len() {
+                                    textures.resize(slot + 1, None);
+                                }
+                                if ov_tex.is_some() {
+                                    textures[slot] = ov_tex.clone();
+                                }
+                            }
+                        }
+
+                        let Some((vert_src, frag_src)) = vfs.read_shader_sources(&mat_pass.shader)
+                        else {
+                            skipped_effects_count += 1;
+                            continue;
+                        };
+
+                        match compile_we_shader_pair(
+                            &vert_src,
+                            &frag_src,
+                            &combos,
+                            &include_loader,
+                            cache_dir.as_deref(),
+                        ) {
+                            Ok(program) => {
+                                if program.reflection.uses_pointer {
+                                    any_shader_uses_pointer = true;
+                                }
+                                if program.reflection.uses_audio {
+                                    any_shader_uses_audio = true;
+                                }
+                                let max_slot = textures.len().max(
+                                    program
+                                        .reflection
+                                        .textures
+                                        .iter()
+                                        .map(|tb| tb.slot as usize + 1)
+                                        .max()
+                                        .unwrap_or(0),
+                                );
+                                let mut aux_textures = Vec::with_capacity(max_slot);
+                                for slot in 0..max_slot {
+                                    if slot == 0 {
+                                        aux_textures.push(None);
+                                    } else {
+                                        let explicit_ref =
+                                            textures.get(slot).and_then(Option::as_deref);
+                                        let default_ref = program
+                                            .reflection
+                                            .textures
+                                            .iter()
+                                            .find(|tb| tb.slot as usize == slot)
+                                            .and_then(|tb| tb.default_texture.as_deref());
+                                        aux_textures.push(
+                                            explicit_ref
+                                                .or(default_ref)
+                                                .and_then(|r| load_tex(&vfs, &mut raw_textures, r)),
+                                        );
+                                    }
+                                }
+                                compiled_effects_count += 1;
+                                prepared_effects.push(PreparedEffectPass {
+                                    effect_idx: ei,
+                                    pass_idx: pass_i,
+                                    shader_name: mat_pass.shader.clone(),
+                                    program,
+                                    constants,
+                                    aux_textures,
+                                    visible_prop: eff_ov.visible.clone(),
+                                    blend: BlendKind::Opaque,
+                                });
+                            }
+                            Err(err) => {
+                                skipped_effects_count += 1;
+                                warn!(
+                                    shader = %mat_pass.shader,
+                                    error = %err,
+                                    "skipping effect pass that failed WGSL compilation"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let layer_idx = layers.len();
+                layers.push(PreparedLayer {
+                    obj_idx: idx,
+                    name: obj.name.clone().unwrap_or_else(|| format!("layer-{idx}")),
+                    base_tex_path,
+                    origin,
+                    size,
+                    scale,
+                    angles_z_rad: angles[2],
+                    parallax_depth,
+                    alpha_prop: obj.alpha.clone(),
+                    color_prop: obj.color.clone(),
+                    visible_prop: obj.visible.clone(),
+                    blend: BlendKind::from_we_str(base_pass.blending.as_deref()),
+                    effects: prepared_effects,
+                    sprite_frames,
+                    sprite_time: 0.0,
+                    sprite_idx: 0,
+                    puppet,
+                });
+                draw_order.push(DrawItem::ImageLayer(layer_idx));
+                continue;
+            }
+
+            // 2. Particle systems (with recursive children sub-emitters)
+            if let Some(particle_path) = obj.particle.as_deref() {
+                let mut queue: Vec<(String, [f32; 3], u8)> =
+                    vec![(particle_path.to_string(), [0.0, 0.0, 0.0], 0)];
+                let mut sub_seed = (idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                while let Some((p_path, child_off, depth)) = queue.pop() {
+                    let Some(p_str) = vfs.read_string(&p_path) else {
+                        debug!(particle = %p_path, "missing particle JSON");
+                        continue;
+                    };
+                    let Ok(p_doc) = ParticleDocument::from_json_str(&p_str) else {
+                        warn!(particle = %p_path, "failed to parse particle JSON");
+                        continue;
+                    };
+
+                    if depth < 2 {
+                        for child in &p_doc.children {
+                            queue.push((
+                                child.name.clone(),
+                                [
+                                    child_off[0] + child.origin[0],
+                                    child_off[1] + child.origin[1],
+                                    child_off[2] + child.origin[2],
+                                ],
+                                depth + 1,
+                            ));
+                        }
+                    }
+
+                    let (tex_path, sprite_frames, atlas_size, blend) = if let Some(mat_str) =
+                        vfs.read_string(&p_doc.material)
+                        && let Ok(mat) = parse_json_lenient::<MaterialDocument>(&mat_str)
+                        && let Some(pass) = mat.passes.first()
+                    {
+                        let blend = BlendKind::from_we_str(pass.blending.as_deref());
+                        if let Some(tex_ref) = pass.textures.first().and_then(|t| t.as_deref())
+                            && let Some(tp) = load_tex(&vfs, &mut raw_textures, tex_ref)
+                        {
+                            let meta = &raw_textures[&tp];
+                            (
+                                tp,
+                                meta.spritesheet_frames.clone(),
+                                [meta.texture_width.max(1), meta.texture_height.max(1)],
+                                blend,
+                            )
+                        } else {
+                            (
+                                PARTICLE_GLOW_TEX_KEY.to_string(),
+                                Vec::new(),
+                                [64, 64],
+                                blend,
+                            )
+                        }
+                    } else {
+                        (
+                            PARTICLE_GLOW_TEX_KEY.to_string(),
+                            Vec::new(),
+                            [64, 64],
+                            BlendKind::Additive,
+                        )
+                    };
+
+                    let init_ov = resolve_particle_overrides(
+                        obj.instanceoverride.as_ref(),
+                        properties,
+                        None,
+                        idx,
+                    );
+                    sub_seed = sub_seed.wrapping_add(1337);
+                    let sys = ParticleSystemInstance::new(p_doc, sub_seed, init_ov);
+                    if sys.uses_pointer() {
+                        any_particle_uses_pointer = true;
+                    }
+                    if sys.uses_audio() {
+                        any_particle_uses_audio = true;
+                    }
+
+                    let p_idx = particles.len();
+                    particles.push(PreparedParticleLayer {
+                        obj_idx: idx,
+                        name: obj
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("particle-{idx}")),
+                        origin,
+                        child_offset: child_off,
+                        scale,
+                        parallax_depth,
+                        alpha_prop: obj.alpha.clone(),
+                        color_prop: obj.color.clone(),
+                        visible_prop: obj.visible.clone(),
+                        instance_override: obj.instanceoverride.clone(),
+                        tex_path,
+                        sprite_frames,
+                        atlas_size,
+                        blend,
+                        system: sys,
+                    });
+                    draw_order.push(DrawItem::ParticleLayer(p_idx));
+                }
+            }
         }
+
+        let script_engine = if !script_specs.is_empty() {
+            match SceneScriptEngine::new(
+                [ortho_width as f32, ortho_height as f32],
+                &script_layer_inits,
+                &script_specs,
+                properties,
+            ) {
+                Ok(eng) if eng.has_bindings() => Some(eng),
+                Ok(_) => None,
+                Err(err) => {
+                    warn!(%err, "failed to initialize SceneScript engine");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         info!(
             path = %path.display(),
             ortho = ?(ortho_width, ortho_height),
             layers = layers.len(),
+            solid_layers = solid_count,
+            puppets = puppet_count,
+            particles = particles.len(),
+            scripts = script_specs.len(),
             textures = raw_textures.len(),
             effects_ok = compiled_effects_count,
             effects_skipped = skipped_effects_count,
+            audio_reactive = any_shader_uses_audio || any_particle_uses_audio || script_engine.as_ref().is_some_and(|e| e.uses_audio()),
             parallax = scene.general.cameraparallax.resolve(false, properties),
-            "loaded 2D Wallpaper Engine scene"
+            "loaded Wallpaper Engine scene"
         );
 
         Ok(Self {
@@ -1186,9 +1682,18 @@ impl SceneWallpaper {
             scene,
             ortho_width,
             ortho_height,
+            hierarchy,
             layers,
+            particles,
+            draw_order,
             raw_textures,
             any_shader_uses_pointer,
+            any_shader_uses_audio,
+            any_particle_uses_pointer,
+            any_particle_uses_audio,
+            script_engine,
+            audio_monitor: DemandAudioMonitor::new(),
+            latest_audio: AudioSpectrumFrame::default(),
             elapsed_secs: 0.0,
             last_dt_secs: 1.0 / 60.0,
             pointer_target: [0.5, 0.5],
@@ -1445,6 +1950,50 @@ impl SceneWallpaper {
             fallback_white_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut textures = HashMap::new();
+        // Built-in sentinel textures for solidlayer and procedural soft particle glow
+        {
+            let solid_tex = upload_rgba8_texture(
+                gpu,
+                "vitrail-scene-solid-white",
+                1,
+                1,
+                &[255, 255, 255, 255],
+            );
+            let solid_view = solid_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            textures.insert(
+                SOLID_WHITE_TEX_KEY.to_string(),
+                GpuTexEntry {
+                    _texture: solid_tex,
+                    view: solid_view,
+                    tex_width: 1,
+                    tex_height: 1,
+                    img_width: 1,
+                    img_height: 1,
+                    clamp_uvs: true,
+                    nearest: false,
+                    video_driver: None,
+                },
+            );
+
+            let glow_rgba = generate_soft_radial_glow_rgba(64);
+            let glow_tex =
+                upload_rgba8_texture(gpu, "vitrail-scene-particle-glow", 64, 64, &glow_rgba);
+            let glow_view = glow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            textures.insert(
+                PARTICLE_GLOW_TEX_KEY.to_string(),
+                GpuTexEntry {
+                    _texture: glow_tex,
+                    view: glow_view,
+                    tex_width: 64,
+                    tex_height: 64,
+                    img_width: 64,
+                    img_height: 64,
+                    clamp_uvs: true,
+                    nearest: false,
+                    video_driver: None,
+                },
+            );
+        }
         for (vpath, tex_img) in &self.raw_textures {
             match upload_tex_image(gpu, vpath, tex_img, &self.video_pool) {
                 Ok(entry) => {
@@ -1453,6 +2002,125 @@ impl SceneWallpaper {
                 Err(err) => {
                     warn!(texture = %vpath, %err, "failed to upload scene texture to GPU");
                 }
+            }
+        }
+
+        // Particle shader & pipelines
+        let particle_shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vitrail-scene-particle-shader"),
+                source: wgpu::ShaderSource::Wgsl(PARTICLE_WGSL.into()),
+            });
+        let particle_u_bgl =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("vitrail-scene-particle-u-bgl"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                ParticleUniforms,
+                            >(
+                            )
+                                as u64),
+                        },
+                        count: None,
+                    }],
+                });
+        let particle_t_bgl =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("vitrail-scene-particle-t-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+        let particle_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vitrail-scene-particle-layout"),
+                bind_group_layouts: &[Some(&particle_u_bgl), Some(&particle_t_bgl)],
+                immediate_size: 0,
+            });
+        let mut particle_pipelines = HashMap::new();
+        for blend in [
+            BlendKind::Translucent,
+            BlendKind::Additive,
+            BlendKind::Screen,
+            BlendKind::Multiply,
+            BlendKind::Opaque,
+        ] {
+            particle_pipelines.insert(
+                blend,
+                create_particle_pipeline(gpu, &particle_shader, &particle_layout, blend),
+            );
+        }
+        let particle_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vitrail-scene-particle-ubo"),
+            size: QUAD_UBO_STRIDE * MAX_PARTICLE_DRAWS as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let particle_vb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vitrail-scene-particle-vb"),
+            size: (INITIAL_PARTICLE_VB_VERTS * std::mem::size_of::<ParticleVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Puppet warp dynamic vertex & static index buffers
+        let mut puppet_buffers = HashMap::new();
+        for (li, layer) in self.layers.iter().enumerate() {
+            if let Some(puppet) = &layer.puppet
+                && !puppet.mesh.vertices.is_empty()
+                && !puppet.mesh.indices.is_empty()
+            {
+                let vb_size = (puppet.mesh.vertices.len() * std::mem::size_of::<SceneVertex>())
+                    .max(64) as u64;
+                let vb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("vitrail-puppet-vb-{li}")),
+                    size: vb_size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let ib_bytes: &[u8] = bytemuck::cast_slice(&puppet.mesh.indices);
+                let aligned_ib = ib_bytes.len().div_ceil(4) * 4;
+                let mut padded_ib = vec![0u8; aligned_ib.max(4)];
+                padded_ib[..ib_bytes.len()].copy_from_slice(ib_bytes);
+                let ib = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("vitrail-puppet-ib-{li}")),
+                    size: padded_ib.len() as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                gpu.queue.write_buffer(&ib, 0, &padded_ib);
+                puppet_buffers.insert(
+                    li,
+                    GpuPuppetBuffers {
+                        vb,
+                        ib,
+                        index_count: puppet.mesh.indices.len() as u32,
+                    },
+                );
             }
         }
 
@@ -1479,6 +2147,13 @@ impl SceneWallpaper {
             quad_bgl,
             quad_pipelines,
             quad_uniform_buf,
+            particle_u_bgl,
+            particle_t_bgl,
+            particle_pipelines,
+            particle_uniform_buf,
+            particle_vb,
+            particle_vb_cap: INITIAL_PARTICLE_VB_VERTS,
+            puppet_buffers,
             present_bgl,
             present_pipeline,
             present_format: target_format,
@@ -1496,10 +2171,14 @@ impl SceneWallpaper {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pack_effect_uniforms(
         &self,
         reflection: &ShaderReflection,
         constants: &BTreeMap<String, Value>,
+        obj_idx: usize,
+        effect_idx: usize,
+        pass_idx: usize,
         tex_resolutions: &[[f32; 4]; 8],
         layer_pointer_uv: [f32; 2],
         layer_color: [f32; 3],
@@ -1509,6 +2188,10 @@ impl SceneWallpaper {
         let day = daytime_fraction();
         let ortho_w = self.ortho_width as f32;
         let ortho_h = self.ortho_height as f32;
+        let script_consts = self
+            .script_engine
+            .as_ref()
+            .map(|e| &e.last_output().effect_constants);
 
         for field in &reflection.uniforms {
             // 1. Built-in Wallpaper Engine engine uniforms.
@@ -1573,6 +2256,30 @@ impl SceneWallpaper {
                     write_uniform_value(&mut buf, field, &[0.0, 0.0]);
                     true
                 }
+                "g_AudioSpectrum16Left" => {
+                    write_uniform_value(&mut buf, field, &self.latest_audio.left16);
+                    true
+                }
+                "g_AudioSpectrum16Right" => {
+                    write_uniform_value(&mut buf, field, &self.latest_audio.right16);
+                    true
+                }
+                "g_AudioSpectrum32Left" => {
+                    write_uniform_value(&mut buf, field, &self.latest_audio.left32);
+                    true
+                }
+                "g_AudioSpectrum32Right" => {
+                    write_uniform_value(&mut buf, field, &self.latest_audio.right32);
+                    true
+                }
+                "g_AudioSpectrum64Left" => {
+                    write_uniform_value(&mut buf, field, &self.latest_audio.left64);
+                    true
+                }
+                "g_AudioSpectrum64Right" => {
+                    write_uniform_value(&mut buf, field, &self.latest_audio.right64);
+                    true
+                }
                 other if other.starts_with("g_Texture") && other.ends_with("Resolution") => {
                     let mid = &other["g_Texture".len()..other.len() - "Resolution".len()];
                     let slot = mid.parse::<usize>().unwrap_or(0).min(7);
@@ -1583,6 +2290,19 @@ impl SceneWallpaper {
             };
             if handled_builtin {
                 continue;
+            }
+
+            // 1b. SceneScript dynamic effect constant override
+            if let Some(smap) = script_consts {
+                let script_hit = field
+                    .material_key
+                    .as_deref()
+                    .and_then(|k| smap.get(&(obj_idx, effect_idx, pass_idx, k.to_string())))
+                    .or_else(|| smap.get(&(obj_idx, effect_idx, pass_idx, field.name.clone())));
+                if let Some(vals) = script_hit {
+                    write_uniform_value(&mut buf, field, vals);
+                    continue;
+                }
             }
 
             // 2. Pass constantshadervalues (with live project.json user property overrides).
@@ -1606,15 +2326,144 @@ impl SceneWallpaper {
 
         buf
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_object_world_state(
+        &self,
+        obj_idx: usize,
+        default_origin: [f32; 3],
+        default_scale: [f32; 3],
+        default_angles_z: f32,
+        default_visible: bool,
+        default_alpha: f32,
+        default_color: [f32; 3],
+    ) -> (bool, f32, [f32; 3], [f32; 3], f32, [f32; 3]) {
+        let script_layer = self
+            .script_engine
+            .as_ref()
+            .and_then(|e| e.last_output().layers.get(obj_idx));
+
+        let mut visible = script_layer.map(|s| s.visible).unwrap_or(default_visible);
+        let mut alpha = script_layer.map(|s| s.alpha).unwrap_or(default_alpha);
+        let mut origin = script_layer.map(|s| s.origin).unwrap_or(default_origin);
+        let mut scale = script_layer.map(|s| s.scale).unwrap_or(default_scale);
+        let mut angles_z = script_layer
+            .map(|s| s.angles[2])
+            .unwrap_or(default_angles_z);
+        let color = script_layer.map(|s| s.color).unwrap_or(default_color);
+
+        // Walk parent chain (up to 16 levels, cycle-safe)
+        let mut cur_parent = self.hierarchy.get(obj_idx).and_then(|n| n.parent_idx);
+        let mut depth = 0;
+        while let Some(pidx) = cur_parent {
+            if depth >= 16 || pidx == obj_idx {
+                break;
+            }
+            depth += 1;
+            let Some(pnode) = self.hierarchy.get(pidx) else {
+                break;
+            };
+            let p_script = self
+                .script_engine
+                .as_ref()
+                .and_then(|e| e.last_output().layers.get(pidx));
+            let p_vis = p_script
+                .map(|s| s.visible)
+                .unwrap_or_else(|| pnode.visible_prop.resolve(true, &self.properties));
+            let p_alpha = p_script
+                .map(|s| s.alpha)
+                .unwrap_or_else(|| pnode.alpha_prop.resolve(1.0, &self.properties));
+            let p_origin = p_script.map(|s| s.origin).unwrap_or(pnode.origin);
+            let p_scale = p_script.map(|s| s.scale).unwrap_or(pnode.scale);
+            let p_ang_z = p_script.map(|s| s.angles[2]).unwrap_or(pnode.angles[2]);
+
+            visible = visible && p_vis;
+            alpha *= p_alpha;
+            let (s, c) = p_ang_z.sin_cos();
+            let lx = origin[0] * p_scale[0];
+            let ly = origin[1] * p_scale[1];
+            origin = [
+                p_origin[0] + lx * c - ly * s,
+                p_origin[1] + lx * s + ly * c,
+                p_origin[2] + origin[2] * p_scale[2],
+            ];
+            scale = [
+                scale[0] * p_scale[0],
+                scale[1] * p_scale[1],
+                scale[2] * p_scale[2],
+            ];
+            angles_z += p_ang_z;
+            cur_parent = pnode.parent_idx;
+        }
+
+        (
+            visible,
+            alpha.clamp(0.0, 1.0),
+            origin,
+            scale,
+            angles_z,
+            color,
+        )
+    }
+}
+
+fn resolve_particle_overrides(
+    io: Option<&ParticleInstanceOverride>,
+    props: &BTreeMap<String, ScenePropertyValue>,
+    script_map: Option<&BTreeMap<(usize, u8), f32>>,
+    obj_idx: usize,
+) -> ParticleRuntimeOverrides {
+    let mut ov = ParticleRuntimeOverrides::default();
+    if let Some(io) = io {
+        ov.rate = io.rate.resolve(1.0, props);
+        ov.lifetime = io.lifetime.resolve(1.0, props);
+        ov.alpha = io.alpha.resolve(1.0, props);
+        ov.count = io.count.resolve(1.0, props);
+        ov.size = io.size.resolve(1.0, props);
+        ov.speed = io.speed.resolve(1.0, props);
+        ov.color = io.colorn.resolve_color([1.0, 1.0, 1.0], props);
+    }
+    if let Some(smap) = script_map {
+        if let Some(&v) = smap.get(&(obj_idx, ParticleOverrideField::Rate as u8)) {
+            ov.rate = v;
+        }
+        if let Some(&v) = smap.get(&(obj_idx, ParticleOverrideField::Lifetime as u8)) {
+            ov.lifetime = v;
+        }
+        if let Some(&v) = smap.get(&(obj_idx, ParticleOverrideField::Alpha as u8)) {
+            ov.alpha = v;
+        }
+        if let Some(&v) = smap.get(&(obj_idx, ParticleOverrideField::Count as u8)) {
+            ov.count = v;
+        }
+        if let Some(&v) = smap.get(&(obj_idx, ParticleOverrideField::Size as u8)) {
+            ov.size = v;
+        }
+        if let Some(&v) = smap.get(&(obj_idx, ParticleOverrideField::Speed as u8)) {
+            ov.speed = v;
+        }
+    }
+    ov
 }
 
 impl WallpaperInstance for SceneWallpaper {
+    fn needs_audio_spectrum(&self) -> bool {
+        self.any_shader_uses_audio
+            || self.any_particle_uses_audio
+            || self.script_engine.as_ref().is_some_and(|e| e.uses_audio())
+    }
+
     fn needs_pointer(&self) -> bool {
         self.scene
             .general
             .cameraparallax
             .resolve(false, &self.properties)
             || self.any_shader_uses_pointer
+            || self.any_particle_uses_pointer
+            || self
+                .script_engine
+                .as_ref()
+                .is_some_and(|e| e.uses_pointer())
     }
 
     fn apply_spec(&mut self, spec: &WallpaperSpec) {
@@ -1625,13 +2474,19 @@ impl WallpaperInstance for SceneWallpaper {
         } = spec
             && *path == self.path
         {
+            let props_changed = self.properties != *properties;
             self.fit = *fit;
             self.properties = properties.clone();
+            if props_changed && let Some(eng) = &mut self.script_engine {
+                eng.update_user_properties(&self.properties);
+            }
         }
     }
 
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.audio_monitor
+            .set_active(self.needs_audio_spectrum() && !paused);
         if let Some(state) = &mut self.gpu {
             for entry in state.textures.values_mut() {
                 if let Some(vid) = &mut entry.video_driver {
@@ -1648,18 +2503,13 @@ impl WallpaperInstance for SceneWallpaper {
     fn update(&mut self, dt: Duration, target_pointer: [f32; 2]) {
         let dt_secs = dt.as_secs_f32().clamp(0.0, 0.1);
         self.last_dt_secs = dt_secs.max(1e-4);
-        if !self.paused {
-            self.elapsed_secs += dt_secs;
-            for layer in &mut self.layers {
-                if !layer.sprite_frames.is_empty() {
-                    layer.sprite_time += dt_secs;
-                    let frame_dur = layer.sprite_frames[layer.sprite_idx].frame_time.max(0.016);
-                    if layer.sprite_time >= frame_dur {
-                        layer.sprite_time -= frame_dur;
-                        layer.sprite_idx = (layer.sprite_idx + 1) % layer.sprite_frames.len();
-                    }
-                }
-            }
+
+        let want_audio = self.needs_audio_spectrum() && !self.paused;
+        self.audio_monitor.set_active(want_audio);
+        if want_audio {
+            self.latest_audio = self.audio_monitor.snapshot();
+        } else {
+            self.latest_audio = AudioSpectrumFrame::default();
         }
 
         self.pointer_target = [
@@ -1675,6 +2525,70 @@ impl WallpaperInstance for SceneWallpaper {
         let smooth = 1.0 - (-dt_secs / delay).exp();
         self.pointer_smoothed[0] += (self.pointer_target[0] - self.pointer_smoothed[0]) * smooth;
         self.pointer_smoothed[1] += (self.pointer_target[1] - self.pointer_smoothed[1]) * smooth;
+
+        if !self.paused {
+            self.elapsed_secs += dt_secs;
+            for layer in &mut self.layers {
+                if !layer.sprite_frames.is_empty() {
+                    layer.sprite_time += dt_secs;
+                    let frame_dur = layer.sprite_frames[layer.sprite_idx].frame_time.max(0.016);
+                    if layer.sprite_time >= frame_dur {
+                        layer.sprite_time -= frame_dur;
+                        layer.sprite_idx = (layer.sprite_idx + 1) % layer.sprite_frames.len();
+                    }
+                }
+            }
+
+            let ortho_w = self.ortho_width as f32;
+            let ortho_h = self.ortho_height as f32;
+            let cursor_world = [
+                self.pointer_target[0] * ortho_w,
+                (1.0 - self.pointer_target[1]) * ortho_h,
+            ];
+
+            if let Some(eng) = &mut self.script_engine {
+                let _ = eng.step(
+                    self.elapsed_secs,
+                    dt_secs,
+                    cursor_world,
+                    self.pointer_target,
+                    &self.latest_audio,
+                );
+            }
+
+            // Step particle systems using live transforms, script overrides, cursor & FFT audio
+            let script_part_ov = self
+                .script_engine
+                .as_ref()
+                .map(|e| e.last_output().particle_overrides.clone());
+            let script_origins: Vec<Option<[f32; 3]>> = self
+                .particles
+                .iter()
+                .map(|p| {
+                    self.script_engine
+                        .as_ref()
+                        .and_then(|e| e.last_output().layers.get(p.obj_idx))
+                        .map(|l| l.origin)
+                })
+                .collect();
+
+            for (pi, part) in self.particles.iter_mut().enumerate() {
+                let base_origin = script_origins[pi].unwrap_or(part.origin);
+                let eff_origin = [
+                    base_origin[0] + part.child_offset[0],
+                    base_origin[1] + part.child_offset[1],
+                    base_origin[2] + part.child_offset[2],
+                ];
+                let ov = resolve_particle_overrides(
+                    part.instance_override.as_ref(),
+                    &self.properties,
+                    script_part_ov.as_ref(),
+                    part.obj_idx,
+                );
+                part.system
+                    .step(dt_secs, eff_origin, cursor_world, &self.latest_audio, ov);
+            }
+        }
 
         if let Some(state) = &mut self.gpu {
             for entry in state.textures.values_mut() {
@@ -1732,10 +2646,15 @@ impl WallpaperInstance for SceneWallpaper {
             .cameraparallaxmouseinfluence
             .resolve(1.0, &self.properties);
         let shake_on = self
-            .scene
-            .general
-            .camerashake
-            .resolve(false, &self.properties);
+            .script_engine
+            .as_ref()
+            .and_then(|e| e.last_output().camerashake)
+            .unwrap_or_else(|| {
+                self.scene
+                    .general
+                    .camerashake
+                    .resolve(false, &self.properties)
+            });
         let shake_amp = self
             .scene
             .general
@@ -1759,6 +2678,80 @@ impl WallpaperInstance for SceneWallpaper {
         } else {
             0.0
         };
+
+        // Pre-upload dynamic puppet vertex buffers & batched particle vertices before encoding passes
+        let mut particle_ranges: Vec<(u32, u32)> = vec![(0, 0); self.particles.len()];
+        let mut all_particle_verts: Vec<ParticleVertex> = Vec::new();
+        {
+            let mut scratch_part: Vec<ParticleVertex> = Vec::new();
+            for (pi, part) in self.particles.iter().enumerate() {
+                if part.system.alive_count() == 0 {
+                    continue;
+                }
+                let start = all_particle_verts.len() as u32;
+                part.system
+                    .build_vertices(&part.sprite_frames, part.atlas_size, &mut scratch_part);
+                all_particle_verts.extend_from_slice(&scratch_part);
+                let end = all_particle_verts.len() as u32;
+                particle_ranges[pi] = (start, end);
+            }
+        }
+
+        if let Some(state) = &mut self.gpu {
+            if !all_particle_verts.is_empty() {
+                if all_particle_verts.len() > state.particle_vb_cap {
+                    let new_cap = all_particle_verts.len().next_power_of_two();
+                    state.particle_vb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("vitrail-scene-particle-vb"),
+                        size: (new_cap * std::mem::size_of::<ParticleVertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    state.particle_vb_cap = new_cap;
+                }
+                gpu.queue.write_buffer(
+                    &state.particle_vb,
+                    0,
+                    bytemuck::cast_slice(&all_particle_verts),
+                );
+            }
+
+            // Skin & upload puppet warp vertices for every puppet layer
+            let mut skinned_verts: Vec<SceneVertex> = Vec::new();
+            for (li, layer) in self.layers.iter().enumerate() {
+                let Some(puppet) = &layer.puppet else {
+                    continue;
+                };
+                let Some(pbuf) = state.puppet_buffers.get(&li) else {
+                    continue;
+                };
+                let playbacks: Vec<MdlAnimPlayback> = puppet
+                    .anim_layers
+                    .iter()
+                    .filter(|al| al.visible.resolve(true, &self.properties))
+                    .map(|al| MdlAnimPlayback {
+                        anim_id: al.animation,
+                        rate: al.rate.resolve(1.0, &self.properties),
+                        blend: al.blend.resolve(1.0, &self.properties),
+                    })
+                    .collect();
+                let positions = puppet
+                    .mesh
+                    .evaluate_skinned_positions(&playbacks, self.elapsed_secs);
+                let inv_w = 1.0 / layer.size[0].max(1.0);
+                let inv_h = 1.0 / layer.size[1].max(1.0);
+                skinned_verts.clear();
+                skinned_verts.reserve(puppet.mesh.vertices.len());
+                for (mv, pos) in puppet.mesh.vertices.iter().zip(positions.iter()) {
+                    skinned_verts.push(SceneVertex {
+                        position: [pos[0] * inv_w, pos[1] * inv_h, 0.0],
+                        tex_coord: mv.uv,
+                    });
+                }
+                gpu.queue
+                    .write_buffer(&pbuf.vb, 0, bytemuck::cast_slice(&skinned_verts));
+            }
+        }
 
         let mut encoder = gpu
             .device
@@ -1793,7 +2786,7 @@ impl WallpaperInstance for SceneWallpaper {
             });
         }
 
-        // Step 3: Draw visible image layers back-to-front.
+        // Step 3: Draw visible image, solid, puppet, and particle layers back-to-front in unified draw_order.
         let surf_w = physical_size[0].max(1) as f32;
         let surf_h = physical_size[1].max(1) as f32;
         let surf_aspect = surf_w / surf_h;
@@ -1811,150 +2804,119 @@ impl WallpaperInstance for SceneWallpaper {
             screen_uv_to_scene_uv(self.pointer_target, surf_aspect, scene_aspect, self.fit);
         let pointer_world_x = scene_pointer_uv[0] * ortho_w;
         let pointer_world_y = (1.0 - scene_pointer_uv[1]) * ortho_h;
+        let travel_x = (ortho_w * cover_hidden_x).max(ortho_w * 0.12 * parallax_amount);
+        let travel_y = (ortho_h * cover_hidden_y).max(ortho_h * 0.12 * parallax_amount);
 
         let mut quad_draw_slot = 0usize;
-        for (li, layer) in self.layers.iter().enumerate() {
-            if !layer.visible_prop.resolve(true, &self.properties) {
-                continue;
-            }
-            let Some(base_tex) = state.textures.get(&layer.base_tex_path) else {
-                continue;
-            };
+        let mut particle_draw_slot = 0usize;
 
-            let alpha = layer
-                .alpha_prop
-                .resolve(1.0, &self.properties)
-                .clamp(0.0, 1.0);
-            if alpha <= 0.001 {
-                continue;
-            }
-            let color = layer
-                .color_prop
-                .resolve_color([1.0, 1.0, 1.0], &self.properties);
+        for &item in &self.draw_order {
+            match item {
+                DrawItem::ParticleLayer(pi) => {
+                    let (v_start, v_end) = particle_ranges[pi];
+                    if v_end <= v_start || particle_draw_slot >= MAX_PARTICLE_DRAWS {
+                        continue;
+                    }
+                    let part = &self.particles[pi];
+                    let default_vis = part.visible_prop.resolve(true, &self.properties);
+                    let default_alpha = part.alpha_prop.resolve(1.0, &self.properties);
+                    let default_color = part
+                        .color_prop
+                        .resolve_color([1.0, 1.0, 1.0], &self.properties);
+                    let (visible, alpha, _origin, _scale, _ang, color) = self
+                        .resolve_object_world_state(
+                            part.obj_idx,
+                            part.origin,
+                            part.scale,
+                            0.0,
+                            default_vis,
+                            default_alpha,
+                            default_color,
+                        );
+                    if !visible || alpha <= 0.001 {
+                        continue;
+                    }
+                    let Some(tex_entry) = state
+                        .textures
+                        .get(&part.tex_path)
+                        .or_else(|| state.textures.get(PARTICLE_GLOW_TEX_KEY))
+                    else {
+                        continue;
+                    };
 
-            // Compute layer parallax & world placement first so both effects (e.g. X-Ray)
-            // and final quad compositing share the exact same world coordinates.
-            let travel_x = (ortho_w * cover_hidden_x).max(ortho_w * 0.12 * parallax_amount);
-            let travel_y = (ortho_h * cover_hidden_y).max(ortho_h * 0.12 * parallax_amount);
-            let px_off = if parallax_on {
-                -(self.pointer_smoothed[0] - 0.5)
-                    * travel_x
-                    * parallax_mouse
-                    * layer.parallax_depth[0]
-            } else {
-                0.0
-            };
-            let py_off = if parallax_on {
-                (self.pointer_smoothed[1] - 0.5)
-                    * travel_y
-                    * parallax_mouse
-                    * layer.parallax_depth[1]
-            } else {
-                0.0
-            };
-            let layer_cx = layer.origin[0] + px_off + shake_x;
-            let layer_cy = layer.origin[1] + py_off + shake_y;
-            let layer_w = (layer.size[0] * layer.scale[0]).max(1.0);
-            let layer_h = (layer.size[1] * layer.scale[1]).max(1.0);
-            let layer_pointer_uv = [
-                (pointer_world_x - layer_cx) / layer_w + 0.5,
-                0.5 - (pointer_world_y - layer_cy) / layer_h,
-            ];
+                    let px_off = if parallax_on {
+                        -(self.pointer_smoothed[0] - 0.5)
+                            * travel_x
+                            * parallax_mouse
+                            * part.parallax_depth[0]
+                    } else {
+                        0.0
+                    };
+                    let py_off = if parallax_on {
+                        (self.pointer_smoothed[1] - 0.5)
+                            * travel_y
+                            * parallax_mouse
+                            * part.parallax_depth[1]
+                    } else {
+                        0.0
+                    };
 
-            // Compute UV sub-rect (either spritesheet frame or image/texture ratio).
-            let base_uv_rect = if let Some(frame) = layer.sprite_frames.get(layer.sprite_idx) {
-                let tw = base_tex.tex_width.max(1) as f32;
-                let th = base_tex.tex_height.max(1) as f32;
-                [
-                    frame.x / tw,
-                    frame.y / th,
-                    (frame.width.abs().max(1.0)) / tw,
-                    (frame.height.abs().max(1.0)) / th,
-                ]
-            } else {
-                [
-                    0.0,
-                    0.0,
-                    base_tex.img_width as f32 / base_tex.tex_width.max(1) as f32,
-                    base_tex.img_height as f32 / base_tex.tex_height.max(1) as f32,
-                ]
-            };
+                    let part_offset = (particle_draw_slot as u64) * QUAD_UBO_STRIDE;
+                    particle_draw_slot += 1;
+                    let pu = ParticleUniforms {
+                        mvp: ortho_particle_mvp(
+                            ortho_w,
+                            ortho_h,
+                            px_off + shake_x,
+                            py_off + shake_y,
+                        ),
+                        color_tint: [color[0], color[1], color[2], alpha],
+                    };
+                    gpu.queue.write_buffer(
+                        &state.particle_uniform_buf,
+                        part_offset,
+                        bytemuck::bytes_of(&pu),
+                    );
 
-            let active_effect_indices: Vec<usize> = (0..layer.effects.len())
-                .filter(|&pi| {
-                    layer.effects[pi]
-                        .visible_prop
-                        .resolve(true, &self.properties)
-                        && state
-                            .effect_pipelines
-                            .get(&(li, pi))
-                            .and_then(Option::as_ref)
-                            .is_some()
-                })
-                .collect();
-
-            // If this layer has compiled effect passes, run them through ping-pong FBOs.
-            let (final_view, final_uv_rect, final_sampler): (
-                &wgpu::TextureView,
-                [f32; 4],
-                &wgpu::Sampler,
-            ) = if !active_effect_indices.is_empty() && quad_draw_slot + 1 < MAX_QUAD_DRAWS {
-                // Seed ping_a with base texture.
-                let seed_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
-                quad_draw_slot += 1;
-                let seed_u = QuadUniforms {
-                    mvp: [
-                        [2.0, 0.0, 0.0, 0.0],
-                        [0.0, 2.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0],
-                        [0.0, 0.0, 0.0, 1.0],
-                    ],
-                    uv_rect: base_uv_rect,
-                    color_alpha: [1.0, 1.0, 1.0, 1.0],
-                };
-                gpu.queue.write_buffer(
-                    &state.quad_uniform_buf,
-                    seed_offset,
-                    bytemuck::bytes_of(&seed_u),
-                );
-                let seed_samp = if base_tex.nearest {
-                    &state.sampler_nearest_clamp
-                } else {
-                    &state.sampler_linear_clamp
-                };
-                let seed_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("vitrail-scene-seed-bg"),
-                    layout: &state.quad_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
+                    let u_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("vitrail-scene-particle-u-bg"),
+                        layout: &state.particle_u_bgl,
+                        entries: &[wgpu::BindGroupEntry {
                             binding: 0,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &state.quad_uniform_buf,
+                                buffer: &state.particle_uniform_buf,
                                 offset: 0,
                                 size: std::num::NonZeroU64::new(
-                                    std::mem::size_of::<QuadUniforms>() as u64,
+                                    std::mem::size_of::<ParticleUniforms>() as u64,
                                 ),
                             }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&base_tex.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(seed_samp),
-                        },
-                    ],
-                });
-                {
+                        }],
+                    });
+                    let t_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("vitrail-scene-particle-t-bg"),
+                        layout: &state.particle_t_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&tex_entry.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &state.sampler_linear_clamp,
+                                ),
+                            },
+                        ],
+                    });
+
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("vitrail-scene-seed-ping-a"),
+                        label: Some(&format!("vitrail-scene-particle-{}", part.name)),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &state.ping_a.view,
+                            view: &state.scene_fbo.view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: wgpu::LoadOp::Load,
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -1963,123 +2925,418 @@ impl WallpaperInstance for SceneWallpaper {
                         timestamp_writes: None,
                         multiview_mask: None,
                     });
-                    rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
-                    rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
-                    rp.set_vertex_buffer(0, state.quad_vb.slice(..));
-                    rp.set_index_buffer(state.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
-                    rp.draw_indexed(0..6, 0, 0..1);
+                    let pipe = state
+                        .particle_pipelines
+                        .get(&part.blend)
+                        .unwrap_or(&state.particle_pipelines[&BlendKind::Additive]);
+                    rp.set_pipeline(pipe);
+                    rp.set_bind_group(0, &u_bg, &[part_offset as u32]);
+                    rp.set_bind_group(1, &t_bg, &[]);
+                    rp.set_vertex_buffer(0, state.particle_vb.slice(..));
+                    rp.draw(v_start..v_end, 0..1);
                 }
 
-                // Ping-pong through each active compiled effect pass.
-                let mut src_is_a = true;
-                for pi in active_effect_indices {
-                    let pass = &layer.effects[pi];
-                    let Some(gpu_pass) = state
-                        .effect_pipelines
-                        .get(&(li, pi))
-                        .and_then(Option::as_ref)
-                    else {
+                DrawItem::ImageLayer(li) => {
+                    let layer = &self.layers[li];
+                    let default_vis = layer.visible_prop.resolve(true, &self.properties);
+                    let default_alpha = layer.alpha_prop.resolve(1.0, &self.properties);
+                    let default_color = layer
+                        .color_prop
+                        .resolve_color([1.0, 1.0, 1.0], &self.properties);
+                    let (visible, alpha, origin, scale, angles_z_rad, color) = self
+                        .resolve_object_world_state(
+                            layer.obj_idx,
+                            layer.origin,
+                            layer.scale,
+                            layer.angles_z_rad,
+                            default_vis,
+                            default_alpha,
+                            default_color,
+                        );
+                    if !visible || alpha <= 0.001 {
+                        continue;
+                    }
+                    let Some(base_tex) = state.textures.get(&layer.base_tex_path) else {
                         continue;
                     };
 
-                    let (src_rt, dst_rt) = if src_is_a {
-                        (&state.ping_a, &state.ping_b)
+                    let px_off = if parallax_on {
+                        -(self.pointer_smoothed[0] - 0.5)
+                            * travel_x
+                            * parallax_mouse
+                            * layer.parallax_depth[0]
                     } else {
-                        (&state.ping_b, &state.ping_a)
+                        0.0
                     };
-
-                    let mut tex_res = [[1.0f32; 4]; 8];
-                    tex_res[0] = [
-                        src_rt.width as f32,
-                        src_rt.height as f32,
-                        src_rt.width as f32,
-                        src_rt.height as f32,
+                    let py_off = if parallax_on {
+                        (self.pointer_smoothed[1] - 0.5)
+                            * travel_y
+                            * parallax_mouse
+                            * layer.parallax_depth[1]
+                    } else {
+                        0.0
+                    };
+                    let layer_cx = origin[0] + px_off + shake_x;
+                    let layer_cy = origin[1] + py_off + shake_y;
+                    let layer_w = (layer.size[0] * scale[0]).max(1.0);
+                    let layer_h = (layer.size[1] * scale[1]).max(1.0);
+                    let layer_pointer_uv = [
+                        (pointer_world_x - layer_cx) / layer_w + 0.5,
+                        0.5 - (pointer_world_y - layer_cy) / layer_h,
                     ];
-                    for (slot, maybe_path) in pass.aux_textures.iter().enumerate().skip(1).take(7) {
-                        if let Some(p) = maybe_path
-                            && let Some(t) = state.textures.get(p)
-                        {
-                            tex_res[slot] = [
-                                t.tex_width as f32,
-                                t.tex_height as f32,
-                                t.img_width as f32,
-                                t.img_height as f32,
-                            ];
-                        }
-                    }
 
-                    if let Some(ubo) = &gpu_pass.uniform_buffer {
-                        // `layer_pointer_uv` already maps screen cursor through Cover/Contain
-                        // framing and live parallax directly into this layer's [0..1] UV space.
-                        let packed = self.pack_effect_uniforms(
-                            &pass.program.reflection,
-                            &pass.constants,
-                            &tex_res,
-                            layer_pointer_uv,
-                            color,
-                            alpha,
-                        );
-                        gpu.queue.write_buffer(ubo, 0, &packed);
-                    }
-
-                    let mut bg_entries = Vec::new();
-                    if let Some(ubo) = &gpu_pass.uniform_buffer {
-                        bg_entries.push(wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: ubo.as_entire_binding(),
-                        });
-                    }
-                    for tb in &pass.program.reflection.textures {
-                        let (tview, tsamp): (&wgpu::TextureView, &wgpu::Sampler) = if tb.slot == 0 {
-                            (&src_rt.view, &state.sampler_linear_clamp)
-                        } else if let Some(aux_path) = pass
-                            .aux_textures
-                            .get(tb.slot as usize)
-                            .and_then(Option::as_deref)
-                            && let Some(aux_tex) = state.textures.get(aux_path)
-                        {
-                            let force_clamp = aux_tex.clamp_uvs
-                                || aux_path.to_ascii_lowercase().contains("particle/");
-                            let samp = if aux_tex.nearest {
-                                &state.sampler_nearest_clamp
-                            } else if force_clamp {
-                                &state.sampler_linear_clamp
-                            } else {
-                                &state.sampler_linear_repeat
-                            };
-                            (&aux_tex.view, samp)
+                    let base_uv_rect =
+                        if let Some(frame) = layer.sprite_frames.get(layer.sprite_idx) {
+                            let tw = base_tex.tex_width.max(1) as f32;
+                            let th = base_tex.tex_height.max(1) as f32;
+                            [
+                                frame.x / tw,
+                                frame.y / th,
+                                (frame.width.abs().max(1.0)) / tw,
+                                (frame.height.abs().max(1.0)) / th,
+                            ]
                         } else {
-                            (&state.fallback_white_view, &state.sampler_linear_repeat)
+                            [
+                                0.0,
+                                0.0,
+                                base_tex.img_width as f32 / base_tex.tex_width.max(1) as f32,
+                                base_tex.img_height as f32 / base_tex.tex_height.max(1) as f32,
+                            ]
                         };
 
-                        bg_entries.push(wgpu::BindGroupEntry {
-                            binding: tb.tex_binding,
-                            resource: wgpu::BindingResource::TextureView(tview),
-                        });
-                        bg_entries.push(wgpu::BindGroupEntry {
-                            binding: tb.sampler_binding,
-                            resource: wgpu::BindingResource::Sampler(tsamp),
-                        });
-                    }
+                    let script_eff_vis = self
+                        .script_engine
+                        .as_ref()
+                        .and_then(|e| e.last_output().layers.get(layer.obj_idx))
+                        .map(|s| s.effect_visible.as_slice());
 
-                    let eff_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("vitrail-scene-effect-bg"),
-                        layout: &gpu_pass.bind_group_layout,
-                        entries: &bg_entries,
+                    let active_effect_indices: Vec<usize> = (0..layer.effects.len())
+                        .filter(|&pi| {
+                            let pass = &layer.effects[pi];
+                            let vis = script_eff_vis
+                                .and_then(|v| v.get(pass.effect_idx).copied())
+                                .unwrap_or_else(|| {
+                                    pass.visible_prop.resolve(true, &self.properties)
+                                });
+                            vis && state
+                                .effect_pipelines
+                                .get(&(li, pi))
+                                .and_then(Option::as_ref)
+                                .is_some()
+                        })
+                        .collect();
+
+                    let puppet_buf = state.puppet_buffers.get(&li);
+                    let mut drew_puppet_into_ping = false;
+
+                    let (final_view, final_uv_rect, final_sampler): (
+                        &wgpu::TextureView,
+                        [f32; 4],
+                        &wgpu::Sampler,
+                    ) = if !active_effect_indices.is_empty() && quad_draw_slot + 1 < MAX_QUAD_DRAWS
+                    {
+                        let seed_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
+                        quad_draw_slot += 1;
+                        let seed_u = QuadUniforms {
+                            mvp: [
+                                [2.0, 0.0, 0.0, 0.0],
+                                [0.0, 2.0, 0.0, 0.0],
+                                [0.0, 0.0, 1.0, 0.0],
+                                [0.0, 0.0, 0.0, 1.0],
+                            ],
+                            uv_rect: base_uv_rect,
+                            color_alpha: [1.0, 1.0, 1.0, 1.0],
+                        };
+                        gpu.queue.write_buffer(
+                            &state.quad_uniform_buf,
+                            seed_offset,
+                            bytemuck::bytes_of(&seed_u),
+                        );
+                        let seed_samp = if base_tex.nearest {
+                            &state.sampler_nearest_clamp
+                        } else {
+                            &state.sampler_linear_clamp
+                        };
+                        let seed_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("vitrail-scene-seed-bg"),
+                            layout: &state.quad_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &state.quad_uniform_buf,
+                                        offset: 0,
+                                        size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                            QuadUniforms,
+                                        >(
+                                        )
+                                            as u64),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&base_tex.view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(seed_samp),
+                                },
+                            ],
+                        });
+                        {
+                            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("vitrail-scene-seed-ping-a"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &state.ping_a.view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                occlusion_query_set: None,
+                                timestamp_writes: None,
+                                multiview_mask: None,
+                            });
+                            rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
+                            rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
+                            if let Some(pb) = puppet_buf {
+                                drew_puppet_into_ping = true;
+                                rp.set_vertex_buffer(0, pb.vb.slice(..));
+                                rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
+                                rp.draw_indexed(0..pb.index_count, 0, 0..1);
+                            } else {
+                                rp.set_vertex_buffer(0, state.quad_vb.slice(..));
+                                rp.set_index_buffer(
+                                    state.quad_ib.slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                rp.draw_indexed(0..6, 0, 0..1);
+                            }
+                        }
+
+                        let mut src_is_a = true;
+                        for pi in active_effect_indices {
+                            let pass = &layer.effects[pi];
+                            let Some(gpu_pass) = state
+                                .effect_pipelines
+                                .get(&(li, pi))
+                                .and_then(Option::as_ref)
+                            else {
+                                continue;
+                            };
+
+                            let (src_rt, dst_rt) = if src_is_a {
+                                (&state.ping_a, &state.ping_b)
+                            } else {
+                                (&state.ping_b, &state.ping_a)
+                            };
+
+                            let mut tex_res = [[1.0f32; 4]; 8];
+                            tex_res[0] = [
+                                src_rt.width as f32,
+                                src_rt.height as f32,
+                                src_rt.width as f32,
+                                src_rt.height as f32,
+                            ];
+                            for (slot, maybe_path) in
+                                pass.aux_textures.iter().enumerate().skip(1).take(7)
+                            {
+                                if let Some(p) = maybe_path
+                                    && let Some(t) = state.textures.get(p)
+                                {
+                                    tex_res[slot] = [
+                                        t.tex_width as f32,
+                                        t.tex_height as f32,
+                                        t.img_width as f32,
+                                        t.img_height as f32,
+                                    ];
+                                }
+                            }
+
+                            if let Some(ubo) = &gpu_pass.uniform_buffer {
+                                let packed = self.pack_effect_uniforms(
+                                    &pass.program.reflection,
+                                    &pass.constants,
+                                    layer.obj_idx,
+                                    pass.effect_idx,
+                                    pass.pass_idx,
+                                    &tex_res,
+                                    layer_pointer_uv,
+                                    color,
+                                    alpha,
+                                );
+                                gpu.queue.write_buffer(ubo, 0, &packed);
+                            }
+
+                            let mut bg_entries = Vec::new();
+                            if let Some(ubo) = &gpu_pass.uniform_buffer {
+                                bg_entries.push(wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: ubo.as_entire_binding(),
+                                });
+                            }
+                            for tb in &pass.program.reflection.textures {
+                                let (tview, tsamp): (&wgpu::TextureView, &wgpu::Sampler) =
+                                    if tb.slot == 0 {
+                                        (&src_rt.view, &state.sampler_linear_clamp)
+                                    } else if let Some(aux_path) = pass
+                                        .aux_textures
+                                        .get(tb.slot as usize)
+                                        .and_then(Option::as_deref)
+                                        && let Some(aux_tex) = state.textures.get(aux_path)
+                                    {
+                                        let force_clamp = aux_tex.clamp_uvs
+                                            || aux_path.to_ascii_lowercase().contains("particle/");
+                                        let samp = if aux_tex.nearest {
+                                            &state.sampler_nearest_clamp
+                                        } else if force_clamp {
+                                            &state.sampler_linear_clamp
+                                        } else {
+                                            &state.sampler_linear_repeat
+                                        };
+                                        (&aux_tex.view, samp)
+                                    } else {
+                                        (&state.fallback_white_view, &state.sampler_linear_repeat)
+                                    };
+
+                                bg_entries.push(wgpu::BindGroupEntry {
+                                    binding: tb.tex_binding,
+                                    resource: wgpu::BindingResource::TextureView(tview),
+                                });
+                                bg_entries.push(wgpu::BindGroupEntry {
+                                    binding: tb.sampler_binding,
+                                    resource: wgpu::BindingResource::Sampler(tsamp),
+                                });
+                            }
+
+                            let eff_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("vitrail-scene-effect-bg"),
+                                layout: &gpu_pass.bind_group_layout,
+                                entries: &bg_entries,
+                            });
+
+                            {
+                                let mut rp =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some(&format!(
+                                            "vitrail-scene-effect-{}-{}",
+                                            layer.name, pass.shader_name
+                                        )),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: &dst_rt.view,
+                                                depth_slice: None,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        occlusion_query_set: None,
+                                        timestamp_writes: None,
+                                        multiview_mask: None,
+                                    });
+                                rp.set_pipeline(&gpu_pass.pipeline);
+                                rp.set_bind_group(0, &eff_bg, &[]);
+                                rp.set_vertex_buffer(0, state.ndc_vb.slice(..));
+                                rp.set_index_buffer(
+                                    state.quad_ib.slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                rp.draw_indexed(0..6, 0, 0..1);
+                            }
+
+                            src_is_a = !src_is_a;
+                        }
+
+                        let out_rt = if src_is_a {
+                            &state.ping_a
+                        } else {
+                            &state.ping_b
+                        };
+                        (
+                            &out_rt.view,
+                            [0.0, 0.0, 1.0, 1.0],
+                            &state.sampler_linear_clamp,
+                        )
+                    } else {
+                        let samp = if base_tex.nearest {
+                            &state.sampler_nearest_clamp
+                        } else if base_tex.clamp_uvs {
+                            &state.sampler_linear_clamp
+                        } else {
+                            &state.sampler_linear_repeat
+                        };
+                        (&base_tex.view, base_uv_rect, samp)
+                    };
+
+                    let mvp = ortho_quad_mvp(
+                        ortho_w,
+                        ortho_h,
+                        layer_cx,
+                        layer_cy,
+                        layer_w,
+                        layer_h,
+                        angles_z_rad,
+                    );
+                    if quad_draw_slot >= MAX_QUAD_DRAWS {
+                        continue;
+                    }
+                    let quad_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
+                    quad_draw_slot += 1;
+
+                    let quad_u = QuadUniforms {
+                        mvp,
+                        uv_rect: final_uv_rect,
+                        color_alpha: [color[0], color[1], color[2], alpha],
+                    };
+                    gpu.queue.write_buffer(
+                        &state.quad_uniform_buf,
+                        quad_offset,
+                        bytemuck::bytes_of(&quad_u),
+                    );
+
+                    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("vitrail-scene-composite-bg"),
+                        layout: &state.quad_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &state.quad_uniform_buf,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(
+                                        std::mem::size_of::<QuadUniforms>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(final_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(final_sampler),
+                            },
+                        ],
                     });
 
                     {
                         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some(&format!(
-                                "vitrail-scene-effect-{}-{}",
-                                layer.name, pass.shader_name
-                            )),
+                            label: Some(&format!("vitrail-scene-layer-{}", layer.name)),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &dst_rt.view,
+                                view: &state.scene_fbo.view,
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    load: wgpu::LoadOp::Load,
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],
@@ -2088,115 +3345,25 @@ impl WallpaperInstance for SceneWallpaper {
                             timestamp_writes: None,
                             multiview_mask: None,
                         });
-                        rp.set_pipeline(&gpu_pass.pipeline);
-                        rp.set_bind_group(0, &eff_bg, &[]);
-                        rp.set_vertex_buffer(0, state.ndc_vb.slice(..));
-                        rp.set_index_buffer(state.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
-                        rp.draw_indexed(0..6, 0, 0..1);
+                        let pipe = state
+                            .quad_pipelines
+                            .get(&layer.blend)
+                            .unwrap_or(&state.quad_pipelines[&BlendKind::Translucent]);
+                        rp.set_pipeline(pipe);
+                        rp.set_bind_group(0, &bg, &[quad_offset as u32]);
+                        if let Some(pb) = puppet_buf
+                            && !drew_puppet_into_ping
+                        {
+                            rp.set_vertex_buffer(0, pb.vb.slice(..));
+                            rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
+                            rp.draw_indexed(0..pb.index_count, 0, 0..1);
+                        } else {
+                            rp.set_vertex_buffer(0, state.quad_vb.slice(..));
+                            rp.set_index_buffer(state.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+                            rp.draw_indexed(0..6, 0, 0..1);
+                        }
                     }
-
-                    src_is_a = !src_is_a;
                 }
-
-                let out_rt = if src_is_a {
-                    &state.ping_a
-                } else {
-                    &state.ping_b
-                };
-                (
-                    &out_rt.view,
-                    [0.0, 0.0, 1.0, 1.0],
-                    &state.sampler_linear_clamp,
-                )
-            } else {
-                let samp = if base_tex.nearest {
-                    &state.sampler_nearest_clamp
-                } else if base_tex.clamp_uvs {
-                    &state.sampler_linear_clamp
-                } else {
-                    &state.sampler_linear_repeat
-                };
-                (&base_tex.view, base_uv_rect, samp)
-            };
-
-            // Composite layer onto scene_fbo at its orthographic transform.
-            let mvp = ortho_quad_mvp(
-                ortho_w,
-                ortho_h,
-                layer_cx,
-                layer_cy,
-                layer_w,
-                layer_h,
-                layer.angles_z_rad,
-            );
-            if quad_draw_slot >= MAX_QUAD_DRAWS {
-                break;
-            }
-            let quad_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
-            quad_draw_slot += 1;
-
-            let quad_u = QuadUniforms {
-                mvp,
-                uv_rect: final_uv_rect,
-                color_alpha: [color[0], color[1], color[2], alpha],
-            };
-            gpu.queue.write_buffer(
-                &state.quad_uniform_buf,
-                quad_offset,
-                bytemuck::bytes_of(&quad_u),
-            );
-
-            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("vitrail-scene-composite-bg"),
-                layout: &state.quad_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &state.quad_uniform_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(
-                                std::mem::size_of::<QuadUniforms>() as u64
-                            ),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(final_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(final_sampler),
-                    },
-                ],
-            });
-
-            {
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(&format!("vitrail-scene-layer-{}", layer.name)),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &state.scene_fbo.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                    multiview_mask: None,
-                });
-                let pipe = state
-                    .quad_pipelines
-                    .get(&layer.blend)
-                    .unwrap_or(&state.quad_pipelines[&BlendKind::Translucent]);
-                rp.set_pipeline(pipe);
-                rp.set_bind_group(0, &bg, &[quad_offset as u32]);
-                rp.set_vertex_buffer(0, state.quad_vb.slice(..));
-                rp.set_index_buffer(state.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
-                rp.draw_indexed(0..6, 0, 0..1);
             }
         }
 
@@ -2261,6 +3428,7 @@ impl WallpaperInstance for SceneWallpaper {
     }
 
     fn release_gpu_resources(&mut self) {
+        self.audio_monitor.set_active(false);
         if let Some(mut state) = self.gpu.take() {
             for entry in state.textures.values_mut() {
                 if let Some(vid) = &mut entry.video_driver {

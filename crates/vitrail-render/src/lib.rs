@@ -1,6 +1,9 @@
+pub mod audio_fft;
 pub mod gpu;
+pub mod particles;
 pub mod procedural;
 pub mod scene;
+pub mod scenescript;
 pub mod surface;
 pub mod video;
 
