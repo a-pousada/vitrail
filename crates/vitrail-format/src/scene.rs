@@ -371,7 +371,7 @@ pub struct SceneObject {
     #[serde(rename = "colorBlendMode", default)]
     pub color_blend_mode: i32,
     pub visible: SceneValue<bool>,
-    pub copybackground: bool,
+    pub copybackground: Option<bool>,
     pub alignment: Option<String>,
     pub instanceoverride: Option<ParticleInstanceOverride>,
     #[serde(default)]

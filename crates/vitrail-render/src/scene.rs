@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 use vitrail_format::mdl::{MdlAnimPlayback, MdlMesh};
 use vitrail_format::particle::ParticleDocument;
+use vitrail_format::properties::{default_property_map, parse_project_properties_str};
 use vitrail_format::scene::{
     AnimationLayerDef, EffectDocument, MaterialDocument, ModelDocument, ParticleInstanceOverride,
     SceneDocument, extract_shader_constant_script, parse_json_lenient, parse_vec2, parse_vec3,
@@ -184,6 +185,7 @@ struct PreparedLayer {
     name: String,
     base_tex_path: String,
     is_fullscreen_post: bool,
+    is_compose_copy_bg: bool,
     origin: [f32; 3],
     size: [f32; 2],
     scale: [f32; 3],
@@ -299,6 +301,7 @@ struct SceneGpuState {
 pub struct SceneWallpaper {
     path: PathBuf,
     fit: VideoFitMode,
+    project_default_properties: BTreeMap<String, ScenePropertyValue>,
     properties: BTreeMap<String, ScenePropertyValue>,
     video_pool: SharedVideoPool,
     scene: SceneDocument,
@@ -1100,6 +1103,15 @@ impl SceneWallpaper {
 
         let vfs = SceneVfs::open(path, None)
             .with_context(|| format!("opening scene VFS for {}", path.display()))?;
+        let project_default_properties = vfs
+            .read_string("project.json")
+            .and_then(|raw| parse_project_properties_str(&raw).ok())
+            .map(|defs| default_property_map(&defs))
+            .unwrap_or_default();
+        let mut effective_properties = project_default_properties.clone();
+        effective_properties.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let properties = &effective_properties;
+
         let scene_str = vfs
             .read_scene_json()
             .with_context(|| format!("scene.json not found in {}", path.display()))?;
@@ -1389,13 +1401,26 @@ impl SceneWallpaper {
                 };
 
                 let base_tex_ref = base_pass.textures.first().and_then(|t| t.as_deref());
-                // Only `models/util/fullscreenlayer.json` (`model.fullscreen`) or explicit
-                // `_rt_FullFrameBuffer` materials are fullscreen post-process layers; normal
-                // image layers frequently carry `copybackground: true` while still owning a
-                // real base texture.
-                let is_fullscreen_post =
-                    model.fullscreen || base_tex_ref == Some("_rt_FullFrameBuffer");
+                // Only `models/util/fullscreenlayer.json` (`model.fullscreen == true`) is a
+                // fullscreen post-process layer. `models/util/composelayer.json` (and
+                // `projectlayer.json`) also reference `_rt_FullFrameBuffer` with
+                // `model.fullscreen == false`:
+                //   - When `copybackground == Some(false)`, it is an offscreen child-composition
+                //     container (e.g. "Media Info", "Scroll Bar"); its `ObjectHierarchyNode` is
+                //     already registered so children inherit its transform, and it must NOT read
+                //     or overwrite `scene_fbo`.
+                //   - When `copybackground != Some(false)` (true or omitted), it is a localized
+                //     background-copy compose box bounded by its own `origin`/`size`/`scale`.
+                let is_fullscreen_post = model.fullscreen;
+                let is_compose_layer = !is_fullscreen_post
+                    && (base_pass.shader.eq_ignore_ascii_case("composelayer")
+                        || base_tex_ref == Some("_rt_FullFrameBuffer"));
+                if is_compose_layer && obj.copybackground == Some(false) {
+                    continue;
+                }
+                let is_compose_copy_bg = is_compose_layer;
                 let is_solid = !is_fullscreen_post
+                    && !is_compose_copy_bg
                     && (model.solidlayer
                         || base_pass.shader.eq_ignore_ascii_case("flat")
                         || base_tex_ref.is_none());
@@ -1405,6 +1430,13 @@ impl SceneWallpaper {
                         SOLID_WHITE_TEX_KEY.to_string(),
                         ortho_width,
                         ortho_height,
+                        Vec::new(),
+                    )
+                } else if is_compose_copy_bg {
+                    (
+                        SOLID_WHITE_TEX_KEY.to_string(),
+                        model.width.unwrap_or(512.0).max(1.0) as u32,
+                        model.height.unwrap_or(512.0).max(1.0) as u32,
                         Vec::new(),
                     )
                 } else if is_solid {
@@ -1629,6 +1661,7 @@ impl SceneWallpaper {
                     name: obj.name.clone().unwrap_or_else(|| format!("layer-{idx}")),
                     base_tex_path,
                     is_fullscreen_post,
+                    is_compose_copy_bg,
                     origin: if is_fullscreen_post {
                         [ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0]
                     } else {
@@ -1804,7 +1837,8 @@ impl SceneWallpaper {
         Ok(Self {
             path: path.clone(),
             fit: *fit,
-            properties: properties.clone(),
+            project_default_properties,
+            properties: effective_properties,
             video_pool: video_pool.clone(),
             scene,
             ortho_width,
@@ -2612,9 +2646,11 @@ impl WallpaperInstance for SceneWallpaper {
         } = spec
             && *path == self.path
         {
-            let props_changed = self.properties != *properties;
+            let mut next_props = self.project_default_properties.clone();
+            next_props.extend(properties.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let props_changed = self.properties != next_props;
             self.fit = *fit;
-            self.properties = properties.clone();
+            self.properties = next_props;
             if props_changed && let Some(eng) = &mut self.script_engine {
                 eng.update_user_properties(&self.properties);
             }
@@ -3177,7 +3213,9 @@ impl WallpaperInstance for SceneWallpaper {
                         })
                         .collect();
 
-                    if layer.is_fullscreen_post && active_effect_indices.is_empty() {
+                    if (layer.is_fullscreen_post || layer.is_compose_copy_bg)
+                        && active_effect_indices.is_empty()
+                    {
                         continue;
                     }
 
@@ -3194,10 +3232,19 @@ impl WallpaperInstance for SceneWallpaper {
                         quad_draw_slot += 1;
                         let seed_uv = if layer.is_fullscreen_post {
                             [0.0, 0.0, 1.0, 1.0]
+                        } else if layer.is_compose_copy_bg {
+                            let w = layer_w.abs().max(1.0);
+                            let h = layer_h.abs().max(1.0);
+                            [
+                                (layer_cx - w * 0.5) / ortho_w.max(1.0),
+                                1.0 - (layer_cy + h * 0.5) / ortho_h.max(1.0),
+                                w / ortho_w.max(1.0),
+                                h / ortho_h.max(1.0),
+                            ]
                         } else {
                             base_uv_rect
                         };
-                        let seed_view = if layer.is_fullscreen_post {
+                        let seed_view = if layer.is_fullscreen_post || layer.is_compose_copy_bg {
                             &state.scene_fbo.view
                         } else {
                             &base_tex.view
@@ -3217,7 +3264,10 @@ impl WallpaperInstance for SceneWallpaper {
                             seed_offset,
                             bytemuck::bytes_of(&seed_u),
                         );
-                        let seed_samp = if !layer.is_fullscreen_post && base_tex.nearest {
+                        let seed_samp = if !layer.is_fullscreen_post
+                            && !layer.is_compose_copy_bg
+                            && base_tex.nearest
+                        {
                             &state.sampler_nearest_clamp
                         } else {
                             &state.sampler_linear_clamp

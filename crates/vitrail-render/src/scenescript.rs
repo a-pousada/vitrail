@@ -1082,22 +1082,46 @@ globalThis.__vitrail_audio_buffers = [];
 globalThis.__vitrail_layers = [];
 globalThis.__vitrail_modules = {};
 globalThis.__vitrail_current_script_props = {};
+globalThis.__vitrail_bound_script_props = [];
+
+function __vitrail_coerce_script_prop(kind, val) {
+    if (kind === 'checkbox') return Boolean(val);
+    if (kind === 'color') return val instanceof Vec3 ? val.copy() : new Vec3(val);
+    if (kind === 'slider') {
+        const n = Number(val);
+        return Number.isFinite(n) ? n : 0;
+    }
+    if (kind === 'text') return val == null ? '' : String(val);
+    return val;
+}
 
 globalThis.createScriptProperties = function() {
     const defaults = {};
+    const kinds = {};
     const builder = {
-        addSlider(o) { if (o && o.name) defaults[o.name] = o.value ?? 0; return builder; },
-        addCheckbox(o) { if (o && o.name) defaults[o.name] = !!o.value; return builder; },
-        addText(o) { if (o && o.name) defaults[o.name] = o.value ?? ''; return builder; },
-        addColor(o) { if (o && o.name) defaults[o.name] = new Vec3(o.value ?? '1 1 1'); return builder; },
-        addCombo(o) { if (o && o.name) defaults[o.name] = o.value ?? 0; return builder; },
-        addFile(o) { if (o && o.name) defaults[o.name] = o.value ?? ''; return builder; },
+        addSlider(o) { if (o && o.name) { defaults[o.name] = o.value ?? 0; kinds[o.name] = 'slider'; } return builder; },
+        addCheckbox(o) { if (o && o.name) { defaults[o.name] = !!o.value; kinds[o.name] = 'checkbox'; } return builder; },
+        addText(o) { if (o && o.name) { defaults[o.name] = o.value ?? ''; kinds[o.name] = 'text'; } return builder; },
+        addColor(o) { if (o && o.name) { defaults[o.name] = new Vec3(o.value ?? '1 1 1'); kinds[o.name] = 'color'; } return builder; },
+        addCombo(o) { if (o && o.name) { defaults[o.name] = o.value ?? 0; kinds[o.name] = 'combo'; } return builder; },
+        addFile(o) { if (o && o.name) { defaults[o.name] = o.value ?? ''; kinds[o.name] = 'file'; } return builder; },
         finish() {
             const merged = Object.assign({}, defaults);
             const ov = globalThis.__vitrail_current_script_props || {};
             for (const k of Object.keys(ov)) {
                 const v = ov[k];
-                merged[k] = (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+                const kind = kinds[k] || null;
+                if (v && typeof v === 'object' && typeof v.user === 'string') {
+                    const userKey = v.user;
+                    const raw = Object.prototype.hasOwnProperty.call(engine.userProperties, userKey)
+                        ? engine.userProperties[userKey]
+                        : ('value' in v ? v.value : defaults[k]);
+                    merged[k] = __vitrail_coerce_script_prop(kind, raw);
+                    globalThis.__vitrail_bound_script_props.push({ target: merged, prop: k, userKey, kind });
+                } else {
+                    const raw = (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+                    merged[k] = __vitrail_coerce_script_prop(kind, raw);
+                }
             }
             return merged;
         }
@@ -1274,6 +1298,11 @@ globalThis.__vitrail_setup_layers = function(jsonStr) {
 
 globalThis.__vitrail_set_user_props = function(jsonStr) {
     engine.userProperties = JSON.parse(jsonStr);
+    for (const b of globalThis.__vitrail_bound_script_props) {
+        if (Object.prototype.hasOwnProperty.call(engine.userProperties, b.userKey)) {
+            b.target[b.prop] = __vitrail_coerce_script_prop(b.kind, engine.userProperties[b.userKey]);
+        }
+    }
 };
 
 globalThis.__vitrail_prepare_compile = function(layerIdx, propsJson) {
@@ -1477,6 +1506,71 @@ mod tests {
         audio.right16[0] = 0.4; // avg = 0.3 -> * 3.0 = 0.9
         let out = eng.step(0.5, 0.016, [0.0; 2], [0.5; 2], &audio);
         assert!((out.layers[0].alpha - 0.9).abs() < 1e-3);
+    }
+
+    #[test]
+    fn resolves_and_updates_user_bound_script_properties() {
+        let script = r#"
+            export var scriptProperties = createScriptProperties()
+                .addSlider({ name: 'maxDistance', value: 100 })
+                .addCheckbox({ name: 'enabled', value: false })
+                .finish();
+            export function update(value) {
+                return scriptProperties.enabled ? scriptProperties.maxDistance / 100.0 : 0.0;
+            }
+        "#;
+        let mut sprops = BTreeMap::new();
+        sprops.insert(
+            "maxDistance".to_string(),
+            serde_json::json!({ "user": "eyesmaxdistance", "value": 100 }),
+        );
+        sprops.insert(
+            "enabled".to_string(),
+            serde_json::json!({ "user": "reseteyesposition", "value": 0 }),
+        );
+        let specs = vec![ScriptBindingSpec {
+            layer_index: 0,
+            target: ScriptTarget::LayerAlpha,
+            source: script.to_string(),
+            script_properties: sprops,
+            initial_value: ScriptVal::Float(0.0),
+        }];
+        let mut user_props = BTreeMap::new();
+        user_props.insert(
+            "eyesmaxdistance".to_string(),
+            ScenePropertyValue::Float(20.0),
+        );
+        user_props.insert(
+            "reseteyesposition".to_string(),
+            ScenePropertyValue::Bool(true),
+        );
+
+        let mut eng =
+            SceneScriptEngine::new([1920.0, 1080.0], &sample_layers(), &specs, &user_props)
+                .expect("init engine");
+        let out = eng.step(
+            0.1,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!((out.layers[0].alpha - 0.2).abs() < 1e-3);
+
+        // Updating userProperties at runtime should also refresh bound scriptProperties
+        user_props.insert(
+            "eyesmaxdistance".to_string(),
+            ScenePropertyValue::Float(50.0),
+        );
+        eng.update_user_properties(&user_props);
+        let out2 = eng.step(
+            0.2,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!((out2.layers[0].alpha - 0.5).abs() < 1e-3);
     }
 
     #[test]
