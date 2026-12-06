@@ -1,10 +1,13 @@
 mod app;
+mod components;
 mod image_caches;
 mod ipc_client;
+mod property_sanitizer;
+mod rules_view;
+mod theme;
 mod workshop_view;
 
 use app::VitrailApp;
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 fn main() {
@@ -16,10 +19,10 @@ fn main() {
         .init();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            theme::install_vitrail_theme(cx);
 
             // Guarantee 0 MB RAM / 0 MB VRAM after closing the UI window on Linux.
             cx.on_window_closed(|cx, _window_id| {
@@ -32,7 +35,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1080.0), px(820.0)),
+                    size(px(1360.0), px(860.0)),
                     cx,
                 ))),
                 ..WindowOptions::default()

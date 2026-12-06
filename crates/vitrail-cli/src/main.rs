@@ -397,6 +397,7 @@ fn main() -> Result<()> {
                     let filter = CatalogFilter {
                         search,
                         wallpaper_type: parse_type_filter(&r#type)?,
+                        favorites_only: false,
                         sort: CatalogSort::TitleAsc,
                     };
                     let entries = catalog.query(&filter)?;

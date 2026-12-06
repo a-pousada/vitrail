@@ -28,6 +28,10 @@ pub struct CatalogEntry {
     pub content_rating: Option<String>,
     pub file_size_bytes: u64,
     pub mtime_secs: i64,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub dominant_color: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,12 +40,14 @@ pub enum CatalogSort {
     TitleAsc,
     NewestFirst,
     SizeDesc,
+    FavoritesFirst,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CatalogFilter {
     pub search: String,
     pub wallpaper_type: Option<WorkshopWallpaperType>,
+    pub favorites_only: bool,
     pub sort: CatalogSort,
 }
 
@@ -109,14 +115,39 @@ impl Catalog {
                  tags_json TEXT NOT NULL,
                  content_rating TEXT,
                  file_size_bytes INTEGER NOT NULL,
-                 mtime_secs INTEGER NOT NULL
+                 mtime_secs INTEGER NOT NULL,
+                 is_favorite INTEGER NOT NULL DEFAULT 0,
+                 dominant_color INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_wallpapers_type ON wallpapers(wallpaper_type);
              CREATE INDEX IF NOT EXISTS idx_wallpapers_workshop_id ON wallpapers(workshop_id);",
         )
         .context("initializing catalog schema")?;
 
+        Self::migrate_schema(&conn)?;
+
         Ok(Self { conn, thumbs_dir })
+    }
+
+    fn migrate_schema(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(wallpapers)")?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+
+        if !cols.contains("is_favorite") {
+            conn.execute(
+                "ALTER TABLE wallpapers ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !cols.contains("dominant_color") {
+            conn.execute(
+                "ALTER TABLE wallpapers ADD COLUMN dominant_color INTEGER",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn thumbs_dir(&self) -> &Path {
@@ -129,22 +160,32 @@ impl Catalog {
     }
 
     pub fn sync_discovered(&mut self, discovered: &[DiscoveredWallpaper]) -> Result<SyncSummary> {
-        let mut existing: HashMap<String, (i64, Option<String>, Option<String>)> = HashMap::new();
+        struct ExistingRow {
+            mtime_secs: i64,
+            thumb_static: Option<String>,
+            thumb_hover: Option<String>,
+            dominant_color: Option<u32>,
+        }
+
+        let mut existing: HashMap<String, ExistingRow> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, mtime_secs, thumb_static_path, thumb_hover_path FROM wallpapers",
+                "SELECT id, mtime_secs, thumb_static_path, thumb_hover_path, dominant_color FROM wallpapers",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    ExistingRow {
+                        mtime_secs: row.get::<_, i64>(1)?,
+                        thumb_static: row.get::<_, Option<String>>(2)?,
+                        thumb_hover: row.get::<_, Option<String>>(3)?,
+                        dominant_color: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                    },
                 ))
             })?;
             for row in rows {
-                let (id, mtime, ts, th) = row?;
-                existing.insert(id, (mtime, ts, th));
+                let (id, info) = row?;
+                existing.insert(id, info);
             }
         }
 
@@ -167,17 +208,20 @@ impl Catalog {
 
             let prev = existing.get(&item.id);
             let existing_static_ok = prev
-                .and_then(|(_, ts, _)| ts.as_deref())
+                .and_then(|r| r.thumb_static.as_deref())
                 .map(|p| Path::new(p).is_file())
                 .unwrap_or(false);
             let existing_hover = prev
-                .and_then(|(_, _, th)| th.clone())
+                .and_then(|r| r.thumb_hover.clone())
                 .filter(|p| Path::new(p).is_file());
+            let existing_dominant = prev.and_then(|r| r.dominant_color);
 
-            let mtime_unchanged = prev.map(|(m, _, _)| *m == item.mtime_secs).unwrap_or(false);
+            let mtime_unchanged = prev
+                .map(|r| r.mtime_secs == item.mtime_secs)
+                .unwrap_or(false);
 
             let thumb_static_path = if existing_static_ok && mtime_unchanged {
-                prev.and_then(|(_, ts, _)| ts.clone())
+                prev.and_then(|r| r.thumb_static.clone())
             } else if let Some(preview) = &item.preview_path {
                 match thumbs::generate_static_thumb(preview, &self.thumbs_dir, &item.id) {
                     Ok(p) => {
@@ -193,15 +237,26 @@ impl Catalog {
                 None
             };
 
-            if !mtime_unchanged || !existing_static_ok {
+            let dominant_color = if mtime_unchanged && existing_dominant.is_some() {
+                existing_dominant
+            } else {
+                thumb_static_path
+                    .as_deref()
+                    .and_then(|p| thumbs::extract_dominant_rgb_from_path(Path::new(p)))
+            };
+
+            if !mtime_unchanged
+                || !existing_static_ok
+                || (thumb_static_path.is_some() && existing_dominant.is_none())
+            {
                 let tags_json = serde_json::to_string(&item.tags)?;
                 tx.execute(
                     "INSERT INTO wallpapers (
                         id, workshop_id, title, description, wallpaper_type,
                         root_dir, entry_path, preview_path, has_animated_preview,
                         thumb_static_path, thumb_hover_path, tags_json, content_rating,
-                        file_size_bytes, mtime_secs
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                        file_size_bytes, mtime_secs, dominant_color
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                     ON CONFLICT(id) DO UPDATE SET
                         workshop_id = excluded.workshop_id,
                         title = excluded.title,
@@ -216,7 +271,8 @@ impl Catalog {
                         tags_json = excluded.tags_json,
                         content_rating = excluded.content_rating,
                         file_size_bytes = excluded.file_size_bytes,
-                        mtime_secs = excluded.mtime_secs",
+                        mtime_secs = excluded.mtime_secs,
+                        dominant_color = COALESCE(excluded.dominant_color, wallpapers.dominant_color)",
                     params![
                         item.id,
                         item.workshop_id,
@@ -235,6 +291,7 @@ impl Catalog {
                         item.content_rating,
                         item.file_size_bytes as i64,
                         item.mtime_secs,
+                        dominant_color.map(i64::from),
                     ],
                 )?;
                 summary.upserted += 1;
@@ -258,25 +315,28 @@ impl Catalog {
             CatalogSort::TitleAsc => "ORDER BY LOWER(title) ASC",
             CatalogSort::NewestFirst => "ORDER BY mtime_secs DESC, LOWER(title) ASC",
             CatalogSort::SizeDesc => "ORDER BY file_size_bytes DESC, LOWER(title) ASC",
+            CatalogSort::FavoritesFirst => "ORDER BY is_favorite DESC, LOWER(title) ASC",
         };
 
         let sql = format!(
             "SELECT id, workshop_id, title, description, wallpaper_type, root_dir, entry_path,
                     preview_path, has_animated_preview, thumb_static_path, thumb_hover_path,
-                    tags_json, content_rating, file_size_bytes, mtime_secs
+                    tags_json, content_rating, file_size_bytes, mtime_secs, is_favorite, dominant_color
              FROM wallpapers
              WHERE (?1 IS NULL OR wallpaper_type = ?1)
-               AND (?2 = '' OR LOWER(title) LIKE ?3 OR LOWER(tags_json) LIKE ?3 OR COALESCE(workshop_id, '') LIKE ?3)
+               AND (?2 = 0 OR is_favorite != 0)
+               AND (?3 = '' OR LOWER(title) LIKE ?4 OR LOWER(tags_json) LIKE ?4 OR COALESCE(workshop_id, '') LIKE ?4)
              {order_clause}"
         );
 
         let type_param = filter.wallpaper_type.map(|t| t.as_str());
+        let fav_only = i32::from(filter.favorites_only);
         let search_trimmed = filter.search.trim().to_ascii_lowercase();
         let like_pattern = format!("%{search_trimmed}%");
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![type_param, search_trimmed, like_pattern],
+            params![type_param, fav_only, search_trimmed, like_pattern],
             row_to_entry,
         )?;
         let mut results = Vec::new();
@@ -286,12 +346,20 @@ impl Catalog {
         Ok(results)
     }
 
+    pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE wallpapers SET is_favorite = ?1 WHERE id = ?2 OR workshop_id = ?2",
+            params![i32::from(favorite), id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn get_by_id_or_workshop(&self, query: &str) -> Result<Option<CatalogEntry>> {
         let trimmed = query.trim();
         let mut stmt = self.conn.prepare(
             "SELECT id, workshop_id, title, description, wallpaper_type, root_dir, entry_path,
                     preview_path, has_animated_preview, thumb_static_path, thumb_hover_path,
-                    tags_json, content_rating, file_size_bytes, mtime_secs
+                    tags_json, content_rating, file_size_bytes, mtime_secs, is_favorite, dominant_color
              FROM wallpapers
              WHERE id = ?1 OR workshop_id = ?1
              LIMIT 1",
@@ -344,14 +412,18 @@ impl Catalog {
             None
         };
 
+        let dominant_color = thumb_static_path
+            .as_deref()
+            .and_then(|p| thumbs::extract_dominant_rgb_from_path(Path::new(p)));
+
         let tags_json = serde_json::to_string(&item.tags)?;
         self.conn.execute(
             "INSERT INTO wallpapers (
                 id, workshop_id, title, description, wallpaper_type,
                 root_dir, entry_path, preview_path, has_animated_preview,
                 thumb_static_path, thumb_hover_path, tags_json, content_rating,
-                file_size_bytes, mtime_secs
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14)
+                file_size_bytes, mtime_secs, dominant_color
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 workshop_id = excluded.workshop_id,
                 title = excluded.title,
@@ -366,7 +438,8 @@ impl Catalog {
                 tags_json = excluded.tags_json,
                 content_rating = excluded.content_rating,
                 file_size_bytes = excluded.file_size_bytes,
-                mtime_secs = excluded.mtime_secs",
+                mtime_secs = excluded.mtime_secs,
+                dominant_color = COALESCE(excluded.dominant_color, wallpapers.dominant_color)",
             params![
                 item.id,
                 item.workshop_id,
@@ -384,6 +457,7 @@ impl Catalog {
                 item.content_rating,
                 item.file_size_bytes as i64,
                 item.mtime_secs,
+                dominant_color.map(i64::from),
             ],
         )?;
 
@@ -411,6 +485,8 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogEntry> {
         content_rating: row.get(12)?,
         file_size_bytes: row.get::<_, i64>(13)?.max(0) as u64,
         mtime_secs: row.get(14)?,
+        is_favorite: row.get::<_, i32>(15)? != 0,
+        dominant_color: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
     })
 }
 
@@ -468,11 +544,23 @@ mod tests {
             .query(&CatalogFilter {
                 search: "neon".to_string(),
                 wallpaper_type: Some(WorkshopWallpaperType::Video),
+                favorites_only: false,
                 sort: CatalogSort::TitleAsc,
             })
             .unwrap();
         assert_eq!(vids.len(), 1);
         assert_eq!(vids[0].id, "steam:1001");
+        assert!(!vids[0].is_favorite);
+
+        assert!(cat.set_favorite("steam:1001", true).unwrap());
+        let favs = cat
+            .query(&CatalogFilter {
+                favorites_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(favs.len(), 1);
+        assert!(favs[0].is_favorite);
 
         let by_wid = cat.get_by_id_or_workshop("1001").unwrap().unwrap();
         assert_eq!(by_wid.title, "Neon City 4K");

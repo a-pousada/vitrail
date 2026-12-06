@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageReader};
+use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageReader, RgbImage};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -151,6 +151,79 @@ pub fn generate_hover_gif(preview_gif: &Path, thumbs_dir: &Path, id: &str) -> Re
     })?;
 
     Ok(dest)
+}
+
+/// Extracts a pleasant dominant RGB color (`0x00RRGGBB`) from an image for ambient UI glows.
+/// Favors saturated mid-tone pixels over near-black or near-white backgrounds, falling back
+/// to the average color when the image is predominantly monochrome.
+pub fn extract_dominant_rgb(img: &RgbImage) -> u32 {
+    let mut sat_r: f64 = 0.0;
+    let mut sat_g: f64 = 0.0;
+    let mut sat_b: f64 = 0.0;
+    let mut sat_weight: f64 = 0.0;
+
+    let mut all_r: f64 = 0.0;
+    let mut all_g: f64 = 0.0;
+    let mut all_b: f64 = 0.0;
+    let mut all_count: f64 = 0.0;
+
+    let step_x = (img.width() / 32).max(1);
+    let step_y = (img.height() / 18).max(1);
+
+    for y in (0..img.height()).step_by(step_y as usize) {
+        for x in (0..img.width()).step_by(step_x as usize) {
+            let p = img.get_pixel(x, y);
+            let r = p[0] as f64 / 255.0;
+            let g = p[1] as f64 / 255.0;
+            let b = p[2] as f64 / 255.0;
+
+            all_r += r;
+            all_g += g;
+            all_b += b;
+            all_count += 1.0;
+
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let lum = 0.5 * (max_c + min_c);
+            let sat = if max_c > min_c {
+                (max_c - min_c) / (1.0 - (2.0 * lum - 1.0).abs()).max(0.001)
+            } else {
+                0.0
+            };
+
+            if sat > 0.18 && (0.14..=0.86).contains(&lum) {
+                let w = sat * sat * (1.0 - (lum - 0.5).abs());
+                sat_r += r * w;
+                sat_g += g * w;
+                sat_b += b * w;
+                sat_weight += w;
+            }
+        }
+    }
+
+    let (r, g, b) = if sat_weight > 0.01 {
+        (sat_r / sat_weight, sat_g / sat_weight, sat_b / sat_weight)
+    } else if all_count > 0.0 {
+        (all_r / all_count, all_g / all_count, all_b / all_count)
+    } else {
+        return 0x7C3AED;
+    };
+
+    let rb = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gb = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bb = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (rb << 16) | (gb << 8) | bb
+}
+
+/// Decodes a thumbnail on disk and extracts its dominant RGB color (`0x00RRGGBB`).
+pub fn extract_dominant_rgb_from_path(path: &Path) -> Option<u32> {
+    let img = ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    Some(extract_dominant_rgb(&img.to_rgb8()))
 }
 
 #[cfg(test)]

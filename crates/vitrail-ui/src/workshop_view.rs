@@ -1,17 +1,17 @@
-use crate::app::{GRID_COLUMNS, VitrailApp};
+use crate::app::VitrailApp;
+use crate::components::wallpaper_card::{format_size, wallpaper_type_label};
+use crate::theme;
 use directories::ProjectDirs;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use vitrail_catalog::{Catalog, CatalogEntry};
-use vitrail_steam::WorkshopWallpaperType;
 use vitrail_steam::auth::{
     CredentialsStep, PendingGuardChallenge, SteamGuardChallengeKind, begin_credentials_login,
     begin_qr_login, connect_with_saved_token, import_local_steam_login,
@@ -726,40 +726,45 @@ impl VitrailApp {
         cx.notify();
     }
 
-    pub(crate) fn render_workshop_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    pub(crate) fn render_workshop_tab(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         if self.workshop.active_account.is_none() {
-            return self.render_steam_auth_panel(&theme, cx).into_any_element();
+            return self.render_steam_auth_panel(cx).into_any_element();
         }
-        self.render_workshop_browser(&theme, cx).into_any_element()
+        self.render_workshop_browser(window, cx).into_any_element()
     }
 
-    fn render_steam_auth_panel(
-        &mut self,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let keyring_tag = match &self.workshop.keyring_status {
-            KeyringStatus::Available => Tag::success().child("Secret Service Keyring Ready"),
-            KeyringStatus::Locked => Tag::warning().child("Secret Service Keyring Locked"),
-            KeyringStatus::Unavailable(_) => Tag::danger().child("No Secret Service Keyring"),
+    fn render_steam_auth_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (keyring_color, keyring_label) = match &self.workshop.keyring_status {
+            KeyringStatus::Available => (theme::status_ok(), "Secret Service Keyring Ready"),
+            KeyringStatus::Locked => (theme::status_warn(), "Secret Service Keyring Locked"),
+            KeyringStatus::Unavailable(_) => (theme::status_err(), "No Secret Service Keyring"),
         };
 
         let qr_section = {
             let mut box_div = div()
                 .v_flex()
                 .flex_1()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
+                .gap_3p5()
+                .p_5()
+                .rounded(px(theme::RADIUS_CARD))
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
-                .child(div().text_sm().font_semibold().child("QR Code Sign-In (Recommended)"))
+                .border_color(theme::border_subtle())
+                .bg(theme::bg_rail())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(theme::text_primary())
+                        .child("QR Code Sign-In"),
+                )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_color(theme::text_secondary())
                         .child("Scan with the Steam Mobile App. Your refresh token is stored securely in Linux Secret Service (oo7) — zero plaintext credentials."),
                 );
 
@@ -769,14 +774,14 @@ impl VitrailApp {
                         div()
                             .flex()
                             .justify_center()
-                            .p_2()
-                            .rounded_md()
+                            .p_3()
+                            .rounded(px(theme::RADIUS_MD))
                             .bg(gpui_kit::white())
                             .child(
                                 img(png_path.clone())
                                     .id("steam-qr-image")
-                                    .w(px(220.0))
-                                    .h(px(220.0))
+                                    .w(px(210.0))
+                                    .h(px(210.0))
                                     .object_fit(ObjectFit::Contain),
                             ),
                     )
@@ -784,61 +789,65 @@ impl VitrailApp {
                         div()
                             .h_flex()
                             .gap_2()
-                            .child(
-                                Button::new("refresh-qr")
-                                    .small()
-                                    .label("Refresh QR")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_qr_login(cx);
-                                    })),
-                            )
-                            .child(Button::new("cancel-qr").small().label("Cancel").on_click(
+                            .child(dark_pill_btn(
+                                "refresh-qr",
+                                "Refresh QR",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_qr_login(cx);
+                                }),
+                            ))
+                            .child(dark_pill_btn(
+                                "cancel-qr",
+                                "Cancel",
+                                false,
                                 cx.listener(|this, _, _, cx| {
                                     this.cancel_pending_auth(cx);
                                 }),
                             )),
                     );
             } else {
-                box_div = box_div.child(
-                    Button::new("start-qr-login")
-                        .primary()
-                        .label(if self.workshop.auth_busy {
-                            "Connecting..."
-                        } else {
-                            "Sign in with QR Code"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_qr_login(cx);
-                        })),
-                );
+                box_div = box_div.child(dark_pill_btn(
+                    "start-qr-login",
+                    if self.workshop.auth_busy {
+                        "Connecting..."
+                    } else {
+                        "Sign in with QR Code"
+                    },
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.start_qr_login(cx);
+                    }),
+                ));
             }
 
             if let Some(first_local) = self.workshop.local_users.first().cloned() {
                 let acc_name = first_local.account_name.clone();
+                let btn_label = format!("Import @{} from Steam", first_local.account_name);
                 box_div = box_div.child(
                     div()
-                        .pt_2()
+                        .pt_3()
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(theme::border_subtle())
                         .v_flex()
-                        .gap_1()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .text_color(theme::text_muted())
                                 .child(format!(
                                     "Local Linux Steam detected (@{})",
                                     first_local.account_name
                                 )),
                         )
-                        .child(
-                            Button::new("import-local-steam")
-                                .small()
-                                .label(format!("Import @{} from Steam", first_local.account_name))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_local_steam_import(Some(acc_name.clone()), cx);
-                                })),
-                        ),
+                        .child(dark_pill_btn(
+                            "import-local-steam",
+                            btn_label,
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                this.start_local_steam_import(Some(acc_name.clone()), cx);
+                            }),
+                        )),
                 );
             }
 
@@ -849,20 +858,43 @@ impl VitrailApp {
             let mut box_div = div()
                 .v_flex()
                 .flex_1()
-                .gap_3()
-                .p_4()
-                .rounded_lg()
+                .gap_3p5()
+                .p_5()
+                .rounded(px(theme::RADIUS_CARD))
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
+                .border_color(theme::border_subtle())
+                .bg(theme::bg_rail())
                 .child(
                     div()
                         .text_sm()
                         .font_semibold()
+                        .text_color(theme::text_primary())
                         .child("Account + Password & Steam Guard"),
                 )
-                .child(Input::new(&self.workshop.steam_user_input))
-                .child(Input::new(&self.workshop.steam_pass_input).mask_toggle());
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .child(Input::new(&self.workshop.steam_user_input).appearance(false)),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .child(
+                            Input::new(&self.workshop.steam_pass_input)
+                                .mask_toggle()
+                                .appearance(false),
+                        ),
+                );
 
             if let Some(kind) = self.workshop.guard_kind {
                 box_div = box_div
@@ -870,30 +902,39 @@ impl VitrailApp {
                         div()
                             .text_xs()
                             .font_semibold()
+                            .text_color(theme::text_primary())
                             .child(format!("2FA Required: {}", kind.label())),
                     )
-                    .child(Input::new(&self.workshop.steam_guard_input))
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_MD))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .child(Input::new(&self.workshop.steam_guard_input).appearance(false)),
+                    )
                     .child(
                         div()
                             .h_flex()
                             .gap_2()
-                            .child(
-                                Button::new("submit-guard-code")
-                                    .primary()
-                                    .small()
-                                    .label("Verify Steam Guard Code")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_steam_guard_code(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("cancel-guard")
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_pending_auth(cx);
-                                    })),
-                            ),
+                            .child(dark_pill_btn(
+                                "submit-guard-code",
+                                "Verify Code",
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.submit_steam_guard_code(cx);
+                                }),
+                            ))
+                            .child(dark_pill_btn(
+                                "cancel-guard",
+                                "Cancel",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_pending_auth(cx);
+                                }),
+                            )),
                     );
             } else if self.workshop.waiting_mobile_confirm {
                 box_div = box_div.child(
@@ -904,30 +945,31 @@ impl VitrailApp {
                         .child(
                             div()
                                 .text_xs()
-                                .child("Approve the sign-in request in your Steam Mobile App..."),
+                                .text_color(theme::text_secondary())
+                                .child("Approve sign-in in your Steam Mobile App..."),
                         )
-                        .child(
-                            Button::new("cancel-mobile-confirm")
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_pending_auth(cx);
-                                })),
-                        ),
+                        .child(dark_pill_btn(
+                            "cancel-mobile-confirm",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.cancel_pending_auth(cx);
+                            }),
+                        )),
                 );
             } else {
-                box_div = box_div.child(
-                    Button::new("submit-creds-login")
-                        .primary()
-                        .label(if self.workshop.auth_busy {
-                            "Signing in..."
-                        } else {
-                            "Sign in with Password"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_credentials_login(cx);
-                        })),
-                );
+                box_div = box_div.child(dark_pill_btn(
+                    "submit-creds-login",
+                    if self.workshop.auth_busy {
+                        "Signing in..."
+                    } else {
+                        "Sign in with Password"
+                    },
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.start_credentials_login(cx);
+                    }),
+                ));
             }
 
             box_div
@@ -936,7 +978,8 @@ impl VitrailApp {
         div()
             .v_flex()
             .flex_1()
-            .gap_3()
+            .max_w(px(860.0))
+            .gap_4()
             .child(
                 div()
                     .h_flex()
@@ -944,21 +987,50 @@ impl VitrailApp {
                     .items_center()
                     .child(
                         div()
-                            .text_base()
-                            .font_semibold()
-                            .child("Connect Steam Workshop (AppID 431960)"),
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .text_color(theme::text_primary())
+                                    .child("Steam Workshop"),
+                            )
+                            .child(div().text_xs().text_color(theme::text_secondary()).child(
+                                "Browse and download wallpapers directly from AppID 431960.",
+                            )),
                     )
-                    .child(keyring_tag),
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(keyring_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(keyring_label),
+                            ),
+                    ),
             )
             .when_some(self.workshop.auth_notice.clone(), |d, note| {
                 d.child(
                     div()
-                        .p_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(theme::RADIUS_MD))
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
+                        .border_color(theme::border_medium())
+                        .bg(theme::bg_elevated())
                         .text_xs()
+                        .text_color(theme::text_secondary())
                         .child(note),
                 )
             })
@@ -973,9 +1045,10 @@ impl VitrailApp {
 
     fn render_workshop_browser(
         &mut self,
-        theme: &gpui_kit::component::Theme,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
+        let (cols, card_h) = self.compute_grid_geometry(window, false);
         let account_name = self
             .workshop
             .active_account
@@ -983,54 +1056,117 @@ impl VitrailApp {
             .map(|a| a.account_name.clone())
             .unwrap_or_else(|| "Steam".into());
 
-        let account_bar = div()
+        let search_box = div()
             .h_flex()
-            .justify_between()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w(px(220.0))
+            .h(px(36.0))
+            .px_3()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::bg_input())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(theme::lucide(LucideIcon::Search, 14.0, theme::text_muted()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.workshop.workshop_search_input).appearance(false)),
+            )
+            .child(
+                div()
+                    .id("ws-search-go")
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme::cta_primary_bg())
+                    .text_size(px(11.0))
+                    .font_semibold()
+                    .text_color(theme::cta_primary_text())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::cta_primary_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workshop.page = 1;
+                        this.trigger_workshop_query(cx);
+                    }))
+                    .child("Search"),
+            );
+
+        let account_controls = div()
+            .h_flex()
             .items_center()
             .gap_2()
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_2()
-                    .child(Tag::success().child(format!("Steam: @{account_name}")))
-                    .child(Tag::secondary().child("Secret Service Keyring"))
+                    .gap_1p5()
+                    .h(px(30.0))
+                    .px_2p5()
+                    .rounded_full()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_subtle())
                     .child(
-                        Button::new("ws-toggle-subs")
-                            .xsmall()
-                            .with_variant(if self.workshop.subscribed_only {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .label("My Subscriptions")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workshop.subscribed_only = !this.workshop.subscribed_only;
-                                this.workshop.page = 1;
-                                this.trigger_workshop_query(cx);
-                            })),
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(theme::status_ok()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(format!("@{account_name}")),
                     ),
             )
             .child(
                 div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("ws-refresh")
-                            .xsmall()
-                            .label(if self.workshop.loading_items {
-                                "Loading..."
-                            } else {
-                                "Refresh"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_workshop_query(cx);
-                            })),
-                    )
-                    .child(Button::new("ws-logout").xsmall().label("Logout").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.logout_steam(cx);
-                        }),
+                    .id("ws-refresh")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_workshop_query(cx);
+                    }))
+                    .child(theme::lucide(
+                        LucideIcon::RefreshCw,
+                        13.0,
+                        theme::text_secondary(),
+                    )),
+            )
+            .child(
+                div()
+                    .id("ws-logout")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.logout_steam(cx);
+                    }))
+                    .child(theme::lucide(
+                        LucideIcon::LogOut,
+                        13.0,
+                        theme::text_secondary(),
                     )),
             );
 
@@ -1041,89 +1177,148 @@ impl VitrailApp {
             WorkshopSortOrder::MostSubscribed,
         ]
         .into_iter()
-        .fold(div().h_flex().gap_1(), |row, sort_kind| {
+        .fold(div().h_flex().items_center().gap_1(), |row, sort_kind| {
             let active = !self.workshop.subscribed_only && self.workshop.sort == sort_kind;
             row.child(
-                Button::new(SharedString::from(format!(
-                    "ws-sort-{}",
-                    sort_kind.display_name()
-                )))
-                .xsmall()
-                .with_variant(if active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
+                div()
+                    .id(SharedString::from(format!(
+                        "ws-sort-{}",
+                        sort_kind.display_name()
+                    )))
+                    .h(px(28.0))
+                    .px_2p5()
+                    .rounded(px(theme::RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .font_medium()
+                            .text_color(theme::text_primary())
+                    })
+                    .when(!active, |d| {
+                        d.text_color(theme::text_secondary())
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workshop.subscribed_only = false;
+                        this.workshop.sort = sort_kind;
+                        this.workshop.page = 1;
+                        this.trigger_workshop_query(cx);
+                    }))
+                    .child(sort_kind.display_name()),
+            )
+        })
+        .child(
+            div()
+                .id("ws-toggle-subs")
+                .h(px(28.0))
+                .px_2p5()
+                .rounded(px(theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .text_xs()
+                .cursor_pointer()
+                .when(self.workshop.subscribed_only, |d| {
+                    d.bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .font_medium()
+                        .text_color(theme::text_primary())
                 })
-                .label(sort_kind.display_name())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.workshop.subscribed_only = false;
-                    this.workshop.sort = sort_kind;
+                .when(!self.workshop.subscribed_only, |d| {
+                    d.text_color(theme::text_secondary())
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workshop.subscribed_only = !this.workshop.subscribed_only;
                     this.workshop.page = 1;
                     this.trigger_workshop_query(cx);
-                })),
-            )
-        });
+                }))
+                .child("Subscriptions"),
+        );
 
         let type_pills = [
             (None, "All"),
-            (Some("Video"), "Videos"),
             (Some("Scene"), "Scenes"),
+            (Some("Video"), "Videos"),
         ]
         .into_iter()
-        .fold(div().h_flex().gap_1(), |row, (tag_opt, label)| {
-            let active = self.workshop.type_tag == tag_opt;
-            row.child(
-                Button::new(SharedString::from(format!("ws-type-{label}")))
-                    .xsmall()
-                    .with_variant(if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    })
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workshop.type_tag = tag_opt;
-                        this.workshop.page = 1;
-                        this.trigger_workshop_query(cx);
-                    })),
-            )
-        });
+        .fold(
+            div().h_flex().items_center().gap_1(),
+            |row, (tag_opt, label)| {
+                let active = self.workshop.type_tag == tag_opt;
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("ws-type-{label}")))
+                        .h(px(28.0))
+                        .px_2p5()
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(active, |d| {
+                            d.bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .font_medium()
+                                .text_color(theme::text_primary())
+                        })
+                        .when(!active, |d| {
+                            d.text_color(theme::text_secondary()).hover(|s| {
+                                s.bg(theme::bg_hover()).text_color(theme::text_primary())
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workshop.type_tag = tag_opt;
+                            this.workshop.page = 1;
+                            this.trigger_workshop_query(cx);
+                        }))
+                        .child(label),
+                )
+            },
+        );
 
-        let toolbar = div()
+        let top_row = div()
             .h_flex()
             .items_center()
+            .justify_between()
+            .gap_3()
+            .child(search_box)
+            .child(account_controls);
+
+        let filters_row = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
             .gap_2()
             .flex_wrap()
+            .child(sort_pills)
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(200.0))
-                    .child(Input::new(&self.workshop.workshop_search_input)),
-            )
-            .child(
-                Button::new("ws-search-go")
-                    .small()
-                    .primary()
-                    .label("Search")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.workshop.page = 1;
-                        this.trigger_workshop_query(cx);
-                    })),
-            )
-            .child(sort_pills)
-            .child(type_pills)
-            .child(
-                Switch::new("ws-mature")
-                    .checked(self.workshop.show_mature)
-                    .label("Mature")
-                    .on_change(cx.listener(|this, checked, _, cx| {
-                        this.workshop.show_mature = *checked;
-                        this.workshop.page = 1;
-                        this.trigger_workshop_query(cx);
-                    })),
+                    .h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(type_pills)
+                    .child(
+                        Switch::new("ws-mature")
+                            .small()
+                            .checked(self.workshop.show_mature)
+                            .color(theme::status_ok())
+                            .label("Mature")
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.workshop.show_mature = *checked;
+                                this.workshop.page = 1;
+                                this.trigger_workshop_query(cx);
+                            })),
+                    ),
             );
 
-        let row_count = self.workshop.items.len().div_ceil(GRID_COLUMNS);
+        let row_count = self.workshop.items.len().div_ceil(cols);
         let view_entity = cx.entity().clone();
 
         let grid: AnyElement = if self.workshop.loading_items && self.workshop.items.is_empty() {
@@ -1133,7 +1328,7 @@ impl VitrailApp {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(theme::text_secondary())
                 .child("Querying Steam Workshop 431960...")
                 .into_any_element()
         } else if row_count == 0 {
@@ -1143,28 +1338,31 @@ impl VitrailApp {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(theme::text_secondary())
                 .child("No Workshop items matched this query.")
                 .into_any_element()
         } else {
             uniform_list("workshop-grid", row_count, move |range, _window, cx| {
                 let app = view_entity.read(cx);
-                let theme = cx.theme().clone();
                 let thumb_cache = app.thumb_cache.clone();
                 let items_snapshot = app.workshop.items.clone();
                 let preview_paths = app.workshop.preview_paths.clone();
                 let active_downloads = app.workshop.active_downloads.clone();
                 let installed_by_wid: HashMap<String, CatalogEntry> = app
-                    .catalog_entries
+                    .all_catalog_entries
                     .iter()
                     .filter_map(|e| e.workshop_id.clone().map(|wid| (wid, e.clone())))
                     .collect();
 
                 range
                     .map(|row_idx| {
-                        let start = row_idx * GRID_COLUMNS;
-                        let end = (start + GRID_COLUMNS).min(items_snapshot.len());
-                        let mut row_div = div().h_flex().w_full().gap_3().pb_3();
+                        let start = row_idx * cols;
+                        let end = (start + cols).min(items_snapshot.len());
+                        let mut row_div = div()
+                            .h_flex()
+                            .w_full()
+                            .gap(px(theme::GRID_GAP))
+                            .pb(px(theme::GRID_GAP));
 
                         for item in &items_snapshot[start..end] {
                             let wid_str = item.published_file_id.to_string();
@@ -1177,95 +1375,80 @@ impl VitrailApp {
                                     img(path.clone())
                                         .image_cache(&thumb_cache)
                                         .id(SharedString::from(format!("ws-thumb-{wid_str}")))
-                                        .w_full()
-                                        .h(px(138.0))
+                                        .size_full()
                                         .object_fit(ObjectFit::Cover)
                                         .into_any_element()
                                 } else {
                                     div()
-                                        .w_full()
-                                        .h(px(138.0))
-                                        .bg(theme.background)
+                                        .size_full()
+                                        .bg(theme::bg_elevated())
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Loading preview...")
+                                        .child(theme::lucide(
+                                            LucideIcon::Image,
+                                            20.0,
+                                            theme::text_muted(),
+                                        ))
                                         .into_any_element()
                                 };
 
-                            let type_tag = match item.inferred_type {
-                                WorkshopWallpaperType::Video => Tag::success().child("Video"),
-                                WorkshopWallpaperType::Scene => Tag::info().child("Scene"),
-                                WorkshopWallpaperType::Web => Tag::secondary().child("Web"),
-                                _ => Tag::secondary().child(item.inferred_type.as_str()),
-                            };
-                            let size_mb = item.file_size_bytes as f64 / (1024.0 * 1024.0);
-
-                            let actions: AnyElement =
-                                if let Some(prog) = dl_progress {
-                                    let pct_txt = prog
-                                        .percent
-                                        .map(|p| format!("{p}% · "))
-                                        .unwrap_or_default();
-                                    Tag::warning()
-                                        .child(format!("{pct_txt}{}", prog.status))
-                                        .into_any_element()
-                                } else if let Some(entry) = installed_entry {
-                                    let view_apply = view_entity.clone();
-                                    let view_update = view_entity.clone();
-                                    let item_update = item.clone();
-                                    div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "ws-apply-{wid_str}"
-                                            )))
-                                            .xsmall()
-                                            .primary()
-                                            .label("Apply")
-                                            .on_click(move |_, window, cx| {
-                                                view_apply.update(cx, |this, cx| {
-                                                    this.apply_catalog_item(
-                                                        &entry, false, window, cx,
-                                                    );
-                                                });
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "ws-update-{wid_str}"
-                                            )))
-                                            .xsmall()
-                                            .label("Update")
-                                            .on_click(move |_, window, cx| {
-                                                view_update.update(cx, |this, cx| {
-                                                    this.start_workshop_download(
-                                                        item_update.clone(),
-                                                        false,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    let view_dl = view_entity.clone();
-                                    let view_dl_apply = view_entity.clone();
-                                    let item_dl = item.clone();
-                                    let item_dl_apply = item.clone();
-                                    div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "ws-dl-{wid_str}"
-                                            )))
-                                            .xsmall()
-                                            .label("Download")
+                            let actions: AnyElement = if let Some(prog) = dl_progress {
+                                let pct_txt =
+                                    prog.percent.map(|p| format!("{p}% · ")).unwrap_or_default();
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::pill_frosted_bg())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .text_size(px(10.0))
+                                    .text_color(theme::status_warn())
+                                    .child(format!("{pct_txt}{}", prog.status))
+                                    .into_any_element()
+                            } else if let Some(entry) = installed_entry {
+                                let view_apply = view_entity.clone();
+                                div()
+                                    .id(SharedString::from(format!("ws-apply-{wid_str}")))
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::cta_primary_bg())
+                                    .text_size(px(10.0))
+                                    .font_semibold()
+                                    .text_color(theme::cta_primary_text())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::cta_primary_hover()))
+                                    .on_click(move |_, window, cx| {
+                                        view_apply.update(cx, |this, cx| {
+                                            this.apply_catalog_item(&entry, false, window, cx);
+                                        });
+                                    })
+                                    .child("Apply")
+                                    .into_any_element()
+                            } else {
+                                let view_dl = view_entity.clone();
+                                let view_dl_apply = view_entity.clone();
+                                let item_dl = item.clone();
+                                let item_dl_apply = item.clone();
+                                div()
+                                    .h_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("ws-dl-{wid_str}")))
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded_full()
+                                            .bg(theme::pill_frosted_bg())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_hover()))
                                             .on_click(move |_, window, cx| {
                                                 view_dl.update(cx, |this, cx| {
                                                     this.start_workshop_download(
@@ -1275,15 +1458,29 @@ impl VitrailApp {
                                                         cx,
                                                     );
                                                 });
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
+                                            })
+                                            .child(theme::lucide(
+                                                LucideIcon::Download,
+                                                11.0,
+                                                theme::text_primary(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
                                                 "ws-dl-apply-{wid_str}"
                                             )))
-                                            .xsmall()
-                                            .primary()
-                                            .label("Get & Apply")
+                                            .h(px(24.0))
+                                            .px_2p5()
+                                            .rounded_full()
+                                            .bg(theme::cta_primary_bg())
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.0))
+                                            .font_semibold()
+                                            .text_color(theme::cta_primary_text())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::cta_primary_hover()))
                                             .on_click(move |_, window, cx| {
                                                 view_dl_apply.update(cx, |this, cx| {
                                                     this.start_workshop_download(
@@ -1293,59 +1490,73 @@ impl VitrailApp {
                                                         cx,
                                                     );
                                                 });
-                                            }),
-                                        )
-                                        .into_any_element()
-                                };
+                                            })
+                                            .child("Get & Apply"),
+                                    )
+                                    .into_any_element()
+                            };
 
+                            let vignette_h = (card_h * 0.44).max(62.0);
                             let card = div()
                                 .id(SharedString::from(format!("ws-card-{wid_str}")))
-                                .v_flex()
+                                .relative()
                                 .flex_1()
-                                .h(px(236.0))
-                                .rounded_lg()
+                                .min_w_0()
+                                .h(px(card_h))
+                                .rounded(px(theme::RADIUS_CARD))
                                 .overflow_hidden()
+                                .bg(theme::bg_elevated())
                                 .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.secondary)
+                                .border_color(theme::border_subtle())
                                 .child(preview_el)
                                 .child(
                                     div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .right(px(8.0))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(theme::pill_frosted_bg())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .text_size(px(10.0))
+                                        .font_medium()
+                                        .text_color(theme::text_secondary())
+                                        .child(wallpaper_type_label(item.inferred_type)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(vignette_h))
+                                        .bg(theme::card_vignette_bg())
                                         .v_flex()
+                                        .justify_end()
+                                        .px_3()
+                                        .pb_2p5()
                                         .gap_1()
-                                        .p_2()
-                                        .flex_1()
-                                        .justify_between()
                                         .child(
                                             div()
-                                                .h_flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .truncate()
-                                                        .flex_1()
-                                                        .child(item.title.clone()),
-                                                )
-                                                .child(type_tag),
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .truncate()
+                                                .child(item.title.clone()),
                                         )
                                         .child(
                                             div()
                                                 .h_flex()
                                                 .justify_between()
                                                 .items_center()
-                                                .gap_1()
+                                                .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{size_mb:.1} MB · {}",
-                                                            item.delivery.short_label()
-                                                        )),
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme::text_secondary())
+                                                        .child(format_size(item.file_size_bytes)),
                                                 )
                                                 .child(actions),
                                         ),
@@ -1354,8 +1565,8 @@ impl VitrailApp {
                             row_div = row_div.child(card);
                         }
 
-                        for _ in (end - start)..GRID_COLUMNS {
-                            row_div = row_div.child(div().flex_1());
+                        for _ in (end - start)..cols {
+                            row_div = row_div.child(div().flex_1().min_w_0());
                         }
                         row_div
                     })
@@ -1375,66 +1586,104 @@ impl VitrailApp {
             .justify_between()
             .items_center()
             .pt_1()
-            .child(
-                Button::new("ws-prev-page")
-                    .xsmall()
-                    .label("Prev Page")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.workshop.page > 1 {
-                            this.workshop.page -= 1;
-                            this.trigger_workshop_query(cx);
-                        }
-                    })),
-            )
+            .child(dark_pill_btn(
+                "ws-prev-page",
+                "Previous",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    if this.workshop.page > 1 {
+                        this.workshop.page -= 1;
+                        this.trigger_workshop_query(cx);
+                    }
+                }),
+            ))
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Page {cur_page} · {total} Workshop items")),
+                    .text_color(theme::text_muted())
+                    .child(format!("Page {cur_page} · {total} items")),
             )
-            .child(
-                Button::new("ws-next-page")
-                    .xsmall()
-                    .label("Next Page")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if has_next {
-                            this.workshop.page += 1;
-                            this.trigger_workshop_query(cx);
-                        }
-                    })),
-            );
+            .child(dark_pill_btn(
+                "ws-next-page",
+                "Next",
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    if has_next {
+                        this.workshop.page += 1;
+                        this.trigger_workshop_query(cx);
+                    }
+                }),
+            ));
 
         div()
             .v_flex()
             .flex_1()
-            .gap_2()
-            .child(account_bar)
-            .child(toolbar)
+            .min_h_0()
+            .gap_3()
+            .child(top_row)
+            .child(filters_row)
             .when_some(self.workshop.query_error.clone(), |d, err| {
                 d.child(
                     div()
-                        .p_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(theme::RADIUS_MD))
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
+                        .border_color(theme::border_medium())
+                        .bg(theme::bg_elevated())
                         .text_xs()
+                        .text_color(theme::status_err())
                         .child(format!("Workshop query error: {err}")),
                 )
             })
             .when_some(self.info_notice.clone(), |d, note| {
                 d.child(
                     div()
-                        .p_2()
-                        .rounded_md()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(theme::RADIUS_MD))
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
+                        .border_color(theme::border_medium())
+                        .bg(theme::bg_elevated())
                         .text_xs()
+                        .text_color(theme::text_secondary())
                         .child(note),
                 )
             })
             .child(grid)
             .child(pagination)
     }
+}
+
+fn dark_pill_btn(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(32.0))
+        .px_3p5()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .cursor_pointer()
+        .when(primary, |d| {
+            d.bg(theme::cta_primary_bg())
+                .font_semibold()
+                .text_color(theme::cta_primary_text())
+                .hover(|s| s.bg(theme::cta_primary_hover()))
+        })
+        .when(!primary, |d| {
+            d.bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .text_color(theme::text_primary())
+                .hover(|s| s.bg(theme::bg_hover()))
+        })
+        .on_click(on_click)
+        .child(label.into())
 }

@@ -1,17 +1,20 @@
+use crate::components::inspector::render_inspector;
+use crate::components::sidebar::render_sidebar;
+use crate::components::topbar::render_gallery_topbar;
+use crate::components::wallpaper_card::{CardRenderProps, render_wallpaper_card};
 use crate::image_caches::{BoundedLruImageCache, SingleHoverGifCache};
-use crate::ipc_client::{
-    DaemonFeedMessage, send_command_async, spawn_daemon_process, start_event_stream,
-};
+use crate::ipc_client::{DaemonFeedMessage, send_command_async, start_event_stream};
+use crate::rules_view::render_rules_tab;
+use crate::theme;
 use crate::workshop_view::WorkshopState;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::label::Label;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 use vitrail_catalog::{Catalog, CatalogEntry, CatalogFilter, CatalogSort, SyncSummary};
@@ -19,86 +22,80 @@ use vitrail_format::properties::{
     ProjectPropertyDef, ProjectPropertyKind, default_property_map, parse_project_properties,
 };
 use vitrail_proto::{
-    DaemonStatus, OutputAssignment, OutputPowerPolicy, OutputStatus, OutputTarget, PauseRules,
-    ProceduralPreset, Request, ScenePropertyValue, VideoFitMode, WallpaperSpec,
-    default_socket_path,
+    DaemonStatus, OutputAssignment, OutputTarget, PauseRules, Request, ScenePropertyValue,
+    VideoFitMode, WallpaperSpec, default_socket_path,
 };
 use vitrail_steam::WorkshopWallpaperType;
 
-pub(crate) const GRID_COLUMNS: usize = 3;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
+pub(crate) enum ActiveTab {
     Library,
+    Favorites,
     Workshop,
-    Studio,
+    Rules,
 }
 
 #[derive(Debug, Clone)]
-struct LivePreviewGuard {
-    title: String,
-    target: OutputTarget,
-    previous_assignment: OutputAssignment,
+pub(crate) struct LivePreviewGuard {
+    pub entry_id: String,
+    pub title: String,
+    pub target: OutputTarget,
+    pub previous_assignment: OutputAssignment,
 }
-
-struct ColorThemePreset {
-    name: &'static str,
-    primary: [f32; 3],
-    accent: [f32; 3],
-}
-
-const COLOR_THEMES: [ColorThemePreset; 4] = [
-    ColorThemePreset {
-        name: "Cathedral Cobalt",
-        primary: [0.14, 0.36, 0.78],
-        accent: [0.95, 0.62, 0.18],
-    },
-    ColorThemePreset {
-        name: "Emerald Gold",
-        primary: [0.07, 0.46, 0.38],
-        accent: [0.92, 0.76, 0.24],
-    },
-    ColorThemePreset {
-        name: "Neon Amethyst",
-        primary: [0.56, 0.16, 0.84],
-        accent: [0.14, 0.84, 0.94],
-    },
-    ColorThemePreset {
-        name: "Obsidian Slate",
-        primary: [0.22, 0.26, 0.34],
-        accent: [0.62, 0.72, 0.86],
-    },
-];
 
 pub struct VitrailApp {
-    socket_path: PathBuf,
-    active_tab: ActiveTab,
-    status: Option<DaemonStatus>,
-    disconnect_reason: Option<String>,
-    selected_target: OutputTarget,
-    editing_assignment: OutputAssignment,
+    pub(crate) root_focus: FocusHandle,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) active_tab: ActiveTab,
+    pub(crate) status: Option<DaemonStatus>,
+    pub(crate) disconnect_reason: Option<String>,
+    pub(crate) selected_target: OutputTarget,
+    pub(crate) editing_assignment: OutputAssignment,
 
     // Procedural & video sliders
-    speed_slider: Entity<SliderState>,
-    intensity_slider: Entity<SliderState>,
-    volume_slider: Entity<SliderState>,
+    pub(crate) speed_slider: Entity<SliderState>,
+    pub(crate) intensity_slider: Entity<SliderState>,
+    pub(crate) volume_slider: Entity<SliderState>,
 
-    // Local Steam Library + 3-Tier Preview state
-    search_input: Entity<InputState>,
-    type_filter: Option<WorkshopWallpaperType>,
+    // Gallery filters, sort, layout & NSFW blur
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) type_filter: Option<WorkshopWallpaperType>,
+    pub(crate) catalog_sort: CatalogSort,
+    pub(crate) blur_nsfw: bool,
+    pub(crate) inspector_open: bool,
+    pub(crate) last_grid_columns: usize,
+
+    // Local Steam Library + 3-Tier Preview state (VRAM-bounded)
+    pub(crate) all_catalog_entries: Vec<CatalogEntry>,
     pub(crate) catalog_entries: Vec<CatalogEntry>,
-    sync_summary: Option<SyncSummary>,
-    scanning_catalog: bool,
+    pub(crate) selected_entry_id: Option<String>,
+    pub(crate) sync_summary: Option<SyncSummary>,
+    pub(crate) scanning_catalog: bool,
     pub(crate) info_notice: Option<String>,
     pub(crate) thumb_cache: Entity<BoundedLruImageCache>,
-    hover_gif_cache: Entity<SingleHoverGifCache>,
-    hovered_card_id: Option<String>,
-    active_hover_gif: Option<(String, PathBuf)>,
+    pub(crate) hover_gif_cache: Entity<SingleHoverGifCache>,
+    pub(crate) hovered_card_id: Option<String>,
+    pub(crate) active_hover_gif: Option<(String, PathBuf)>,
     hover_task: Option<Task<()>>,
-    live_preview: Option<LivePreviewGuard>,
-    library_scroll: UniformListScrollHandle,
-    active_scene_props_path: Option<PathBuf>,
-    active_scene_prop_defs: Vec<ProjectPropertyDef>,
+    pub(crate) live_preview: Option<LivePreviewGuard>,
+    pub(crate) library_scroll: UniformListScrollHandle,
+    pub(crate) inspector_scroll: ScrollHandle,
+    pub(crate) rules_scroll: ScrollHandle,
+
+    // Inspector dynamic property states & staged values for non-active inspected cards
+    pub(crate) inspected_props_path: Option<PathBuf>,
+    pub(crate) inspected_scene_prop_defs: Vec<ProjectPropertyDef>,
+    pub(crate) staged_fit: VideoFitMode,
+    pub(crate) staged_scene_props: BTreeMap<String, ScenePropertyValue>,
+    pub(crate) staged_video_speed: f32,
+    pub(crate) staged_video_muted: bool,
+    pub(crate) staged_video_volume: f32,
+    pub(crate) scene_slider_states: HashMap<String, Entity<SliderState>>,
+    pub(crate) scene_color_pickers: HashMap<String, Entity<ColorPickerState>>,
+    pub(crate) scene_text_inputs: HashMap<String, Entity<InputState>>,
+    scene_prop_subscriptions: Vec<Subscription>,
+    prop_debounce_task: Option<Task<()>>,
+
     pub(crate) workshop: WorkshopState,
 
     _subscriptions: Vec<Subscription>,
@@ -108,6 +105,7 @@ pub struct VitrailApp {
 
 impl VitrailApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root_focus = cx.focus_handle();
         let socket_path = default_socket_path();
         let editing_assignment = OutputAssignment::default();
 
@@ -133,7 +131,7 @@ impl VitrailApp {
                 .default_value(0.7)
         });
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search Steam Workshop 431960..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search wallpapers..."));
 
         let thumb_cache = BoundedLruImageCache::new(96, cx);
         let hover_gif_cache = SingleHoverGifCache::new(cx);
@@ -143,20 +141,28 @@ impl VitrailApp {
             cx.subscribe(&speed_slider, |this, _, event: &SliderEvent, cx| {
                 if let SliderEvent::Change(val) = event {
                     let speed = val.end();
-                    let changed = match &mut this.editing_assignment.wallpaper {
-                        WallpaperSpec::Procedural { speed: cur, .. }
-                        | WallpaperSpec::Video { speed: cur, .. } => {
-                            if (*cur - speed).abs() > 0.005 {
-                                *cur = speed;
-                                true
-                            } else {
-                                false
-                            }
+                    let changed = if this.is_inspected_entry_video_and_inactive() {
+                        if (this.staged_video_speed - speed).abs() > 0.005 {
+                            this.staged_video_speed = speed;
+                            cx.notify();
                         }
-                        WallpaperSpec::Scene { .. } => false,
+                        false
+                    } else {
+                        match &mut this.editing_assignment.wallpaper {
+                            WallpaperSpec::Procedural { speed: cur, .. }
+                            | WallpaperSpec::Video { speed: cur, .. } => {
+                                if (*cur - speed).abs() > 0.005 {
+                                    *cur = speed;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            WallpaperSpec::Scene { .. } => false,
+                        }
                     };
                     if changed {
-                        this.push_assignment();
+                        this.schedule_debounced_push(cx);
                         cx.notify();
                     }
                 }
@@ -173,7 +179,7 @@ impl VitrailApp {
                         && (*cur_intensity - intensity).abs() > 0.005
                     {
                         *cur_intensity = intensity;
-                        this.push_assignment();
+                        this.schedule_debounced_push(cx);
                         cx.notify();
                     }
                 }
@@ -183,13 +189,18 @@ impl VitrailApp {
             cx.subscribe(&volume_slider, |this, _, event: &SliderEvent, cx| {
                 if let SliderEvent::Change(val) = event {
                     let vol = val.end();
-                    if let WallpaperSpec::Video {
+                    if this.is_inspected_entry_video_and_inactive() {
+                        if (this.staged_video_volume - vol).abs() > 0.005 {
+                            this.staged_video_volume = vol;
+                            cx.notify();
+                        }
+                    } else if let WallpaperSpec::Video {
                         volume: cur_vol, ..
                     } = &mut this.editing_assignment.wallpaper
                         && (*cur_vol - vol).abs() > 0.005
                     {
                         *cur_vol = vol;
-                        this.push_assignment();
+                        this.schedule_debounced_push(cx);
                         cx.notify();
                     }
                 }
@@ -206,6 +217,7 @@ impl VitrailApp {
         ));
 
         let rx = start_event_stream(Some(socket_path.clone()));
+        let window_handle = window.window_handle();
         let ipc_task = cx.spawn(async move |this, cx| {
             while let Ok(msg) = rx.recv().await {
                 let updated = this.update(cx, |app, cx| match msg {
@@ -217,15 +229,25 @@ impl VitrailApp {
                             app.sync_editor_from_selection();
                         }
                         cx.notify();
+                        first_connect
                     }
                     DaemonFeedMessage::Disconnected(reason) => {
                         app.status = None;
                         app.disconnect_reason = Some(reason);
                         cx.notify();
+                        false
                     }
                 });
-                if updated.is_err() {
-                    break;
+                match updated {
+                    Ok(true) => {
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.sync_selection_to_active_output(window, cx);
+                            });
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
             }
         });
@@ -233,6 +255,7 @@ impl VitrailApp {
         let workshop = WorkshopState::new(window, cx, &mut subscriptions);
 
         let mut app = Self {
+            root_focus,
             socket_path,
             active_tab: ActiveTab::Library,
             status: None,
@@ -243,8 +266,14 @@ impl VitrailApp {
             intensity_slider,
             volume_slider,
             search_input,
-            type_filter: Some(WorkshopWallpaperType::Video),
+            type_filter: None,
+            catalog_sort: CatalogSort::NewestFirst,
+            blur_nsfw: true,
+            inspector_open: true,
+            last_grid_columns: 3,
+            all_catalog_entries: Vec::new(),
             catalog_entries: Vec::new(),
+            selected_entry_id: None,
             sync_summary: None,
             scanning_catalog: false,
             info_notice: None,
@@ -255,45 +284,654 @@ impl VitrailApp {
             hover_task: None,
             live_preview: None,
             library_scroll: UniformListScrollHandle::new(),
-            active_scene_props_path: None,
-            active_scene_prop_defs: Vec::new(),
+            inspector_scroll: ScrollHandle::new(),
+            rules_scroll: ScrollHandle::new(),
+            inspected_props_path: None,
+            inspected_scene_prop_defs: Vec::new(),
+            staged_fit: VideoFitMode::Cover,
+            staged_scene_props: BTreeMap::new(),
+            staged_video_speed: 1.0,
+            staged_video_muted: true,
+            staged_video_volume: 0.7,
+            scene_slider_states: HashMap::new(),
+            scene_color_pickers: HashMap::new(),
+            scene_text_inputs: HashMap::new(),
+            scene_prop_subscriptions: Vec::new(),
+            prop_debounce_task: None,
             workshop,
             _subscriptions: subscriptions,
             _ipc_task: ipc_task,
             _scan_task: None,
         };
 
-        app.trigger_steam_scan(cx);
+        app.trigger_steam_scan_with_window(window, cx);
         app.refresh_steam_status(cx);
         app
     }
 
-    fn trigger_steam_scan(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn favorites_count(&self) -> usize {
+        self.all_catalog_entries
+            .iter()
+            .filter(|e| e.is_favorite)
+            .count()
+    }
+
+    pub(crate) fn find_entry_for_spec(&self, spec: &WallpaperSpec) -> Option<&CatalogEntry> {
+        let path = match spec {
+            WallpaperSpec::Video { path, .. } | WallpaperSpec::Scene { path, .. } => path,
+            WallpaperSpec::Procedural { .. } => return None,
+        };
+        self.all_catalog_entries
+            .iter()
+            .find(|e| e.entry_path == *path || e.root_dir == *path)
+    }
+
+    pub(crate) fn resolve_wallpaper_title(&self, spec: &WallpaperSpec) -> String {
+        if let Some(entry) = self.find_entry_for_spec(spec) {
+            return entry.title.clone();
+        }
+        match spec {
+            WallpaperSpec::Procedural { preset, .. } => preset.display_name().to_string(),
+            WallpaperSpec::Video { path, .. } | WallpaperSpec::Scene { path, .. } => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Wallpaper")
+                .to_string(),
+        }
+    }
+
+    pub(crate) fn resolve_wallpaper_thumb(&self, spec: &WallpaperSpec) -> Option<PathBuf> {
+        self.find_entry_for_spec(spec)
+            .and_then(|e| e.thumb_static_path.clone())
+    }
+
+    pub(crate) fn inspected_entry(&self) -> Option<&CatalogEntry> {
+        if let Some(id) = &self.selected_entry_id {
+            if let Some(entry) = self.all_catalog_entries.iter().find(|e| &e.id == id) {
+                return Some(entry);
+            }
+            if let Some(entry) = self.catalog_entries.iter().find(|e| &e.id == id) {
+                return Some(entry);
+            }
+        }
+        self.find_entry_for_spec(&self.editing_assignment.wallpaper)
+            .or_else(|| self.catalog_entries.first())
+    }
+
+    pub(crate) fn entry_matches_editing(&self, entry: &CatalogEntry) -> bool {
+        match &self.editing_assignment.wallpaper {
+            WallpaperSpec::Video { path, .. } => *path == entry.entry_path,
+            WallpaperSpec::Scene { path, .. } => *path == entry.root_dir,
+            WallpaperSpec::Procedural { .. } => false,
+        }
+    }
+
+    pub(crate) fn is_entry_applied_on_target(&self, entry: &CatalogEntry) -> bool {
+        if let Some(status) = &self.status {
+            let assignment = match &self.selected_target {
+                OutputTarget::All => status.outputs.first().map(|o| &o.assignment),
+                OutputTarget::Output(name) => status
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == *name)
+                    .map(|o| &o.assignment),
+            };
+            if let Some(a) = assignment {
+                return match &a.wallpaper {
+                    WallpaperSpec::Video { path, .. } => *path == entry.entry_path,
+                    WallpaperSpec::Scene { path, .. } => *path == entry.root_dir,
+                    WallpaperSpec::Procedural { .. } => false,
+                };
+            }
+        }
+        self.entry_matches_editing(entry)
+    }
+
+    pub(crate) fn is_entry_in_live_preview(&self, entry: &CatalogEntry) -> bool {
+        self.live_preview
+            .as_ref()
+            .map(|g| g.entry_id == entry.id)
+            .unwrap_or(false)
+    }
+
+    fn is_inspected_entry_video_and_inactive(&self) -> bool {
+        if let Some(entry) = self.inspected_entry() {
+            entry.wallpaper_type == WorkshopWallpaperType::Video
+                && !self.entry_matches_editing(entry)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn inspected_fit(&self) -> VideoFitMode {
+        if let Some(entry) = self.inspected_entry()
+            && self.entry_matches_editing(entry)
+        {
+            return match self.editing_assignment.wallpaper {
+                WallpaperSpec::Video { fit, .. } | WallpaperSpec::Scene { fit, .. } => fit,
+                WallpaperSpec::Procedural { .. } => self.staged_fit,
+            };
+        }
+        self.staged_fit
+    }
+
+    pub(crate) fn inspected_scene_values(&self) -> BTreeMap<String, ScenePropertyValue> {
+        if let Some(entry) = self.inspected_entry()
+            && self.entry_matches_editing(entry)
+            && let WallpaperSpec::Scene { properties, .. } = &self.editing_assignment.wallpaper
+        {
+            return properties.clone();
+        }
+        self.staged_scene_props.clone()
+    }
+
+    pub(crate) fn inspected_video_params(&self) -> (f32, bool, f32) {
+        if let Some(entry) = self.inspected_entry()
+            && self.entry_matches_editing(entry)
+            && let WallpaperSpec::Video {
+                speed,
+                muted,
+                volume,
+                ..
+            } = self.editing_assignment.wallpaper
+        {
+            return (speed, muted, volume);
+        }
+        (
+            self.staged_video_speed,
+            self.staged_video_muted,
+            self.staged_video_volume,
+        )
+    }
+
+    pub(crate) fn switch_tab(
+        &mut self,
+        tab: ActiveTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        match tab {
+            ActiveTab::Library | ActiveTab::Favorites => {
+                self.reload_catalog_view(cx);
+            }
+            ActiveTab::Workshop => {
+                if self.workshop.active_account.is_none() || self.workshop.items.is_empty() {
+                    self.refresh_steam_status(cx);
+                }
+            }
+            ActiveTab::Rules => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, entry_id: String, cx: &mut Context<Self>) {
+        let next_fav = self
+            .all_catalog_entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .map(|e| !e.is_favorite)
+            .unwrap_or(true);
+
+        for entry in &mut self.all_catalog_entries {
+            if entry.id == entry_id {
+                entry.is_favorite = next_fav;
+            }
+        }
+        for entry in &mut self.catalog_entries {
+            if entry.id == entry_id {
+                entry.is_favorite = next_fav;
+            }
+        }
+        if self.active_tab == ActiveTab::Favorites && !next_fav {
+            self.catalog_entries.retain(|e| e.id != entry_id);
+        }
+
+        let id_for_db = entry_id.clone();
+        cx.spawn(async move |_this, _cx| {
+            let _ = smol::unblock(move || {
+                let cat = Catalog::open_default()?;
+                cat.set_favorite(&id_for_db, next_fav)
+            })
+            .await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn select_catalog_entry(
+        &mut self,
+        entry_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_entry_id.as_deref() == Some(entry_id.as_str()) {
+            return;
+        }
+        self.selected_entry_id = Some(entry_id);
+        self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.rebuild_inspected_controls(window, cx);
+        cx.notify();
+    }
+
+    fn sync_selection_to_active_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self
+            .find_entry_for_spec(&self.editing_assignment.wallpaper)
+            .cloned()
+        {
+            self.selected_entry_id = Some(active.id);
+        } else if self.selected_entry_id.is_none()
+            && let Some(first) = self.catalog_entries.first()
+        {
+            self.selected_entry_id = Some(first.id.clone());
+        }
+        self.rebuild_inspected_controls(window, cx);
+        self.sync_sliders_from_editing(window, cx);
+        cx.notify();
+    }
+
+    fn rebuild_inspected_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            self.inspected_props_path = None;
+            self.inspected_scene_prop_defs.clear();
+            self.scene_slider_states.clear();
+            self.scene_color_pickers.clear();
+            self.scene_text_inputs.clear();
+            self.scene_prop_subscriptions.clear();
+            return;
+        };
+
+        let is_active = self.entry_matches_editing(&entry);
+
+        match entry.wallpaper_type {
+            WorkshopWallpaperType::Scene => {
+                let defs = parse_project_properties(&entry.root_dir.join("project.json"))
+                    .unwrap_or_default();
+                let values = if is_active
+                    && let WallpaperSpec::Scene {
+                        properties, fit, ..
+                    } = &self.editing_assignment.wallpaper
+                {
+                    self.staged_fit = *fit;
+                    let mut merged = default_property_map(&defs);
+                    for (k, v) in properties {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    merged
+                } else {
+                    self.staged_fit = VideoFitMode::Cover;
+                    default_property_map(&defs)
+                };
+
+                self.inspected_props_path = Some(entry.root_dir.clone());
+                self.inspected_scene_prop_defs = defs.clone();
+                self.staged_scene_props = values.clone();
+
+                self.scene_slider_states.clear();
+                self.scene_color_pickers.clear();
+                self.scene_text_inputs.clear();
+                self.scene_prop_subscriptions.clear();
+
+                for def in &defs {
+                    let key = def.key.clone();
+                    match &def.kind {
+                        ProjectPropertyKind::Slider {
+                            min,
+                            max,
+                            step,
+                            default,
+                        } => {
+                            let cur = match values.get(&key) {
+                                Some(ScenePropertyValue::Float(v)) => *v,
+                                _ => *default,
+                            };
+                            let min_v = *min;
+                            let max_v = if *max > *min { *max } else { *min + 1.0 };
+                            let step_v = (*step).max(0.001);
+                            let slider = cx.new(|_| {
+                                SliderState::new()
+                                    .min(min_v)
+                                    .max(max_v)
+                                    .step(step_v)
+                                    .default_value(cur.clamp(min_v, max_v))
+                            });
+                            let k = key.clone();
+                            self.scene_prop_subscriptions.push(cx.subscribe(
+                                &slider,
+                                move |this, _, event: &SliderEvent, cx| {
+                                    if let SliderEvent::Change(val) = event {
+                                        this.set_inspected_scene_property(
+                                            k.clone(),
+                                            ScenePropertyValue::Float(val.end()),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ));
+                            self.scene_slider_states.insert(key, slider);
+                        }
+                        ProjectPropertyKind::Color { default } => {
+                            let cur = match values.get(&key) {
+                                Some(ScenePropertyValue::Color(rgb)) => *rgb,
+                                _ => *default,
+                            };
+                            let initial_hsla = theme::rgb_f32_to_hsla(cur);
+                            let picker = cx.new(|cx| {
+                                ColorPickerState::new(window, cx).default_value(initial_hsla)
+                            });
+                            let k = key.clone();
+                            self.scene_prop_subscriptions.push(cx.subscribe(
+                                &picker,
+                                move |this, _, event: &ColorPickerEvent, cx| {
+                                    if let ColorPickerEvent::Change(Some(hsla_col)) = event {
+                                        let rgb = theme::hsla_to_rgb_f32(*hsla_col);
+                                        this.set_inspected_scene_property(
+                                            k.clone(),
+                                            ScenePropertyValue::Color(rgb),
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ));
+                            self.scene_color_pickers.insert(key, picker);
+                        }
+                        ProjectPropertyKind::Text { default } => {
+                            let cur = match values.get(&key) {
+                                Some(ScenePropertyValue::String(s)) => s.clone(),
+                                _ => default.clone(),
+                            };
+                            let input = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .default_value(cur)
+                                    .placeholder("Value...")
+                            });
+                            let k = key.clone();
+                            self.scene_prop_subscriptions.push(cx.subscribe_in(
+                                &input,
+                                window,
+                                move |this, state, event: &InputEvent, _window, cx| {
+                                    if matches!(
+                                        event,
+                                        InputEvent::Change | InputEvent::PressEnter { .. }
+                                    ) {
+                                        let val = state.read(cx).value().to_string();
+                                        this.set_inspected_scene_property(
+                                            k.clone(),
+                                            ScenePropertyValue::String(val),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ));
+                            self.scene_text_inputs.insert(key, input);
+                        }
+                        ProjectPropertyKind::Bool { .. } | ProjectPropertyKind::Combo { .. } => {}
+                    }
+                }
+            }
+            WorkshopWallpaperType::Video => {
+                self.inspected_props_path = None;
+                self.inspected_scene_prop_defs.clear();
+                self.scene_slider_states.clear();
+                self.scene_color_pickers.clear();
+                self.scene_text_inputs.clear();
+                self.scene_prop_subscriptions.clear();
+
+                let (fit, speed, muted, volume) = if is_active
+                    && let WallpaperSpec::Video {
+                        fit,
+                        speed,
+                        muted,
+                        volume,
+                        ..
+                    } = self.editing_assignment.wallpaper
+                {
+                    (fit, speed, muted, volume)
+                } else {
+                    (VideoFitMode::Cover, 1.0, true, 0.7)
+                };
+                self.staged_fit = fit;
+                self.staged_video_speed = speed;
+                self.staged_video_muted = muted;
+                self.staged_video_volume = volume;
+                self.speed_slider
+                    .update(cx, |s, cx| s.set_value(speed, window, cx));
+                self.volume_slider
+                    .update(cx, |s, cx| s.set_value(volume, window, cx));
+            }
+            _ => {
+                self.inspected_props_path = None;
+                self.inspected_scene_prop_defs.clear();
+                self.scene_slider_states.clear();
+                self.scene_color_pickers.clear();
+                self.scene_text_inputs.clear();
+                self.scene_prop_subscriptions.clear();
+            }
+        }
+    }
+
+    pub(crate) fn set_inspected_scene_property(
+        &mut self,
+        key: String,
+        value: ScenePropertyValue,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.staged_scene_props.insert(key.clone(), value.clone());
+        let is_active = self
+            .inspected_entry()
+            .map(|e| self.entry_matches_editing(e))
+            .unwrap_or(false);
+        if is_active
+            && let WallpaperSpec::Scene { properties, .. } = &mut self.editing_assignment.wallpaper
+        {
+            properties.insert(key, value);
+            if debounce {
+                self.schedule_debounced_push(cx);
+            } else {
+                self.push_assignment();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_inspected_scene_color(
+        &mut self,
+        key: String,
+        rgb: [f32; 3],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = self.scene_color_pickers.get(&key) {
+            picker.update(cx, |p, cx| {
+                p.set_value(theme::rgb_f32_to_hsla(rgb), window, cx);
+            });
+        }
+        self.set_inspected_scene_property(key, ScenePropertyValue::Color(rgb), false, cx);
+    }
+
+    pub(crate) fn set_inspected_video_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.staged_video_muted = muted;
+        let is_active = self
+            .inspected_entry()
+            .map(|e| self.entry_matches_editing(e))
+            .unwrap_or(false);
+        if is_active
+            && let WallpaperSpec::Video { muted: m, .. } = &mut self.editing_assignment.wallpaper
+        {
+            *m = muted;
+            self.push_assignment();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_inspected_fit(&mut self, fit: VideoFitMode, cx: &mut Context<Self>) {
+        self.staged_fit = fit;
+        let is_active = self
+            .inspected_entry()
+            .map(|e| self.entry_matches_editing(e))
+            .unwrap_or(false);
+        if is_active {
+            match &mut self.editing_assignment.wallpaper {
+                WallpaperSpec::Video { fit: cur, .. } | WallpaperSpec::Scene { fit: cur, .. } => {
+                    *cur = fit;
+                    self.push_assignment();
+                }
+                WallpaperSpec::Procedural { .. } => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_inspected_properties(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        let is_active = self.entry_matches_editing(&entry);
+        match entry.wallpaper_type {
+            WorkshopWallpaperType::Scene => {
+                let defaults = default_property_map(&self.inspected_scene_prop_defs);
+                self.staged_scene_props = defaults.clone();
+                if is_active
+                    && let WallpaperSpec::Scene { properties, .. } =
+                        &mut self.editing_assignment.wallpaper
+                {
+                    *properties = defaults;
+                    self.push_assignment();
+                }
+                self.rebuild_inspected_controls(window, cx);
+            }
+            WorkshopWallpaperType::Video => {
+                self.staged_video_speed = 1.0;
+                self.staged_video_muted = true;
+                self.staged_video_volume = 0.7;
+                if is_active
+                    && let WallpaperSpec::Video {
+                        speed,
+                        muted,
+                        volume,
+                        ..
+                    } = &mut self.editing_assignment.wallpaper
+                {
+                    *speed = 1.0;
+                    *muted = true;
+                    *volume = 0.7;
+                    self.push_assignment();
+                }
+                self.speed_slider
+                    .update(cx, |s, cx| s.set_value(1.0, window, cx));
+                self.volume_slider
+                    .update(cx, |s, cx| s.set_value(0.7, window, cx));
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn schedule_debounced_push(&mut self, cx: &mut Context<Self>) {
+        self.prop_debounce_task = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_millis(75)).await;
+            let _ = this.update(cx, |app, _cx| {
+                app.push_assignment();
+            });
+        }));
+    }
+
+    fn trigger_steam_scan_with_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.scanning_catalog {
             return;
         }
         self.scanning_catalog = true;
         let search = self.search_input.read(cx).value().to_string();
         let wp_type = self.type_filter;
+        let favorites_only = self.active_tab == ActiveTab::Favorites;
+        let sort = self.catalog_sort;
+        let window_handle = window.window_handle();
 
         self._scan_task = Some(cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || {
                 let mut cat = Catalog::open_default()?;
                 let summary = cat.sync_from_steam(&[])?;
+                let all_entries = cat.query(&CatalogFilter::default())?;
                 let entries = cat.query(&CatalogFilter {
                     search,
                     wallpaper_type: wp_type,
-                    sort: CatalogSort::TitleAsc,
+                    favorites_only,
+                    sort,
                 })?;
-                anyhow::Ok((summary, entries))
+                anyhow::Ok((summary, all_entries, entries))
+            })
+            .await;
+
+            let mut need_sync = false;
+            let _ = this.update(cx, |app, cx| {
+                app.scanning_catalog = false;
+                match result {
+                    Ok((summary, all_entries, entries)) => {
+                        app.sync_summary = Some(summary);
+                        app.all_catalog_entries = all_entries;
+                        app.catalog_entries = entries;
+                        app.info_notice = None;
+                        need_sync = app.selected_entry_id.is_none();
+                    }
+                    Err(err) => {
+                        app.info_notice = Some(format!("Catalog scan error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            if need_sync {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.sync_selection_to_active_output(window, cx);
+                    });
+                });
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_steam_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning_catalog {
+            return;
+        }
+        self.scanning_catalog = true;
+        let search = self.search_input.read(cx).value().to_string();
+        let wp_type = self.type_filter;
+        let favorites_only = self.active_tab == ActiveTab::Favorites;
+        let sort = self.catalog_sort;
+
+        self._scan_task = Some(cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || {
+                let mut cat = Catalog::open_default()?;
+                let summary = cat.sync_from_steam(&[])?;
+                let all_entries = cat.query(&CatalogFilter::default())?;
+                let entries = cat.query(&CatalogFilter {
+                    search,
+                    wallpaper_type: wp_type,
+                    favorites_only,
+                    sort,
+                })?;
+                anyhow::Ok((summary, all_entries, entries))
             })
             .await;
 
             let _ = this.update(cx, |app, cx| {
                 app.scanning_catalog = false;
                 match result {
-                    Ok((summary, entries)) => {
+                    Ok((summary, all_entries, entries)) => {
                         app.sync_summary = Some(summary);
+                        app.all_catalog_entries = all_entries;
                         app.catalog_entries = entries;
                         app.info_notice = None;
                     }
@@ -310,19 +948,26 @@ impl VitrailApp {
     pub(crate) fn reload_catalog_view(&mut self, cx: &mut Context<Self>) {
         let search = self.search_input.read(cx).value().to_string();
         let wp_type = self.type_filter;
+        let favorites_only = self.active_tab == ActiveTab::Favorites;
+        let sort = self.catalog_sort;
+
         self._scan_task = Some(cx.spawn(async move |this, cx| {
             let entries = smol::unblock(move || {
                 let cat = Catalog::open_default()?;
-                cat.query(&CatalogFilter {
+                let all_entries = cat.query(&CatalogFilter::default())?;
+                let filtered = cat.query(&CatalogFilter {
                     search,
                     wallpaper_type: wp_type,
-                    sort: CatalogSort::TitleAsc,
-                })
+                    favorites_only,
+                    sort,
+                })?;
+                anyhow::Ok((all_entries, filtered))
             })
             .await;
 
             let _ = this.update(cx, |app, cx| {
-                if let Ok(list) = entries {
+                if let Ok((all_entries, list)) = entries {
+                    app.all_catalog_entries = all_entries;
                     app.catalog_entries = list;
                     cx.notify();
                 }
@@ -330,7 +975,7 @@ impl VitrailApp {
         }));
     }
 
-    fn on_card_hover(
+    pub(crate) fn on_card_hover(
         &mut self,
         entry_id: String,
         has_animated: bool,
@@ -386,26 +1031,6 @@ impl VitrailApp {
         }));
     }
 
-    fn refresh_scene_prop_defs(&mut self) {
-        if let WallpaperSpec::Scene { path, .. } = &self.editing_assignment.wallpaper {
-            if self.active_scene_props_path.as_ref() != Some(path) {
-                let project_json = if path.is_dir() {
-                    path.join("project.json")
-                } else {
-                    path.parent()
-                        .map(|p| p.join("project.json"))
-                        .unwrap_or_else(|| path.join("project.json"))
-                };
-                self.active_scene_prop_defs =
-                    parse_project_properties(&project_json).unwrap_or_default();
-                self.active_scene_props_path = Some(path.clone());
-            }
-        } else {
-            self.active_scene_props_path = None;
-            self.active_scene_prop_defs.clear();
-        }
-    }
-
     pub(crate) fn apply_catalog_item(
         &mut self,
         entry: &CatalogEntry,
@@ -418,7 +1043,7 @@ impl VitrailApp {
             WorkshopWallpaperType::Video | WorkshopWallpaperType::Scene
         ) {
             self.info_notice = Some(format!(
-                "'{}' is a {} wallpaper (Web wallpapers arrive in M6).",
+                "'{}' is a {} wallpaper (Web wallpapers arrive in Milestone 6).",
                 entry.title,
                 entry.wallpaper_type.as_str()
             ));
@@ -434,8 +1059,12 @@ impl VitrailApp {
             return;
         }
 
+        let same_inspected = self.selected_entry_id.as_deref() == Some(entry.id.as_str());
+        self.selected_entry_id = Some(entry.id.clone());
+
         if as_live_preview && self.live_preview.is_none() {
             self.live_preview = Some(LivePreviewGuard {
+                entry_id: entry.id.clone(),
                 title: entry.title.clone(),
                 target: self.selected_target.clone(),
                 previous_assignment: self.editing_assignment.clone(),
@@ -443,21 +1072,31 @@ impl VitrailApp {
         } else if !as_live_preview {
             self.live_preview = None;
         } else if let Some(guard) = &mut self.live_preview {
+            guard.entry_id = entry.id.clone();
             guard.title = entry.title.clone();
         }
 
         match entry.wallpaper_type {
             WorkshopWallpaperType::Video => {
-                let (fit, speed, muted, volume) = match &self.editing_assignment.wallpaper {
-                    WallpaperSpec::Video {
-                        fit,
-                        speed,
-                        muted,
-                        volume,
-                        ..
-                    } => (*fit, *speed, *muted, *volume),
-                    WallpaperSpec::Procedural { .. } | WallpaperSpec::Scene { .. } => {
-                        (VideoFitMode::Cover, 1.0, true, 0.7)
+                let (fit, speed, muted, volume) = if same_inspected {
+                    (
+                        self.staged_fit,
+                        self.staged_video_speed,
+                        self.staged_video_muted,
+                        self.staged_video_volume,
+                    )
+                } else {
+                    match &self.editing_assignment.wallpaper {
+                        WallpaperSpec::Video {
+                            fit,
+                            speed,
+                            muted,
+                            volume,
+                            ..
+                        } => (*fit, *speed, *muted, *volume),
+                        WallpaperSpec::Procedural { .. } | WallpaperSpec::Scene { .. } => {
+                            (VideoFitMode::Cover, 1.0, true, 0.7)
+                        }
                     }
                 };
 
@@ -468,43 +1107,40 @@ impl VitrailApp {
                     muted,
                     volume,
                 };
-                self.speed_slider
-                    .update(cx, |s, cx| s.set_value(speed, window, cx));
-                self.volume_slider
-                    .update(cx, |s, cx| s.set_value(volume, window, cx));
             }
             WorkshopWallpaperType::Scene => {
                 let defs = parse_project_properties(&entry.root_dir.join("project.json"))
                     .unwrap_or_default();
-                let defaults = default_property_map(&defs);
-                self.active_scene_prop_defs = defs;
-                self.active_scene_props_path = Some(entry.root_dir.clone());
-                let prev_fit = match self.editing_assignment.wallpaper {
-                    WallpaperSpec::Scene { fit, .. } => fit,
-                    _ => VideoFitMode::Cover,
+                let (fit, properties) = if same_inspected
+                    && self.inspected_props_path.as_ref() == Some(&entry.root_dir)
+                {
+                    (self.staged_fit, self.staged_scene_props.clone())
+                } else {
+                    (VideoFitMode::Cover, default_property_map(&defs))
                 };
                 self.editing_assignment.wallpaper = WallpaperSpec::Scene {
                     path: entry.root_dir.clone(),
-                    fit: prev_fit,
-                    properties: defaults,
+                    fit,
+                    properties,
                 };
             }
             _ => {}
         }
 
-        self.refresh_scene_prop_defs();
+        self.rebuild_inspected_controls(window, cx);
         self.info_notice = None;
         self.push_assignment();
         cx.notify();
     }
 
-    fn revert_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn revert_live_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(guard) = self.live_preview.take() else {
             return;
         };
         self.selected_target = guard.target;
         self.editing_assignment = guard.previous_assignment;
         self.sync_sliders_from_editing(window, cx);
+        self.rebuild_inspected_controls(window, cx);
         self.push_assignment();
         cx.notify();
     }
@@ -523,12 +1159,10 @@ impl VitrailApp {
         };
         if let Some(a) = assignment {
             self.editing_assignment = a;
-            self.refresh_scene_prop_defs();
         }
     }
 
     fn sync_sliders_from_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_scene_prop_defs();
         match self.editing_assignment.wallpaper {
             WallpaperSpec::Procedural {
                 speed, intensity, ..
@@ -548,7 +1182,7 @@ impl VitrailApp {
         }
     }
 
-    fn push_assignment(&self) {
+    pub(crate) fn push_assignment(&self) {
         send_command_async(
             self.socket_path.clone(),
             Request::SetOutput {
@@ -558,1293 +1192,390 @@ impl VitrailApp {
         );
     }
 
-    fn push_rules(&self, rules: PauseRules) {
+    pub(crate) fn push_rules(&self, rules: PauseRules) {
         send_command_async(self.socket_path.clone(), Request::SetRules { rules });
     }
 
-    fn select_target(&mut self, target: OutputTarget, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_target(
+        &mut self,
+        target: OutputTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_target = target;
         self.sync_editor_from_selection();
-        self.sync_sliders_from_editing(window, cx);
-        cx.notify();
+        self.sync_selection_to_active_output(window, cx);
     }
 
-    fn render_policy_tag(policy: OutputPowerPolicy) -> Tag {
-        match policy {
-            OutputPowerPolicy::Active => Tag::success().child("Active"),
-            OutputPowerPolicy::Throttled { fps } => Tag::warning().child(format!("{fps} FPS")),
-            OutputPowerPolicy::Paused => Tag::secondary().child("Paused"),
-            OutputPowerPolicy::Suspended => Tag::info().child("Suspended"),
+    fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .workshop
+                .workshop_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .workshop
+                .steam_user_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .workshop
+                .steam_pass_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .workshop
+                .steam_guard_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return true;
+        }
+        self.scene_text_inputs
+            .values()
+            .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        if key == "escape" {
+            if self.is_any_text_input_focused(window, cx) {
+                self.root_focus.focus(window, cx);
+                return;
+            }
+            if self.live_preview.is_some() {
+                self.revert_live_preview(window, cx);
+            }
+            return;
+        }
+
+        // Do not intercept typing keys when an input field owns focus.
+        if self.is_any_text_input_focused(window, cx) {
+            return;
+        }
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+
+        match key {
+            "/" => match self.active_tab {
+                ActiveTab::Library | ActiveTab::Favorites => {
+                    self.search_input.update(cx, |s, cx| s.focus(window, cx));
+                }
+                ActiveTab::Workshop => {
+                    self.workshop
+                        .workshop_search_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                }
+                ActiveTab::Rules => {}
+            },
+            "left" | "right" | "up" | "down" => {
+                if !matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites)
+                    || self.catalog_entries.is_empty()
+                {
+                    return;
+                }
+                let cols = self.last_grid_columns.max(1);
+                let len = self.catalog_entries.len();
+                let cur_idx = self
+                    .selected_entry_id
+                    .as_deref()
+                    .and_then(|id| self.catalog_entries.iter().position(|e| e.id == id))
+                    .unwrap_or(0);
+                let next_idx = match key {
+                    "left" => cur_idx.saturating_sub(1),
+                    "right" => (cur_idx + 1).min(len - 1),
+                    "up" => cur_idx.saturating_sub(cols),
+                    "down" => (cur_idx + cols).min(len - 1),
+                    _ => cur_idx,
+                };
+                if let Some(entry) = self.catalog_entries.get(next_idx).cloned() {
+                    self.select_catalog_entry(entry.id, window, cx);
+                    self.library_scroll
+                        .scroll_to_item(next_idx / cols, ScrollStrategy::Nearest);
+                }
+            }
+            "space" => {
+                if !matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites) {
+                    return;
+                }
+                if let Some(entry) = self.inspected_entry().cloned() {
+                    if self.is_entry_in_live_preview(&entry) {
+                        self.revert_live_preview(window, cx);
+                    } else {
+                        self.apply_catalog_item(&entry, true, window, cx);
+                    }
+                }
+            }
+            "enter" => {
+                if !matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites) {
+                    return;
+                }
+                if let Some(entry) = self.inspected_entry().cloned() {
+                    self.apply_catalog_item(&entry, false, window, cx);
+                }
+            }
+            _ => {}
         }
     }
 
-    fn render_output_card(
+    pub(crate) fn compute_grid_geometry(
         &self,
-        out: &OutputStatus,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let out_name = out.name.clone();
-        let theme = cx.theme();
-        let border_col = if selected {
-            theme.primary
+        window: &Window,
+        has_inspector: bool,
+    ) -> (usize, f32) {
+        let vw: f32 = window.viewport_size().width.into();
+        let inspector_w = if has_inspector {
+            theme::INSPECTOR_WIDTH + theme::INSPECTOR_INSET
         } else {
-            theme.border
+            0.0
         };
+        let avail_w = (vw - theme::SIDEBAR_WIDTH - inspector_w - theme::GALLERY_PADDING * 2.0)
+            .max(theme::MIN_CARD_WIDTH);
 
-        let backend_label = match &out.video_backend {
-            Some(dec) => format!("Video ({dec})"),
-            None => out.presentation_path.clone(),
-        };
-
-        div()
-            .id(SharedString::from(format!("monitor-{}", out.name)))
-            .v_flex()
-            .gap_1()
-            .p_3()
-            .min_w(px(240.0))
-            .rounded_lg()
-            .border_1()
-            .border_color(border_col)
-            .bg(theme.secondary)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_target(OutputTarget::Output(out_name.clone()), window, cx);
-            }))
-            .child(
-                div()
-                    .h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(div().font_semibold().text_sm().child(out.name.clone()))
-                    .child(Self::render_policy_tag(out.policy)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{}x{} -> {}x{} ({:.2}x) · {}",
-                        out.logical_size[0],
-                        out.logical_size[1],
-                        out.physical_size[0],
-                        out.physical_size[1],
-                        out.scale_factor,
-                        backend_label
-                    )),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{:.1} FPS / {:.0}Hz",
-                        out.estimated_fps, out.refresh_hz
-                    ))
-                    .child(format!("Cursor: {}", out.cursor_tracking_mode.label())),
-            )
+        let cols = (((avail_w + theme::GRID_GAP) / (theme::MIN_CARD_WIDTH + theme::GRID_GAP))
+            .floor() as usize)
+            .clamp(2, 4);
+        let card_w = (avail_w - theme::GRID_GAP * (cols.saturating_sub(1) as f32)) / cols as f32;
+        let card_h = (card_w * 9.0 / 16.0).round().clamp(118.0, 240.0);
+        (cols, card_h)
     }
 
-    fn render_library_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let summary_text = match &self.sync_summary {
-            Some(s) => format!(
-                "{} Steam items ({} videos · {} scenes · {} web)",
-                s.total_discovered, s.videos, s.scenes, s.webs
-            ),
-            None if self.scanning_catalog => "Scanning Steam Workshop 431960...".to_string(),
-            None => "No Steam items indexed yet".to_string(),
-        };
+    fn render_library_zone(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (cols, card_h) = self.compute_grid_geometry(window, self.inspector_open);
+        self.last_grid_columns = cols;
 
-        let filter_pills = [
-            (None, "All"),
-            (Some(WorkshopWallpaperType::Video), "Videos"),
-            (Some(WorkshopWallpaperType::Scene), "Scenes"),
-            (Some(WorkshopWallpaperType::Web), "Web (M6)"),
-        ]
-        .into_iter()
-        .fold(div().h_flex().gap_1(), |row, (kind, label)| {
-            let active = self.type_filter == kind;
-            row.child(
-                Button::new(SharedString::from(format!("filter-{label}")))
-                    .small()
-                    .with_variant(if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    })
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.type_filter = kind;
-                        this.reload_catalog_view(cx);
-                        cx.notify();
-                    })),
-            )
-        });
-
-        let toolbar = div()
-            .h_flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(div().flex_1().child(Input::new(&self.search_input)))
-            .child(filter_pills)
-            .child(
-                Button::new("rescan-steam")
-                    .small()
-                    .label(if self.scanning_catalog {
-                        "Scanning..."
-                    } else {
-                        "Rescan Steam"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_steam_scan(cx);
-                    })),
-            );
-
-        let video_controls = if let WallpaperSpec::Video {
-            fit,
-            speed,
-            muted,
-            volume,
-            ref path,
-        } = self.editing_assignment.wallpaper
-        {
-            let file_label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("video")
-                .to_string();
-            let fit_buttons =
-                VideoFitMode::ALL
-                    .into_iter()
-                    .fold(div().h_flex().gap_1(), |row, mode| {
-                        row.child(
-                            Button::new(SharedString::from(format!("fit-{mode}")))
-                                .small()
-                                .with_variant(if fit == mode {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .label(mode.display_name())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let WallpaperSpec::Video { fit: cur_fit, .. } =
-                                        &mut this.editing_assignment.wallpaper
-                                    {
-                                        *cur_fit = mode;
-                                        this.push_assignment();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    });
-
-            Some(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(format!("Playing: {file_label}")),
-                            )
-                            .child(fit_buttons),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .w(px(170.0))
-                            .gap_1()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Speed")
-                                    .child(format!("{speed:.2}x")),
-                            )
-                            .child(Slider::new(&self.speed_slider)),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                Switch::new("video-mute")
-                                    .checked(muted)
-                                    .label("Mute")
-                                    .on_change(cx.listener(|this, checked, _, cx| {
-                                        if let WallpaperSpec::Video { muted: m, .. } =
-                                            &mut this.editing_assignment.wallpaper
-                                        {
-                                            *m = *checked;
-                                            this.push_assignment();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .w(px(140.0))
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .justify_between()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Vol")
-                                            .child(format!("{}%", (volume * 100.0).round() as u32)),
-                                    )
-                                    .child(Slider::new(&self.volume_slider)),
-                            ),
-                    ),
-            )
+        let vw: f32 = window.viewport_size().width.into();
+        let inspector_w = if self.inspector_open {
+            theme::INSPECTOR_WIDTH + theme::INSPECTOR_INSET
         } else {
-            None
+            0.0
         };
+        let gallery_w = vw - theme::SIDEBAR_WIDTH - inspector_w;
+        let compact_topbar = gallery_w < 780.0;
 
-        let scene_controls = if let WallpaperSpec::Scene {
-            ref path,
-            fit,
-            ref properties,
-        } = self.editing_assignment.wallpaper
-        {
-            let scene_label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("scene")
-                .to_string();
-            let props_snapshot = properties.clone();
-            let defs_snapshot = self.active_scene_prop_defs.clone();
-            let scene_fit_buttons =
-                VideoFitMode::ALL
-                    .into_iter()
-                    .fold(div().h_flex().gap_1(), |row, mode| {
-                        row.child(
-                            Button::new(SharedString::from(format!("scene-fit-{mode}")))
-                                .xsmall()
-                                .with_variant(if fit == mode {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Secondary
-                                })
-                                .label(mode.display_name())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let WallpaperSpec::Scene { fit: cur_fit, .. } =
-                                        &mut this.editing_assignment.wallpaper
-                                    {
-                                        *cur_fit = mode;
-                                        this.push_assignment();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    });
+        let topbar = render_gallery_topbar(self, compact_topbar, cx);
 
-            let mut props_row = div().h_flex().flex_wrap().gap_3().items_center();
-            for def in defs_snapshot.iter().take(8) {
-                let key = def.key.clone();
-                let label = def.label.clone();
-                match &def.kind {
-                    ProjectPropertyKind::Bool { default } => {
-                        let checked = match props_snapshot.get(&key) {
-                            Some(ScenePropertyValue::Bool(b)) => *b,
-                            _ => *default,
-                        };
-                        let k = key.clone();
-                        props_row = props_row.child(
-                            Switch::new(SharedString::from(format!("sprop-bool-{key}")))
-                                .checked(checked)
-                                .label(label)
-                                .on_change(cx.listener(move |this, val, _, cx| {
-                                    if let WallpaperSpec::Scene { properties, .. } =
-                                        &mut this.editing_assignment.wallpaper
-                                    {
-                                        properties
-                                            .insert(k.clone(), ScenePropertyValue::Bool(*val));
-                                        this.push_assignment();
-                                        cx.notify();
-                                    }
-                                })),
-                        );
-                    }
-                    ProjectPropertyKind::Slider {
-                        min,
-                        max,
-                        step,
-                        default,
-                    } => {
-                        let cur = match props_snapshot.get(&key) {
-                            Some(ScenePropertyValue::Float(v)) => *v,
-                            _ => *default,
-                        };
-                        let min_v = *min;
-                        let max_v = *max;
-                        let step_v = *step;
-                        let k_dec = key.clone();
-                        let k_inc = key.clone();
-                        props_row = props_row.child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{label}: {cur:.2}")),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("sprop-dec-{key}")))
-                                        .xsmall()
-                                        .label("-")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let WallpaperSpec::Scene { properties, .. } =
-                                                &mut this.editing_assignment.wallpaper
-                                            {
-                                                let next = (cur - step_v).clamp(min_v, max_v);
-                                                properties.insert(
-                                                    k_dec.clone(),
-                                                    ScenePropertyValue::Float(next),
-                                                );
-                                                this.push_assignment();
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("sprop-inc-{key}")))
-                                        .xsmall()
-                                        .label("+")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let WallpaperSpec::Scene { properties, .. } =
-                                                &mut this.editing_assignment.wallpaper
-                                            {
-                                                let next = (cur + step_v).clamp(min_v, max_v);
-                                                properties.insert(
-                                                    k_inc.clone(),
-                                                    ScenePropertyValue::Float(next),
-                                                );
-                                                this.push_assignment();
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        );
-                    }
-                    ProjectPropertyKind::Color { default } => {
-                        let palette: [(&str, [f32; 3]); 4] = [
-                            ("Def", *default),
-                            ("Cyan", [0.15, 0.72, 0.92]),
-                            ("Amber", [0.95, 0.62, 0.18]),
-                            ("Slate", [0.12, 0.16, 0.24]),
-                        ];
-                        let mut swatches = div().h_flex().items_center().gap_1().child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{label}:")),
-                        );
-                        for (sw_name, rgb) in palette {
-                            let k = key.clone();
-                            swatches =
-                                swatches.child(
-                                    Button::new(SharedString::from(format!(
-                                        "sprop-col-{key}-{sw_name}"
-                                    )))
-                                    .xsmall()
-                                    .label(sw_name)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let WallpaperSpec::Scene { properties, .. } =
-                                            &mut this.editing_assignment.wallpaper
-                                        {
-                                            properties
-                                                .insert(k.clone(), ScenePropertyValue::Color(rgb));
-                                            this.push_assignment();
-                                            cx.notify();
-                                        }
-                                    })),
-                                );
-                        }
-                        props_row = props_row.child(swatches);
-                    }
-                    ProjectPropertyKind::Combo { options, default } => {
-                        let cur = match props_snapshot.get(&key) {
-                            Some(ScenePropertyValue::String(s)) => s.clone(),
-                            _ => default.clone(),
-                        };
-                        let mut opts = div().h_flex().items_center().gap_1().child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{label}:")),
-                        );
-                        for (opt_lbl, opt_val) in options.iter().take(4) {
-                            let k = key.clone();
-                            let v = opt_val.clone();
-                            opts =
-                                opts.child(
-                                    Button::new(SharedString::from(format!(
-                                        "sprop-cmb-{key}-{opt_val}"
-                                    )))
-                                    .xsmall()
-                                    .with_variant(if cur == *opt_val {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label(opt_lbl.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let WallpaperSpec::Scene { properties, .. } =
-                                            &mut this.editing_assignment.wallpaper
-                                        {
-                                            properties.insert(
-                                                k.clone(),
-                                                ScenePropertyValue::String(v.clone()),
-                                            );
-                                            this.push_assignment();
-                                            cx.notify();
-                                        }
-                                    })),
-                                );
-                        }
-                        props_row = props_row.child(opts);
-                    }
-                    ProjectPropertyKind::Text { .. } => {}
-                }
-            }
-
-            Some(
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .child(
-                        div()
-                            .h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(format!("2D Scene Active: {scene_label}")),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(scene_fit_buttons)
-                                    .child(
-                                        div().text_xs().text_color(theme.muted_foreground).child(
-                                            if defs_snapshot.is_empty() {
-                                                "No customizable properties".to_string()
-                                            } else {
-                                                format!("{} properties", defs_snapshot.len())
-                                            },
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .when(!defs_snapshot.is_empty(), |d| d.child(props_row)),
-            )
-        } else {
-            None
-        };
-
-        let row_count = self.catalog_entries.len().div_ceil(GRID_COLUMNS);
+        let row_count = self.catalog_entries.len().div_ceil(cols);
         let view_entity = cx.entity().clone();
+        let is_favorites_tab = self.active_tab == ActiveTab::Favorites;
+        let scanning = self.scanning_catalog;
 
-        let grid = uniform_list(
-            "vitrail-library-grid",
-            row_count,
-            move |range, _window, cx| {
-                let app = view_entity.read(cx);
-                let theme = cx.theme().clone();
-                let thumb_cache = app.thumb_cache.clone();
-                let hover_gif_cache = app.hover_gif_cache.clone();
-                let active_hover_gif = app.active_hover_gif.clone();
-                let entries_snapshot = app.catalog_entries.clone();
-                let active_path = match &app.editing_assignment.wallpaper {
-                    WallpaperSpec::Video { path, .. } | WallpaperSpec::Scene { path, .. } => {
-                        Some(path.clone())
-                    }
-                    WallpaperSpec::Procedural { .. } => None,
-                };
-
-                range
-                    .map(|row_idx| {
-                        let start = row_idx * GRID_COLUMNS;
-                        let end = (start + GRID_COLUMNS).min(entries_snapshot.len());
-                        let mut row_div = div().h_flex().w_full().gap_3().pb_3();
-
-                        for entry in &entries_snapshot[start..end] {
-                            let is_active_item = active_path
-                                .as_ref()
-                                .map(|p| *p == entry.entry_path || *p == entry.root_dir)
-                                .unwrap_or(false);
-                            let is_playable = matches!(
-                                entry.wallpaper_type,
-                                WorkshopWallpaperType::Video | WorkshopWallpaperType::Scene
-                            );
-                            let showing_gif = active_hover_gif
-                                .as_ref()
-                                .filter(|(id, _)| id == &entry.id)
-                                .map(|(_, path)| path.clone());
-
-                            let preview_el: AnyElement = if let Some(gif_path) = showing_gif {
-                                img(gif_path)
-                                    .image_cache(&hover_gif_cache)
-                                    .id(SharedString::from(format!("gif-{}", entry.id)))
-                                    .w_full()
-                                    .h(px(142.0))
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            } else if let Some(static_path) = &entry.thumb_static_path {
-                                img(static_path.clone())
-                                    .image_cache(&thumb_cache)
-                                    .id(SharedString::from(format!("thumb-{}", entry.id)))
-                                    .w_full()
-                                    .h(px(142.0))
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
+        let grid: AnyElement =
+            if row_count == 0 {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(theme::lucide(
+                        if is_favorites_tab {
+                            LucideIcon::Heart
+                        } else {
+                            LucideIcon::LayoutGrid
+                        },
+                        26.0,
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme::text_secondary())
+                            .child(if scanning {
+                                "Scanning local Steam Workshop library..."
+                            } else if is_favorites_tab {
+                                "No favorite wallpapers yet"
                             } else {
-                                div()
+                                "No wallpapers match your filter"
+                            }),
+                    )
+                    .child(div().text_xs().text_color(theme::text_muted()).child(
+                        if is_favorites_tab {
+                            "Click the heart on any wallpaper card to pin it here."
+                        } else {
+                            "Try clearing the search query or switch filters above."
+                        },
+                    ))
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "vitrail-library-grid",
+                    row_count,
+                    move |range, _window, cx| {
+                        let app = view_entity.read(cx);
+                        let thumb_cache = app.thumb_cache.clone();
+                        let hover_gif_cache = app.hover_gif_cache.clone();
+                        let active_hover_gif = app.active_hover_gif.clone();
+                        let hovered_id = app.hovered_card_id.clone();
+                        let selected_id = app.selected_entry_id.clone();
+                        let show_type_always = app.type_filter.is_none();
+                        let blur_nsfw = app.blur_nsfw;
+                        let entries_snapshot = app.catalog_entries.clone();
+                        let active_path = match &app.editing_assignment.wallpaper {
+                            WallpaperSpec::Video { path, .. }
+                            | WallpaperSpec::Scene { path, .. } => Some(path.clone()),
+                            WallpaperSpec::Procedural { .. } => None,
+                        };
+
+                        range
+                            .map(|row_idx| {
+                                let start = row_idx * cols;
+                                let end = (start + cols).min(entries_snapshot.len());
+                                let mut row_div = div()
+                                    .h_flex()
                                     .w_full()
-                                    .h(px(142.0))
-                                    .bg(theme.background)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No preview")
-                                    .into_any_element()
-                            };
+                                    .gap(px(theme::GRID_GAP))
+                                    .pb(px(theme::GRID_GAP));
 
-                            let type_tag = match entry.wallpaper_type {
-                                WorkshopWallpaperType::Video => Tag::success().child("Video"),
-                                WorkshopWallpaperType::Scene => Tag::info().child("Scene"),
-                                WorkshopWallpaperType::Web => Tag::secondary().child("Web · M6"),
-                                _ => Tag::secondary().child(entry.wallpaper_type.as_str()),
-                            };
+                                for entry in &entries_snapshot[start..end] {
+                                    let is_active_on_target = active_path
+                                        .as_ref()
+                                        .map(|p| *p == entry.entry_path || *p == entry.root_dir)
+                                        .unwrap_or(false);
+                                    let is_selected =
+                                        selected_id.as_deref() == Some(entry.id.as_str());
+                                    let is_hovered =
+                                        hovered_id.as_deref() == Some(entry.id.as_str());
+                                    let hover_gif = active_hover_gif
+                                        .as_ref()
+                                        .filter(|(id, _)| id == &entry.id)
+                                        .map(|(_, path)| path.clone());
 
-                            let size_mb = entry.file_size_bytes as f64 / (1024.0 * 1024.0);
-                            let hover_id = entry.id.clone();
-                            let hover_anim = entry.has_animated_preview;
-                            let view_for_hover = view_entity.clone();
-                            let entry_for_preview = entry.clone();
-                            let view_for_preview = view_entity.clone();
-                            let entry_for_apply = entry.clone();
-                            let view_for_apply = view_entity.clone();
+                                    row_div = row_div.child(render_wallpaper_card(
+                                        entry,
+                                        CardRenderProps {
+                                            card_height: card_h,
+                                            is_selected,
+                                            is_active_on_target,
+                                            is_hovered,
+                                            show_type_badge_always: show_type_always,
+                                            blur_nsfw,
+                                            hover_gif,
+                                            thumb_cache: thumb_cache.clone(),
+                                            hover_gif_cache: hover_gif_cache.clone(),
+                                        },
+                                        view_entity.clone(),
+                                    ));
+                                }
 
-                            let card = div()
-                                .id(SharedString::from(format!("card-{}", entry.id)))
-                                .v_flex()
-                                .flex_1()
-                                .h(px(232.0))
-                                .rounded_lg()
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(if is_active_item {
-                                    theme.primary
-                                } else {
-                                    theme.border
-                                })
-                                .bg(theme.secondary)
-                                .on_hover(move |hovered, window, cx| {
-                                    view_for_hover.update(cx, |this, cx| {
-                                        this.on_card_hover(
-                                            hover_id.clone(),
-                                            hover_anim,
-                                            *hovered,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(preview_el)
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .gap_1()
-                                        .p_2()
-                                        .flex_1()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .truncate()
-                                                        .flex_1()
-                                                        .child(entry.title.clone()),
-                                                )
-                                                .child(type_tag),
-                                        )
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{:.0} MB{}",
-                                                            size_mb,
-                                                            if entry.has_animated_preview {
-                                                                " · GIF"
-                                                            } else {
-                                                                ""
-                                                            }
-                                                        )),
-                                                )
-                                                .child(div().h_flex().gap_1().when(
-                                                    is_playable,
-                                                    |d| {
-                                                        d.child(
-                                                            Button::new(SharedString::from(
-                                                                format!("prev-{}", entry.id),
-                                                            ))
-                                                            .xsmall()
-                                                            .label("Preview")
-                                                            .on_click(move |_, window, cx| {
-                                                                view_for_preview.update(
-                                                                    cx,
-                                                                    |this, cx| {
-                                                                        this.apply_catalog_item(
-                                                                            &entry_for_preview,
-                                                                            true,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            Button::new(SharedString::from(
-                                                                format!("apply-{}", entry.id),
-                                                            ))
-                                                            .xsmall()
-                                                            .primary()
-                                                            .label("Apply")
-                                                            .on_click(move |_, window, cx| {
-                                                                view_for_apply.update(
-                                                                    cx,
-                                                                    |this, cx| {
-                                                                        this.apply_catalog_item(
-                                                                            &entry_for_apply,
-                                                                            false,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            }),
-                                                        )
-                                                    },
-                                                )),
-                                        ),
-                                );
-
-                            row_div = row_div.child(card);
-                        }
-
-                        // Keep last partial row aligned across 3 columns.
-                        for _ in (end - start)..GRID_COLUMNS {
-                            row_div = row_div.child(div().flex_1());
-                        }
-                        row_div
-                    })
-                    .collect::<Vec<_>>()
-            },
-        )
-        .flex_1()
-        .w_full()
-        .track_scroll(&self.library_scroll);
+                                for _ in (end - start)..cols {
+                                    row_div = row_div.child(div().flex_1().min_w_0());
+                                }
+                                row_div
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .flex_1()
+                .w_full()
+                .track_scroll(&self.library_scroll)
+                .into_any_element()
+            };
 
         div()
             .v_flex()
             .flex_1()
             .min_h_0()
-            .gap_3()
-            .child(toolbar)
-            .child(
-                div()
-                    .h_flex()
-                    .justify_between()
-                    .items_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(summary_text)
-                    .child(format!(
-                        "Showing {} matching items",
-                        self.catalog_entries.len()
-                    )),
-            )
+            .gap_4()
+            .child(topbar)
             .when_some(self.info_notice.clone(), |d, notice| {
                 d.child(
                     div()
-                        .p_2()
-                        .rounded_md()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(theme::bg_elevated())
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
+                        .border_color(theme::border_medium())
                         .text_xs()
-                        .child(notice),
+                        .text_color(theme::text_secondary())
+                        .child(notice)
+                        .child(
+                            div()
+                                .id("dismiss-notice")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.info_notice = None;
+                                    cx.notify();
+                                }))
+                                .child(theme::lucide(LucideIcon::X, 13.0, theme::text_muted())),
+                        ),
                 )
             })
-            .when_some(video_controls, |d, controls| d.child(controls))
-            .when_some(scene_controls, |d, controls| d.child(controls))
             .child(grid)
-    }
-
-    fn render_studio_tab(&mut self, rules: PauseRules, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let (
-            active_preset,
-            active_speed,
-            active_parallax,
-            active_intensity,
-            active_primary,
-            active_accent,
-        ) = match self.editing_assignment.wallpaper {
-            WallpaperSpec::Procedural {
-                preset,
-                speed,
-                parallax,
-                intensity,
-                primary_color,
-                accent_color,
-            } => (
-                preset,
-                speed,
-                parallax,
-                intensity,
-                primary_color,
-                accent_color,
-            ),
-            WallpaperSpec::Video { .. } | WallpaperSpec::Scene { .. } => (
-                ProceduralPreset::StainedGlass,
-                1.0,
-                true,
-                1.0,
-                [0.14, 0.36, 0.78],
-                [0.95, 0.62, 0.18],
-            ),
-        };
-
-        let preset_buttons = ProceduralPreset::ALL.into_iter().fold(
-            div().h_flex().gap_2().flex_wrap(),
-            |container, preset| {
-                let is_active = matches!(
-                    self.editing_assignment.wallpaper,
-                    WallpaperSpec::Procedural { preset: p, .. } if p == preset
-                );
-                container.child(
-                    Button::new(SharedString::from(format!("preset-{preset}")))
-                        .small()
-                        .with_variant(if is_active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .label(preset.display_name())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.live_preview = None;
-                            this.editing_assignment.wallpaper = WallpaperSpec::Procedural {
-                                preset,
-                                speed: active_speed,
-                                parallax: active_parallax,
-                                intensity: active_intensity,
-                                primary_color: active_primary,
-                                accent_color: active_accent,
-                            };
-                            this.push_assignment();
-                            cx.notify();
-                        })),
-                )
-            },
-        );
-
-        let palette_buttons = COLOR_THEMES.iter().enumerate().fold(
-            div().h_flex().gap_2().flex_wrap(),
-            |container, (idx, pal)| {
-                let active = (active_primary[0] - pal.primary[0]).abs() < 0.02
-                    && (active_accent[0] - pal.accent[0]).abs() < 0.02;
-                let primary = pal.primary;
-                let accent = pal.accent;
-                container.child(
-                    Button::new(SharedString::from(format!("palette-{idx}")))
-                        .small()
-                        .with_variant(if active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .label(pal.name)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !matches!(
-                                this.editing_assignment.wallpaper,
-                                WallpaperSpec::Procedural { .. }
-                            ) {
-                                this.editing_assignment.wallpaper = WallpaperSpec::Procedural {
-                                    preset: active_preset,
-                                    speed: active_speed,
-                                    parallax: active_parallax,
-                                    intensity: active_intensity,
-                                    primary_color: primary,
-                                    accent_color: accent,
-                                };
-                            } else if let WallpaperSpec::Procedural {
-                                primary_color,
-                                accent_color,
-                                ..
-                            } = &mut this.editing_assignment.wallpaper
-                            {
-                                *primary_color = primary;
-                                *accent_color = accent;
-                            }
-                            this.push_assignment();
-                            cx.notify();
-                        })),
-                )
-            },
-        );
-
-        let scale_buttons = [0.5_f32, 0.75_f32, 1.0_f32].into_iter().fold(
-            div().h_flex().gap_2(),
-            |container, scale| {
-                let active = (self.editing_assignment.render_scale - scale).abs() < 0.02;
-                let pct = (scale * 100.0).round() as u32;
-                container.child(
-                    Button::new(SharedString::from(format!("scale-{pct}")))
-                        .small()
-                        .with_variant(if active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        })
-                        .label(format!("{pct}%"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.editing_assignment.render_scale = scale;
-                            this.push_assignment();
-                            cx.notify();
-                        })),
-                )
-            },
-        );
-
-        let rules_fullscreen = rules.clone();
-        let rules_maximize = rules.clone();
-        let rules_parallax = rules.clone();
-        let throttle_buttons =
-            [0u16, 10, 15, 30]
-                .into_iter()
-                .fold(div().h_flex().gap_2(), |container, fps| {
-                    let active = rules.throttle_occupied_fps == fps;
-                    let mut next_rules = rules.clone();
-                    next_rules.throttle_occupied_fps = fps;
-                    container.child(
-                        Button::new(SharedString::from(format!("throttle-{fps}")))
-                            .small()
-                            .with_variant(if active {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .label(if fps == 0 {
-                                "Off".to_string()
-                            } else {
-                                format!("{fps} FPS")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.push_rules(next_rules.clone());
-                                cx.notify();
-                            })),
-                    )
-                });
-
-        div()
-            .v_flex()
-            .gap_4()
-            .child(
-                div()
-                    .v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .child(Label::new("Procedural Shader Studio").font_semibold())
-                    .child(preset_buttons)
-                    .child(palette_buttons)
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Animation Speed")
-                                    .child(format!("{active_speed:.2}x")),
-                            )
-                            .child(Slider::new(&self.speed_slider)),
-                    )
-                    .child(
-                        div()
-                            .v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Glow Intensity")
-                                    .child(format!("{active_intensity:.2}")),
-                            )
-                            .child(Slider::new(&self.intensity_slider)),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_sm().child("Internal Render Scale (wp_viewporter)"))
-                            .child(scale_buttons),
-                    )
-                    .child(
-                        Switch::new("wallpaper-parallax")
-                            .checked(active_parallax)
-                            .label("Enable Cursor Parallax (demand-driven; 0 polling when off)")
-                            .on_change(cx.listener(|this, checked, _, cx| {
-                                if let WallpaperSpec::Procedural { parallax, .. } =
-                                    &mut this.editing_assignment.wallpaper
-                                {
-                                    *parallax = *checked;
-                                    this.push_assignment();
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .child(Label::new("Hyprland & Power Policy").font_semibold())
-                    .child(
-                        Switch::new("rule-fullscreen")
-                            .checked(rules.pause_on_fullscreen)
-                            .label("Pause output at 0 FPS on Fullscreen window")
-                            .on_change(cx.listener(move |this, checked, _, cx| {
-                                let mut next = rules_fullscreen.clone();
-                                next.pause_on_fullscreen = *checked;
-                                this.push_rules(next);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("rule-maximize")
-                            .checked(rules.pause_on_maximize)
-                            .label("Pause output at 0 FPS on Maximized window")
-                            .on_change(cx.listener(move |this, checked, _, cx| {
-                                let mut next = rules_maximize.clone();
-                                next.pause_on_maximize = *checked;
-                                this.push_rules(next);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("rule-hypr-parallax")
-                            .checked(rules.hyprland_background_parallax)
-                            .label(
-                                "Allow Hyprland demand-driven cursor parallax behind transparent windows",
-                            )
-                            .on_change(cx.listener(move |this, checked, _, cx| {
-                                let mut next = rules_parallax.clone();
-                                next.hyprland_background_parallax = *checked;
-                                this.push_rules(next);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_sm().child("Throttle Occupied Workspace"))
-                            .child(throttle_buttons),
-                    ),
-            )
     }
 }
 
 impl Render for VitrailApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let status = self.status.clone();
-        let rules = status.as_ref().map(|s| s.rules.clone()).unwrap_or_default();
-        let globally_paused = status
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rules = self
+            .status
             .as_ref()
-            .and_then(|s| s.global_paused_override)
-            .unwrap_or(false);
+            .map(|s| s.rules.clone())
+            .unwrap_or_default();
 
-        let header = div()
-            .h_flex()
-            .justify_between()
-            .items_center()
-            .pb_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_xl().font_bold().child("Vitrail"))
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("tab-library")
-                                    .small()
-                                    .with_variant(if self.active_tab == ActiveTab::Library {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label("Steam Library")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_tab = ActiveTab::Library;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("tab-workshop")
-                                    .small()
-                                    .with_variant(if self.active_tab == ActiveTab::Workshop {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label("Steam Workshop")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_tab = ActiveTab::Workshop;
-                                        if this.workshop.active_account.is_none()
-                                            || this.workshop.items.is_empty()
-                                        {
-                                            this.refresh_steam_status(cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("tab-studio")
-                                    .small()
-                                    .with_variant(if self.active_tab == ActiveTab::Studio {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label("Procedural & Rules")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_tab = ActiveTab::Studio;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(if let Some(st) = &status {
-                        Tag::success().child(format!("Daemon PID {}", st.pid))
-                    } else {
-                        Tag::danger().child("Daemon Offline")
-                    })
-                    .child(if let Some(st) = &status {
-                        Tag::info().child(st.compositor.clone())
-                    } else {
-                        Tag::secondary().child("Wayland")
-                    }),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .when(status.is_none(), |d| {
-                        d.child(
-                            Button::new("launch-daemon")
-                                .primary()
-                                .small()
-                                .label("Start vitraild")
-                                .on_click(|_, _, _| {
-                                    if let Err(err) = spawn_daemon_process() {
-                                        tracing::error!(%err, "failed to launch vitraild");
-                                    }
-                                }),
-                        )
-                    })
-                    .when(status.is_some(), |d| {
-                        let sock = self.socket_path.clone();
-                        d.child(
-                            Button::new("toggle-pause")
-                                .small()
-                                .icon(if globally_paused {
-                                    IconName::Play
-                                } else {
-                                    IconName::Pause
-                                })
-                                .label(if globally_paused {
-                                    "Resume All"
-                                } else {
-                                    "Pause All"
-                                })
-                                .on_click(move |_, _, _| {
-                                    send_command_async(
-                                        sock.clone(),
-                                        Request::SetGlobalOverride {
-                                            paused: if globally_paused { None } else { Some(true) },
-                                        },
-                                    );
-                                }),
-                        )
-                    }),
-            );
+        let sidebar = render_sidebar(self, cx);
+        let show_inspector = self.inspector_open
+            && matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites);
 
-        let preview_banner = self.live_preview.as_ref().map(|guard| {
-            div()
-                .h_flex()
-                .justify_between()
-                .items_center()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme.primary)
-                .bg(theme.secondary)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .child(format!("Live Preview Active: {}", guard.title)),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("revert-preview")
-                                .small()
-                                .label("Revert")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.revert_live_preview(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("keep-preview")
-                                .small()
-                                .primary()
-                                .label("Keep Applied")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.live_preview = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-        });
-
-        let monitors_section = {
-            let mut row = div().h_flex().gap_2().items_center().flex_wrap().child(
-                Button::new("target-all")
-                    .small()
-                    .with_variant(if self.selected_target == OutputTarget::All {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    })
-                    .label("All Monitors")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.select_target(OutputTarget::All, window, cx);
-                    })),
-            );
-
-            if let Some(st) = &status {
-                for out in &st.outputs {
-                    let selected = matches!(
-                        &self.selected_target,
-                        OutputTarget::Output(name) if name == &out.name
-                    );
-                    row = row.child(self.render_output_card(out, selected, cx));
-                }
-            } else {
-                row = row.child(
-                    div().text_sm().text_color(theme.muted_foreground).child(
-                        self.disconnect_reason
-                            .clone()
-                            .unwrap_or_else(|| "Waiting for vitraild...".to_string()),
-                    ),
-                );
+        let center_body: AnyElement = match self.active_tab {
+            ActiveTab::Library | ActiveTab::Favorites => {
+                self.render_library_zone(window, cx).into_any_element()
             }
-            row
+            ActiveTab::Workshop => self.render_workshop_tab(window, cx).into_any_element(),
+            ActiveTab::Rules => render_rules_tab(self, rules, cx).into_any_element(),
         };
 
-        let body: AnyElement = match self.active_tab {
-            ActiveTab::Library => self.render_library_tab(cx).into_any_element(),
-            ActiveTab::Workshop => self.render_workshop_tab(cx).into_any_element(),
-            ActiveTab::Studio => self.render_studio_tab(rules, cx).into_any_element(),
-        };
+        let inspector = show_inspector.then(|| render_inspector(self, cx));
 
         div()
-            .v_flex()
+            .id("vitrail-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .flex()
+            .flex_row()
             .size_full()
-            .p_5()
-            .gap_3()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(header)
-            .when_some(preview_banner, |d, b| d.child(b))
-            .child(monitors_section)
-            .child(body)
+            .overflow_hidden()
+            .bg(theme::bg_canvas())
+            .text_color(theme::text_primary())
+            .child(sidebar)
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .p(px(theme::GALLERY_PADDING))
+                    .child(center_body),
+            )
+            .when_some(inspector, |d, insp| d.child(insp))
     }
 }
