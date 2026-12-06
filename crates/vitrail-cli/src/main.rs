@@ -276,6 +276,7 @@ fn main() -> Result<()> {
                 }
                 assignment.wallpaper = WallpaperSpec::Scene {
                     path: abs,
+                    fit: fit.unwrap_or_default(),
                     properties: BTreeMap::new(),
                 };
             } else if let Some(video_path) = video {
@@ -344,7 +345,11 @@ fn main() -> Result<()> {
                         *cur_volume = v;
                     }
                 }
-                WallpaperSpec::Scene { .. } => {}
+                WallpaperSpec::Scene { fit: cur_fit, .. } => {
+                    if let Some(f) = fit {
+                        *cur_fit = f;
+                    }
+                }
             }
 
             match send_request(&socket, &Request::SetOutput { target, assignment })? {
@@ -430,6 +435,7 @@ fn main() -> Result<()> {
                 let abs = std::fs::canonicalize(&direct_path).unwrap_or(direct_path);
                 WallpaperSpec::Scene {
                     path: abs,
+                    fit,
                     properties: BTreeMap::new(),
                 }
             } else if direct_path.is_file() {
@@ -467,6 +473,7 @@ fn main() -> Result<()> {
                     }
                     WorkshopWallpaperType::Scene => WallpaperSpec::Scene {
                         path: entry.root_dir,
+                        fit,
                         properties: BTreeMap::new(),
                     },
                     other => bail!(

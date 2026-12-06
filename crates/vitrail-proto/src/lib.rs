@@ -222,6 +222,8 @@ pub enum WallpaperSpec {
     Scene {
         path: PathBuf,
         #[serde(default)]
+        fit: VideoFitMode,
+        #[serde(default)]
         properties: BTreeMap<String, ScenePropertyValue>,
     },
 }

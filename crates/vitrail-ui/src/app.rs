@@ -472,8 +472,13 @@ impl VitrailApp {
                 let defaults = default_property_map(&defs);
                 self.active_scene_prop_defs = defs;
                 self.active_scene_props_path = Some(entry.root_dir.clone());
+                let prev_fit = match self.editing_assignment.wallpaper {
+                    WallpaperSpec::Scene { fit, .. } => fit,
+                    _ => VideoFitMode::Cover,
+                };
                 self.editing_assignment.wallpaper = WallpaperSpec::Scene {
                     path: entry.root_dir.clone(),
+                    fit: prev_fit,
                     properties: defaults,
                 };
             }
@@ -811,127 +816,152 @@ impl VitrailApp {
             None
         };
 
-        let scene_controls =
-            if let WallpaperSpec::Scene {
-                ref path,
-                ref properties,
-            } = self.editing_assignment.wallpaper
-            {
-                let scene_label = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("scene")
-                    .to_string();
-                let props_snapshot = properties.clone();
-                let defs_snapshot = self.active_scene_prop_defs.clone();
+        let scene_controls = if let WallpaperSpec::Scene {
+            ref path,
+            fit,
+            ref properties,
+        } = self.editing_assignment.wallpaper
+        {
+            let scene_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("scene")
+                .to_string();
+            let props_snapshot = properties.clone();
+            let defs_snapshot = self.active_scene_prop_defs.clone();
+            let scene_fit_buttons =
+                VideoFitMode::ALL
+                    .into_iter()
+                    .fold(div().h_flex().gap_1(), |row, mode| {
+                        row.child(
+                            Button::new(SharedString::from(format!("scene-fit-{mode}")))
+                                .xsmall()
+                                .with_variant(if fit == mode {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                })
+                                .label(mode.display_name())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let WallpaperSpec::Scene { fit: cur_fit, .. } =
+                                        &mut this.editing_assignment.wallpaper
+                                    {
+                                        *cur_fit = mode;
+                                        this.push_assignment();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    });
 
-                let mut props_row = div().h_flex().flex_wrap().gap_3().items_center();
-                for def in defs_snapshot.iter().take(8) {
-                    let key = def.key.clone();
-                    let label = def.label.clone();
-                    match &def.kind {
-                        ProjectPropertyKind::Bool { default } => {
-                            let checked = match props_snapshot.get(&key) {
-                                Some(ScenePropertyValue::Bool(b)) => *b,
-                                _ => *default,
-                            };
+            let mut props_row = div().h_flex().flex_wrap().gap_3().items_center();
+            for def in defs_snapshot.iter().take(8) {
+                let key = def.key.clone();
+                let label = def.label.clone();
+                match &def.kind {
+                    ProjectPropertyKind::Bool { default } => {
+                        let checked = match props_snapshot.get(&key) {
+                            Some(ScenePropertyValue::Bool(b)) => *b,
+                            _ => *default,
+                        };
+                        let k = key.clone();
+                        props_row = props_row.child(
+                            Switch::new(SharedString::from(format!("sprop-bool-{key}")))
+                                .checked(checked)
+                                .label(label)
+                                .on_change(cx.listener(move |this, val, _, cx| {
+                                    if let WallpaperSpec::Scene { properties, .. } =
+                                        &mut this.editing_assignment.wallpaper
+                                    {
+                                        properties
+                                            .insert(k.clone(), ScenePropertyValue::Bool(*val));
+                                        this.push_assignment();
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                    ProjectPropertyKind::Slider {
+                        min,
+                        max,
+                        step,
+                        default,
+                    } => {
+                        let cur = match props_snapshot.get(&key) {
+                            Some(ScenePropertyValue::Float(v)) => *v,
+                            _ => *default,
+                        };
+                        let min_v = *min;
+                        let max_v = *max;
+                        let step_v = *step;
+                        let k_dec = key.clone();
+                        let k_inc = key.clone();
+                        props_row = props_row.child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{label}: {cur:.2}")),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sprop-dec-{key}")))
+                                        .xsmall()
+                                        .label("-")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let WallpaperSpec::Scene { properties, .. } =
+                                                &mut this.editing_assignment.wallpaper
+                                            {
+                                                let next = (cur - step_v).clamp(min_v, max_v);
+                                                properties.insert(
+                                                    k_dec.clone(),
+                                                    ScenePropertyValue::Float(next),
+                                                );
+                                                this.push_assignment();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sprop-inc-{key}")))
+                                        .xsmall()
+                                        .label("+")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let WallpaperSpec::Scene { properties, .. } =
+                                                &mut this.editing_assignment.wallpaper
+                                            {
+                                                let next = (cur + step_v).clamp(min_v, max_v);
+                                                properties.insert(
+                                                    k_inc.clone(),
+                                                    ScenePropertyValue::Float(next),
+                                                );
+                                                this.push_assignment();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        );
+                    }
+                    ProjectPropertyKind::Color { default } => {
+                        let palette: [(&str, [f32; 3]); 4] = [
+                            ("Def", *default),
+                            ("Cyan", [0.15, 0.72, 0.92]),
+                            ("Amber", [0.95, 0.62, 0.18]),
+                            ("Slate", [0.12, 0.16, 0.24]),
+                        ];
+                        let mut swatches = div().h_flex().items_center().gap_1().child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{label}:")),
+                        );
+                        for (sw_name, rgb) in palette {
                             let k = key.clone();
-                            props_row = props_row.child(
-                                Switch::new(SharedString::from(format!("sprop-bool-{key}")))
-                                    .checked(checked)
-                                    .label(label)
-                                    .on_change(cx.listener(move |this, val, _, cx| {
-                                        if let WallpaperSpec::Scene { properties, .. } =
-                                            &mut this.editing_assignment.wallpaper
-                                        {
-                                            properties
-                                                .insert(k.clone(), ScenePropertyValue::Bool(*val));
-                                            this.push_assignment();
-                                            cx.notify();
-                                        }
-                                    })),
-                            );
-                        }
-                        ProjectPropertyKind::Slider {
-                            min,
-                            max,
-                            step,
-                            default,
-                        } => {
-                            let cur = match props_snapshot.get(&key) {
-                                Some(ScenePropertyValue::Float(v)) => *v,
-                                _ => *default,
-                            };
-                            let min_v = *min;
-                            let max_v = *max;
-                            let step_v = *step;
-                            let k_dec = key.clone();
-                            let k_inc = key.clone();
-                            props_row = props_row.child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("{label}: {cur:.2}")),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("sprop-dec-{key}")))
-                                            .xsmall()
-                                            .label("-")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let WallpaperSpec::Scene { properties, .. } =
-                                                    &mut this.editing_assignment.wallpaper
-                                                {
-                                                    let next = (cur - step_v).clamp(min_v, max_v);
-                                                    properties.insert(
-                                                        k_dec.clone(),
-                                                        ScenePropertyValue::Float(next),
-                                                    );
-                                                    this.push_assignment();
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("sprop-inc-{key}")))
-                                            .xsmall()
-                                            .label("+")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let WallpaperSpec::Scene { properties, .. } =
-                                                    &mut this.editing_assignment.wallpaper
-                                                {
-                                                    let next = (cur + step_v).clamp(min_v, max_v);
-                                                    properties.insert(
-                                                        k_inc.clone(),
-                                                        ScenePropertyValue::Float(next),
-                                                    );
-                                                    this.push_assignment();
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    ),
-                            );
-                        }
-                        ProjectPropertyKind::Color { default } => {
-                            let palette: [(&str, [f32; 3]); 4] = [
-                                ("Def", *default),
-                                ("Cyan", [0.15, 0.72, 0.92]),
-                                ("Amber", [0.95, 0.62, 0.18]),
-                                ("Slate", [0.12, 0.16, 0.24]),
-                            ];
-                            let mut swatches = div().h_flex().items_center().gap_1().child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{label}:")),
-                            );
-                            for (sw_name, rgb) in palette {
-                                let k = key.clone();
-                                swatches = swatches.child(
+                            swatches =
+                                swatches.child(
                                     Button::new(SharedString::from(format!(
                                         "sprop-col-{key}-{sw_name}"
                                     )))
@@ -948,24 +978,25 @@ impl VitrailApp {
                                         }
                                     })),
                                 );
-                            }
-                            props_row = props_row.child(swatches);
                         }
-                        ProjectPropertyKind::Combo { options, default } => {
-                            let cur = match props_snapshot.get(&key) {
-                                Some(ScenePropertyValue::String(s)) => s.clone(),
-                                _ => default.clone(),
-                            };
-                            let mut opts = div().h_flex().items_center().gap_1().child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{label}:")),
-                            );
-                            for (opt_lbl, opt_val) in options.iter().take(4) {
-                                let k = key.clone();
-                                let v = opt_val.clone();
-                                opts = opts.child(
+                        props_row = props_row.child(swatches);
+                    }
+                    ProjectPropertyKind::Combo { options, default } => {
+                        let cur = match props_snapshot.get(&key) {
+                            Some(ScenePropertyValue::String(s)) => s.clone(),
+                            _ => default.clone(),
+                        };
+                        let mut opts = div().h_flex().items_center().gap_1().child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{label}:")),
+                        );
+                        for (opt_lbl, opt_val) in options.iter().take(4) {
+                            let k = key.clone();
+                            let v = opt_val.clone();
+                            opts =
+                                opts.child(
                                     Button::new(SharedString::from(format!(
                                         "sprop-cmb-{key}-{opt_val}"
                                     )))
@@ -989,46 +1020,55 @@ impl VitrailApp {
                                         }
                                     })),
                                 );
-                            }
-                            props_row = props_row.child(opts);
                         }
-                        ProjectPropertyKind::Text { .. } => {}
+                        props_row = props_row.child(opts);
                     }
+                    ProjectPropertyKind::Text { .. } => {}
                 }
+            }
 
-                Some(
-                    div()
-                        .v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
-                        .child(
-                            div()
-                                .h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .child(format!("2D Scene Active: {scene_label}")),
-                                )
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    if defs_snapshot.is_empty() {
-                                        "No customizable properties in project.json".to_string()
-                                    } else {
-                                        format!("{} properties", defs_snapshot.len())
-                                    },
-                                )),
-                        )
-                        .when(!defs_snapshot.is_empty(), |d| d.child(props_row)),
-                )
-            } else {
-                None
-            };
+            Some(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(format!("2D Scene Active: {scene_label}")),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(scene_fit_buttons)
+                                    .child(
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            if defs_snapshot.is_empty() {
+                                                "No customizable properties".to_string()
+                                            } else {
+                                                format!("{} properties", defs_snapshot.len())
+                                            },
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .when(!defs_snapshot.is_empty(), |d| d.child(props_row)),
+            )
+        } else {
+            None
+        };
 
         let row_count = self.catalog_entries.len().div_ceil(GRID_COLUMNS);
         let view_entity = cx.entity().clone();

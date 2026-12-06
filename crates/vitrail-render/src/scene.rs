@@ -63,10 +63,10 @@ struct QuadUniforms {
 struct PresentUniforms {
     surface_size: [f32; 2],
     scene_size: [f32; 2],
+    fit_mode: u32,
     target_is_srgb: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -203,6 +203,7 @@ struct SceneGpuState {
 
 pub struct SceneWallpaper {
     path: PathBuf,
+    fit: VideoFitMode,
     properties: BTreeMap<String, ScenePropertyValue>,
     video_pool: SharedVideoPool,
     scene: SceneDocument,
@@ -227,6 +228,49 @@ fn shader_cache_dir() -> Option<PathBuf> {
 fn tex_video_cache_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("org", "vitrail", "vitrail")
         .map(|d| d.cache_dir().join("tex_video"))
+}
+
+fn scaled_fbo_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let longest = w.max(h);
+    if longest <= max_dim {
+        return (w, h);
+    }
+    let scale = max_dim as f32 / longest as f32;
+    (
+        ((w as f32 * scale).round() as u32).clamp(1, max_dim),
+        ((h as f32 * scale).round() as u32).clamp(1, max_dim),
+    )
+}
+
+fn screen_uv_to_scene_uv(
+    screen_uv: [f32; 2],
+    surf_aspect: f32,
+    scene_aspect: f32,
+    fit: VideoFitMode,
+) -> [f32; 2] {
+    match fit {
+        VideoFitMode::Cover => {
+            if surf_aspect > scene_aspect {
+                let scale = scene_aspect / surf_aspect.max(1e-4);
+                [screen_uv[0], (screen_uv[1] - 0.5) * scale + 0.5]
+            } else {
+                let scale = surf_aspect / scene_aspect.max(1e-4);
+                [(screen_uv[0] - 0.5) * scale + 0.5, screen_uv[1]]
+            }
+        }
+        VideoFitMode::Contain => {
+            if surf_aspect > scene_aspect {
+                let scale = surf_aspect / scene_aspect.max(1e-4);
+                [(screen_uv[0] - 0.5) * scale + 0.5, screen_uv[1]]
+            } else {
+                let scale = scene_aspect / surf_aspect.max(1e-4);
+                [screen_uv[0], (screen_uv[1] - 0.5) * scale + 0.5]
+            }
+        }
+        VideoFitMode::Stretch => screen_uv,
+    }
 }
 
 fn create_render_target(gpu: &GpuContext, label: &str, width: u32, height: u32) -> RenderTargetTex {
@@ -563,34 +607,6 @@ fn ortho_quad_mvp(
     ]
 }
 
-fn ortho_effect_proj_inverse(
-    ortho_w: f32,
-    ortho_h: f32,
-    cx: f32,
-    cy: f32,
-    quad_w: f32,
-    quad_h: f32,
-) -> [[f32; 4]; 4] {
-    let ax = (quad_w / ortho_w.max(1.0)).max(1e-4);
-    let ay = (quad_h / ortho_h.max(1.0)).max(1e-4);
-    let bx = (2.0 * cx / ortho_w.max(1.0)) - 1.0;
-    let by = (2.0 * cy / ortho_h.max(1.0)) - 1.0;
-    let inv_ax = 1.0 / ax;
-    let inv_ay = 1.0 / ay;
-    [
-        [inv_ax, 0.0, 0.0, 0.0],
-        [0.0, inv_ay, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [-bx * inv_ax, -by * inv_ay, 0.0, 1.0],
-    ]
-}
-
-fn write_mat4(buf: &mut [u8], offset: usize, mat: &[[f32; 4]; 4]) {
-    for (i, col) in mat.iter().enumerate() {
-        write_f32_slice(buf, offset + i * 16, col);
-    }
-}
-
 fn write_f32_slice(buf: &mut [u8], offset: usize, vals: &[f32]) {
     let bytes = bytemuck::cast_slice::<f32, u8>(vals);
     if offset + bytes.len() <= buf.len() {
@@ -877,7 +893,12 @@ fn create_present_pipeline(
 
 impl SceneWallpaper {
     pub fn from_spec(spec: &WallpaperSpec, video_pool: &SharedVideoPool) -> Result<Self> {
-        let WallpaperSpec::Scene { path, properties } = spec else {
+        let WallpaperSpec::Scene {
+            path,
+            fit,
+            properties,
+        } = spec
+        else {
             anyhow::bail!("SceneWallpaper requires WallpaperSpec::Scene");
         };
 
@@ -1159,6 +1180,7 @@ impl SceneWallpaper {
 
         Ok(Self {
             path: path.clone(),
+            fit: *fit,
             properties: properties.clone(),
             video_pool: video_pool.clone(),
             scene,
@@ -1434,14 +1456,11 @@ impl SceneWallpaper {
             }
         }
 
-        let scene_fbo = create_render_target(
-            gpu,
-            "vitrail-scene-fbo",
-            self.ortho_width.min(MAX_SCENE_FBO_DIM),
-            self.ortho_height.min(MAX_SCENE_FBO_DIM),
-        );
-        let ping_w = self.ortho_width.min(MAX_EFFECT_FBO_DIM);
-        let ping_h = self.ortho_height.min(MAX_EFFECT_FBO_DIM);
+        let (fbo_w, fbo_h) =
+            scaled_fbo_dims(self.ortho_width, self.ortho_height, MAX_SCENE_FBO_DIM);
+        let scene_fbo = create_render_target(gpu, "vitrail-scene-fbo", fbo_w, fbo_h);
+        let (ping_w, ping_h) =
+            scaled_fbo_dims(self.ortho_width, self.ortho_height, MAX_EFFECT_FBO_DIM);
         let ping_a = create_render_target(gpu, "vitrail-scene-ping-a", ping_w, ping_h);
         let ping_b = create_render_target(gpu, "vitrail-scene-ping-b", ping_w, ping_h);
 
@@ -1482,7 +1501,7 @@ impl SceneWallpaper {
         reflection: &ShaderReflection,
         constants: &BTreeMap<String, Value>,
         tex_resolutions: &[[f32; 4]; 8],
-        effect_proj_inv: &[[f32; 4]; 4],
+        layer_pointer_uv: [f32; 2],
         layer_color: [f32; 3],
         layer_alpha: f32,
     ) -> Vec<u8> {
@@ -1497,12 +1516,9 @@ impl SceneWallpaper {
                 "g_ModelViewProjectionMatrix"
                 | "g_ViewProjectionMatrix"
                 | "g_ModelMatrix"
-                | "g_EffectTextureProjectionMatrix" => {
+                | "g_EffectTextureProjectionMatrix"
+                | "g_EffectTextureProjectionMatrixInverse" => {
                     write_uniform_value(&mut buf, field, &[]);
-                    true
-                }
-                "g_EffectTextureProjectionMatrixInverse" => {
-                    write_mat4(&mut buf, field.offset, effect_proj_inv);
                     true
                 }
                 "g_NormalModelMatrix" => {
@@ -1530,11 +1546,7 @@ impl SceneWallpaper {
                     true
                 }
                 "g_PointerPosition" | "g_PointerPositionLast" => {
-                    write_uniform_value(
-                        &mut buf,
-                        field,
-                        &[self.pointer_target[0], self.pointer_target[1]],
-                    );
+                    write_uniform_value(&mut buf, field, &layer_pointer_uv);
                     true
                 }
                 "g_Color4" | "g_Color" => {
@@ -1606,9 +1618,14 @@ impl WallpaperInstance for SceneWallpaper {
     }
 
     fn apply_spec(&mut self, spec: &WallpaperSpec) {
-        if let WallpaperSpec::Scene { path, properties } = spec
+        if let WallpaperSpec::Scene {
+            path,
+            fit,
+            properties,
+        } = spec
             && *path == self.path
         {
+            self.fit = *fit;
             self.properties = properties.clone();
         }
     }
@@ -1777,6 +1794,24 @@ impl WallpaperInstance for SceneWallpaper {
         }
 
         // Step 3: Draw visible image layers back-to-front.
+        let surf_w = physical_size[0].max(1) as f32;
+        let surf_h = physical_size[1].max(1) as f32;
+        let surf_aspect = surf_w / surf_h;
+        let scene_aspect = ortho_w / ortho_h.max(1.0);
+        let (cover_hidden_x, cover_hidden_y) = if self.fit == VideoFitMode::Cover {
+            if surf_aspect > scene_aspect {
+                (0.0, (1.0 - scene_aspect / surf_aspect).clamp(0.0, 0.95))
+            } else {
+                ((1.0 - surf_aspect / scene_aspect).clamp(0.0, 0.95), 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        let scene_pointer_uv =
+            screen_uv_to_scene_uv(self.pointer_target, surf_aspect, scene_aspect, self.fit);
+        let pointer_world_x = scene_pointer_uv[0] * ortho_w;
+        let pointer_world_y = (1.0 - scene_pointer_uv[1]) * ortho_h;
+
         let mut quad_draw_slot = 0usize;
         for (li, layer) in self.layers.iter().enumerate() {
             if !layer.visible_prop.resolve(true, &self.properties) {
@@ -1796,6 +1831,35 @@ impl WallpaperInstance for SceneWallpaper {
             let color = layer
                 .color_prop
                 .resolve_color([1.0, 1.0, 1.0], &self.properties);
+
+            // Compute layer parallax & world placement first so both effects (e.g. X-Ray)
+            // and final quad compositing share the exact same world coordinates.
+            let travel_x = (ortho_w * cover_hidden_x).max(ortho_w * 0.12 * parallax_amount);
+            let travel_y = (ortho_h * cover_hidden_y).max(ortho_h * 0.12 * parallax_amount);
+            let px_off = if parallax_on {
+                -(self.pointer_smoothed[0] - 0.5)
+                    * travel_x
+                    * parallax_mouse
+                    * layer.parallax_depth[0]
+            } else {
+                0.0
+            };
+            let py_off = if parallax_on {
+                (self.pointer_smoothed[1] - 0.5)
+                    * travel_y
+                    * parallax_mouse
+                    * layer.parallax_depth[1]
+            } else {
+                0.0
+            };
+            let layer_cx = layer.origin[0] + px_off + shake_x;
+            let layer_cy = layer.origin[1] + py_off + shake_y;
+            let layer_w = (layer.size[0] * layer.scale[0]).max(1.0);
+            let layer_h = (layer.size[1] * layer.scale[1]).max(1.0);
+            let layer_pointer_uv = [
+                (pointer_world_x - layer_cx) / layer_w + 0.5,
+                0.5 - (pointer_world_y - layer_cy) / layer_h,
+            ];
 
             // Compute UV sub-rect (either spritesheet frame or image/texture ratio).
             let base_uv_rect = if let Some(frame) = layer.sprite_frames.get(layer.sprite_idx) {
@@ -1945,19 +2009,13 @@ impl WallpaperInstance for SceneWallpaper {
                     }
 
                     if let Some(ubo) = &gpu_pass.uniform_buffer {
-                        let effect_proj_inv = ortho_effect_proj_inverse(
-                            ortho_w,
-                            ortho_h,
-                            layer.origin[0],
-                            layer.origin[1],
-                            layer.size[0] * layer.scale[0],
-                            layer.size[1] * layer.scale[1],
-                        );
+                        // `layer_pointer_uv` already maps screen cursor through Cover/Contain
+                        // framing and live parallax directly into this layer's [0..1] UV space.
                         let packed = self.pack_effect_uniforms(
                             &pass.program.reflection,
                             &pass.constants,
                             &tex_res,
-                            &effect_proj_inv,
+                            layer_pointer_uv,
                             color,
                             alpha,
                         );
@@ -2062,34 +2120,13 @@ impl WallpaperInstance for SceneWallpaper {
             };
 
             // Composite layer onto scene_fbo at its orthographic transform.
-            let px_off = if parallax_on {
-                (self.pointer_smoothed[0] - 0.5)
-                    * parallax_amount
-                    * parallax_mouse
-                    * layer.parallax_depth[0]
-                    * ortho_w
-                    * 0.12
-            } else {
-                0.0
-            };
-            let py_off = if parallax_on {
-                -(self.pointer_smoothed[1] - 0.5)
-                    * parallax_amount
-                    * parallax_mouse
-                    * layer.parallax_depth[1]
-                    * ortho_h
-                    * 0.12
-            } else {
-                0.0
-            };
-
             let mvp = ortho_quad_mvp(
                 ortho_w,
                 ortho_h,
-                layer.origin[0] + px_off + shake_x,
-                layer.origin[1] + py_off + shake_y,
-                layer.size[0] * layer.scale[0],
-                layer.size[1] * layer.scale[1],
+                layer_cx,
+                layer_cy,
+                layer_w,
+                layer_h,
                 layer.angles_z_rad,
             );
             if quad_draw_slot >= MAX_QUAD_DRAWS {
@@ -2163,17 +2200,14 @@ impl WallpaperInstance for SceneWallpaper {
             }
         }
 
-        // Step 4: Present scene_fbo onto swapchain view with Cover framing & sRGB transfer.
+        // Step 4: Present scene_fbo onto swapchain view with configured fit framing & sRGB transfer.
         let present_u = PresentUniforms {
-            surface_size: [
-                physical_size[0].max(1) as f32,
-                physical_size[1].max(1) as f32,
-            ],
+            surface_size: [surf_w, surf_h],
             scene_size: [ortho_w, ortho_h],
+            fit_mode: self.fit.shader_id(),
             target_is_srgb: u32::from(format.is_srgb()),
             _pad0: 0,
             _pad1: 0,
-            _pad2: 0,
         };
         gpu.queue.write_buffer(
             &state.present_uniform_buf,
