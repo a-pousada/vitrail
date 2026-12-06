@@ -562,10 +562,51 @@ fn upload_tex_image(
                 }
             }
 
+            // Wallpaper Engine uses `Rg88` as Luminance+Alpha `(L, A)` -> `(L, L, L, A)`
+            // and `R8` as single-channel Mask/Alpha `(R)` -> `(R, R, R, R)` (preserving `.r`
+            // for masks while making grayscale/alpha particle textures render cleanly in RGBA).
+            if matches!(format, TexFormat::Rg88 | TexFormat::R8) {
+                let px_count = (w as usize) * (h as usize);
+                let mut rgba = vec![0u8; px_count * 4];
+                match format {
+                    TexFormat::Rg88 => {
+                        for i in 0..px_count {
+                            let l = mip.data.get(i * 2).copied().unwrap_or(0);
+                            let a = mip.data.get(i * 2 + 1).copied().unwrap_or(0);
+                            rgba[i * 4] = l;
+                            rgba[i * 4 + 1] = l;
+                            rgba[i * 4 + 2] = l;
+                            rgba[i * 4 + 3] = a;
+                        }
+                    }
+                    TexFormat::R8 => {
+                        for i in 0..px_count {
+                            let r = mip.data.get(i).copied().unwrap_or(0);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = r;
+                            rgba[i * 4 + 2] = r;
+                            rgba[i * 4 + 3] = r;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let texture = upload_rgba8_texture(gpu, label, w, h, &rgba);
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                return Ok(GpuTexEntry {
+                    _texture: texture,
+                    view,
+                    tex_width: w,
+                    tex_height: h,
+                    img_width: tex.image_width.min(w).max(1),
+                    img_height: tex.image_height.min(h).max(1),
+                    clamp_uvs,
+                    nearest,
+                    video_driver: None,
+                });
+            }
+
             let (wgpu_fmt, bpp): (wgpu::TextureFormat, usize) = match format {
                 TexFormat::Rgba8888 => (wgpu::TextureFormat::Rgba8Unorm, 4),
-                TexFormat::Rg88 => (wgpu::TextureFormat::Rg8Unorm, 2),
-                TexFormat::R8 => (wgpu::TextureFormat::R8Unorm, 1),
                 TexFormat::Rgba16F => (wgpu::TextureFormat::Rgba16Float, 8),
                 _ => (wgpu::TextureFormat::Rgba8Unorm, 4),
             };
@@ -1348,9 +1389,12 @@ impl SceneWallpaper {
                 };
 
                 let base_tex_ref = base_pass.textures.first().and_then(|t| t.as_deref());
-                let is_fullscreen_post = model.fullscreen
-                    || obj.copybackground
-                    || base_tex_ref == Some("_rt_FullFrameBuffer");
+                // Only `models/util/fullscreenlayer.json` (`model.fullscreen`) or explicit
+                // `_rt_FullFrameBuffer` materials are fullscreen post-process layers; normal
+                // image layers frequently carry `copybackground: true` while still owning a
+                // real base texture.
+                let is_fullscreen_post =
+                    model.fullscreen || base_tex_ref == Some("_rt_FullFrameBuffer");
                 let is_solid = !is_fullscreen_post
                     && (model.solidlayer
                         || base_pass.shader.eq_ignore_ascii_case("flat")
