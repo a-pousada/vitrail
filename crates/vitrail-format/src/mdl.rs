@@ -116,11 +116,6 @@ impl<'a> Cursor<'a> {
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_u16(&mut self) -> Result<u16, MdlError> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
     fn read_f32(&mut self) -> Result<f32, MdlError> {
         let b = self.read_bytes(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -248,10 +243,11 @@ impl MdlMesh {
                 "odd index byte length {index_byte_len}"
             )));
         }
+        let ib_bytes = cur.read_bytes(index_byte_len)?;
         let idx_count = index_byte_len / 2;
         let mut indices = Vec::with_capacity(idx_count);
-        for _ in 0..idx_count {
-            indices.push(cur.read_u16()?);
+        for &[b0, b1] in ib_bytes.as_chunks::<2>().0 {
+            indices.push(u16::from_le_bytes([b0, b1]));
         }
         let ib_end = cur.pos;
 
@@ -263,6 +259,12 @@ impl MdlMesh {
             let _sec_magic = cur.read_cstr()?;
             let _end_off = cur.read_u32()?;
             let num_bones = cur.read_u32()? as usize;
+            if num_bones > cur.remaining() / 14 {
+                return Err(MdlError::InvalidSection(format!(
+                    "bone count {num_bones} exceeds remaining bytes {}",
+                    cur.remaining()
+                )));
+            }
             bones.reserve(num_bones);
             for _ in 0..num_bones {
                 let name = cur.read_cstr()?;
@@ -298,6 +300,12 @@ impl MdlMesh {
             let _sec_magic = cur.read_cstr()?;
             let _end_off = cur.read_u32()?;
             let num_anims = cur.read_u32()? as usize;
+            if num_anims > cur.remaining() / 26 {
+                return Err(MdlError::InvalidSection(format!(
+                    "animation count {num_anims} exceeds remaining bytes {}",
+                    cur.remaining()
+                )));
+            }
             animations.reserve(num_anims);
             for anim_idx in 0..num_anims {
                 if cur.remaining() < 16 {
@@ -316,6 +324,12 @@ impl MdlMesh {
                 let frame_count = cur.read_u32()?;
                 let _unk2 = cur.read_u32()?;
                 let num_tracks = cur.read_u32()? as usize;
+                if num_tracks > cur.remaining() / 8 {
+                    return Err(MdlError::InvalidSection(format!(
+                        "animation track count {num_tracks} exceeds remaining bytes {}",
+                        cur.remaining()
+                    )));
+                }
                 let mut tracks = Vec::with_capacity(num_tracks);
                 for _ in 0..num_tracks {
                     let flags = cur.read_u32()?;
@@ -991,5 +1005,40 @@ mod tests {
         let p2 = mdl.evaluate_skinned_positions(&playback, 2.0);
         assert!((p2[2][0] - 20.0).abs() < 1e-3);
         assert!(p2[2][1].abs() < 1e-3);
+    }
+
+    #[test]
+    fn rejects_unbounded_counts_without_oom() {
+        let base = build_synthetic_two_bone_mdl("single");
+
+        // Bogus huge index_byte_len
+        let mut bad_idx = base.clone();
+        // Header + "materials/puppet.json\0" + 7*4 + fmt(4) + vb_len(4) + 3*80
+        let ib_len_off = 9 + 12 + 22 + 28 + 4 + 4 + 240;
+        bad_idx[ib_len_off..ib_len_off + 4].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        assert!(MdlMesh::from_bytes(&bad_idx).is_err());
+
+        // Bogus huge num_bones in MDLS
+        let mut bad_bones = base.clone();
+        let mdls_pos = bad_bones.windows(6).position(|w| w == b"MDLS00").unwrap();
+        let num_bones_off = mdls_pos + 9 + 4;
+        bad_bones[num_bones_off..num_bones_off + 4].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        assert!(MdlMesh::from_bytes(&bad_bones).is_err());
+
+        // Bogus huge num_anims in MDLA
+        let mut bad_anims = base.clone();
+        let mdla_pos = bad_anims.windows(6).position(|w| w == b"MDLA00").unwrap();
+        let num_anims_off = mdla_pos + 9 + 4;
+        bad_anims[num_anims_off..num_anims_off + 4].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        assert!(MdlMesh::from_bytes(&bad_anims).is_err());
+
+        // Bogus huge num_tracks in MDLA
+        let mut bad_tracks = base;
+        let mdla_pos = bad_tracks.windows(6).position(|w| w == b"MDLA00").unwrap();
+        // 9 (magic) + 4 (end_off) + 4 (num_anims) + 8 (id+unk) + 5 ("wave\0") + 7 ("single\0") + 12 (fps+frame_count+unk2)
+        let num_tracks_off = mdla_pos + 9 + 4 + 4 + 8 + 5 + 7 + 12;
+        bad_tracks[num_tracks_off..num_tracks_off + 4]
+            .copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        assert!(MdlMesh::from_bytes(&bad_tracks).is_err());
     }
 }
