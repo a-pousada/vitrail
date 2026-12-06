@@ -11,6 +11,7 @@ use vitrail_proto::ScenePropertyValue;
 pub struct SceneValue<T> {
     pub value: Option<T>,
     pub user_property: Option<String>,
+    pub user_condition: Option<String>,
 }
 
 impl<T> Default for SceneValue<T> {
@@ -18,6 +19,7 @@ impl<T> Default for SceneValue<T> {
         Self {
             value: None,
             user_property: None,
+            user_condition: None,
         }
     }
 }
@@ -34,19 +36,29 @@ where
         match raw {
             Value::Null => Ok(Self::default()),
             Value::Object(mut map) => {
-                let user_property = map.remove("user").and_then(|u| match u {
-                    Value::String(s) => Some(s),
-                    Value::Object(mut uo) => uo
-                        .remove("name")
-                        .and_then(|n| n.as_str().map(str::to_string)),
-                    _ => None,
-                });
+                let (user_property, user_condition) = match map.remove("user") {
+                    Some(Value::String(s)) => (Some(s), None),
+                    Some(Value::Object(mut uo)) => {
+                        let name = uo
+                            .remove("name")
+                            .and_then(|n| n.as_str().map(str::to_string));
+                        let cond = uo.remove("condition").and_then(|c| match c {
+                            Value::String(s) => Some(s),
+                            Value::Number(n) => Some(n.to_string()),
+                            Value::Bool(b) => Some(if b { "1" } else { "0" }.to_string()),
+                            _ => None,
+                        });
+                        (name, cond)
+                    }
+                    _ => (None, None),
+                };
                 let value = map
                     .remove("value")
                     .and_then(|v| serde_json::from_value::<T>(v).ok());
                 Ok(Self {
                     value,
                     user_property,
+                    user_condition,
                 })
             }
             other => {
@@ -54,6 +66,7 @@ where
                 Ok(Self {
                     value,
                     user_property: None,
+                    user_condition: None,
                 })
             }
         }
@@ -63,9 +76,28 @@ where
 impl SceneValue<bool> {
     pub fn resolve(&self, default: bool, overrides: &BTreeMap<String, ScenePropertyValue>) -> bool {
         if let Some(key) = &self.user_property
-            && let Some(ScenePropertyValue::Bool(v)) = overrides.get(key)
+            && let Some(ov) = overrides.get(key)
         {
-            return *v;
+            if let Some(cond) = &self.user_condition {
+                return match ov {
+                    ScenePropertyValue::String(s) => s.trim() == cond.trim(),
+                    ScenePropertyValue::Bool(b) => {
+                        let c = cond.trim();
+                        (*b && (c == "1" || c.eq_ignore_ascii_case("true")))
+                            || (!*b && (c == "0" || c.eq_ignore_ascii_case("false")))
+                    }
+                    ScenePropertyValue::Float(f) => cond
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .map(|c| (f - c).abs() < 1e-3)
+                        .unwrap_or(false),
+                    ScenePropertyValue::Color(_) => self.value.unwrap_or(default),
+                };
+            }
+            if let ScenePropertyValue::Bool(v) = ov {
+                return *v;
+            }
         }
         self.value.unwrap_or(default)
     }
@@ -171,11 +203,13 @@ where
             Ok(SceneValue {
                 value,
                 user_property,
+                user_condition: None,
             })
         }
         other => Ok(SceneValue {
             value: extract_f32(&other),
             user_property: None,
+            user_condition: None,
         }),
     }
 }

@@ -618,6 +618,9 @@ fn run_video_worker(path: &Path, shared: &Arc<WorkerSharedState>) {
         }
         match run_video_session(path, shared, allow_hw) {
             Ok(()) => return,
+            Err(VideoSessionOutcome::Restart) => {
+                debug!(path = %path.display(), "reopening video stream for seamless loop");
+            }
             Err(VideoSessionOutcome::FallbackToSoftware(reason)) if allow_hw => {
                 warn!(path = %path.display(), %reason, "HW video decode failed on stream; falling back to software");
                 allow_hw = false;
@@ -633,6 +636,7 @@ fn run_video_worker(path: &Path, shared: &Arc<WorkerSharedState>) {
 }
 
 enum VideoSessionOutcome {
+    Restart,
     FallbackToSoftware(String),
     Fatal(String),
 }
@@ -699,6 +703,7 @@ fn run_video_session(
     let mut scaler_cache: Option<(Pixel, u32, u32, scaling::Context)> = None;
 
     let mut decoded_any_frame = false;
+    let mut packets_since_seek = 0usize;
     let mut seq = shared.frame_seq.load(Ordering::Relaxed);
     let mut first_pts_secs: Option<f64> = None;
     let mut loop_anchor = Instant::now();
@@ -754,17 +759,37 @@ fn run_video_session(
             )?;
 
             // Seamless loop back to start without clearing last displayed frame.
-            let _ = ictx.seek(0, ..0);
+            // Use `av_seek_frame(..., 0, AVSEEK_FLAG_BACKWARD)` (not `..0` whose exclusive
+            // max_ts=-1 fails whenever stream start_pts >= 0). If seek fails or yielded zero
+            // packets since the last seek, cleanly reopen the stream via `Restart`.
+            let seek_ret =
+                unsafe { ffi::av_seek_frame(ictx.as_mut_ptr(), -1, 0, ffi::AVSEEK_FLAG_BACKWARD) };
+            if seek_ret < 0 || packets_since_seek == 0 {
+                debug!(
+                    path = %path.display(),
+                    seek_ret,
+                    packets_since_seek,
+                    "seek to start failed or stalled at EOF; restarting video session"
+                );
+                return Err(VideoSessionOutcome::Restart);
+            }
+            debug!(
+                path = %path.display(),
+                packets_since_seek,
+                "looping video stream back to start"
+            );
             video_dec.decoder.flush();
             if let Some(ad) = &mut audio_dec {
                 ad.flush();
             }
+            packets_since_seek = 0;
             first_pts_secs = None;
             last_pts_secs = 0.0;
             loop_anchor = Instant::now();
             continue;
         }
 
+        packets_since_seek += 1;
         let stream_index = packet.stream();
         if stream_index == video_stream_idx {
             if let Err(err) = video_dec.decoder.send_packet(&packet) {

@@ -51,11 +51,26 @@ impl ProjectPropertyDef {
     }
 }
 
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn clean_label(key: &str, raw_text: Option<&str>) -> String {
     let Some(text) = raw_text else {
         return key.to_string();
     };
-    let trimmed = text.trim();
+    let stripped = strip_html_tags(text);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() || trimmed.starts_with("ui_browse_") || trimmed.starts_with("ui_editor_")
     {
         // Strip verbose i18n keys into readable labels.
@@ -104,7 +119,15 @@ pub fn parse_project_properties_str(raw: &str) -> Result<Vec<ProjectPropertyDef>
             .trim()
             .to_ascii_lowercase();
         let order = obj.get("order").and_then(|o| o.as_i64()).unwrap_or(1000) as i32;
-        let label = clean_label(key, obj.get("text").and_then(|t| t.as_str()));
+        let raw_text = obj.get("text").and_then(|t| t.as_str());
+        // Skip decorative HTML-only separator items (e.g. `<img src=...>` with no visible text).
+        if let Some(rt) = raw_text
+            && rt.contains("<img")
+            && strip_html_tags(rt).is_empty()
+        {
+            continue;
+        }
+        let label = clean_label(key, raw_text);
 
         let kind = match prop_type.as_str() {
             "slider" => {
