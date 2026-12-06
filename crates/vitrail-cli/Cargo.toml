@@ -21,4 +21,4 @@ vitrail-catalog.workspace = true
 vitrail-format.workspace = true
 vitrail-proto.workspace = true
 vitrail-shader.workspace = true
-vitrail-steam.workspace = true
+vitrail-steam = { workspace = true, features = ["network"] }

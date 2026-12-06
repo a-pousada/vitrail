@@ -1,4 +1,5 @@
 mod compat;
+mod steam_cmd;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -98,6 +99,11 @@ enum Command {
         db: Option<PathBuf>,
         #[arg(long)]
         thumbs_dir: Option<PathBuf>,
+    },
+    /// Native Steam authentication (QR/Steam Guard/Keyring) and Workshop 431960 browse/download.
+    Steam {
+        #[command(subcommand)]
+        action: steam_cmd::SteamCommand,
     },
     /// Run offline clean-room compatibility scorecard across local Workshop 431960 scenes.
     CompatScan {
@@ -510,6 +516,9 @@ fn main() -> Result<()> {
                 Response::Error { message } => bail!("{message}"),
                 other => bail!("unexpected response: {other:?}"),
             }
+        }
+        Command::Steam { action } => {
+            steam_cmd::handle_steam_command(action, &socket)?;
         }
         Command::CompatScan { dir, json } => {
             let report = compat::run_compat_scan(dir)?;
