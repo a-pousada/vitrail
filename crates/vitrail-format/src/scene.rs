@@ -443,8 +443,22 @@ pub struct EffectTextureBind {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct EffectFboDef {
+    pub name: String,
+    #[serde(default = "default_fbo_scale")]
+    pub scale: f32,
+}
+
+fn default_fbo_scale() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct EffectDocument {
     pub name: Option<String>,
+    #[serde(default)]
+    pub fbos: Vec<EffectFboDef>,
     #[serde(default)]
     pub passes: Vec<EffectPassRef>,
 }

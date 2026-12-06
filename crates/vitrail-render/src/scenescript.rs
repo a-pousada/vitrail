@@ -273,7 +273,12 @@ impl SceneScriptEngine {
                 }
 
                 let mod_name = format!("scenescript_{idx}.mjs");
-                let declared = match Module::declare(ctx.clone(), mod_name.as_bytes(), spec.source.as_str()) {
+                let rewritten_src = rewrite_we_builtin_imports(&spec.source);
+                let declared = match Module::declare(
+                    ctx.clone(),
+                    mod_name.as_bytes(),
+                    rewritten_src.as_str(),
+                ) {
                     Ok(m) => m,
                     Err(err) => {
                         warn!(script_id = idx, layer = spec.layer_index, %err, "failed to parse SceneScript module");
@@ -824,6 +829,41 @@ fn apply_val_to_js_layer(ctx: &Ctx<'_>, layer_idx: usize, target: &ScriptTarget,
         }
         _ => {}
     }
+}
+
+/// Rewrites Wallpaper Engine built-in ES module imports (`WEMath`, `WEVector`, `WEColor`)
+/// into `const ... = globalThis.<Module>;` bindings so scripts work in QuickJS without external FS.
+fn rewrite_we_builtin_imports(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let mut replaced = None;
+        if trimmed.starts_with("import ") {
+            for builtin in ["WEMath", "WEVector", "WEColor"] {
+                let single = format!("'{builtin}'");
+                let double = format!("\"{builtin}\"");
+                if trimmed.contains(&single) || trimmed.contains(&double) {
+                    if let Some(from_idx) = trimmed.find(" from ") {
+                        let clause = trimmed["import ".len()..from_idx].trim();
+                        if let Some(alias) = clause.strip_prefix("* as ") {
+                            replaced =
+                                Some(format!("const {} = globalThis.{builtin};", alias.trim()));
+                        } else if !clause.is_empty() {
+                            replaced = Some(format!("const {clause} = globalThis.{builtin};"));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(r) = replaced {
+            out.push_str(&r);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn serialize_layers_json(layers: &[ScriptLayerInit]) -> String {

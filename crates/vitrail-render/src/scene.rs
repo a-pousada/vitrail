@@ -95,6 +95,18 @@ enum BlendKind {
 }
 
 impl BlendKind {
+    fn from_we(blending: Option<&str>, color_blend_mode: i32) -> Self {
+        // Wallpaper Engine `colorBlendMode` overrides the base material `"translucent"` mode
+        // (verified from `common_blending.h`: 31 = A + B*opacity, 9 = Add, 7 = Screen, 2 = Multiply).
+        match color_blend_mode {
+            9 | 31 | 32 => return Self::Additive,
+            6 | 7 | 8 | 10 => return Self::Screen,
+            1 | 2 | 3 | 5 => return Self::Multiply,
+            _ => {}
+        }
+        Self::from_we_str(blending)
+    }
+
     fn from_we_str(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("additive") | Some("add") => Self::Additive,
@@ -116,26 +128,34 @@ impl BlendKind {
                     operation: wgpu::BlendOperation::Add,
                 },
                 alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
+                    src_factor: wgpu::BlendFactor::Zero,
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::Add,
                 },
             }),
             Self::Screen => Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
                     dst_factor: wgpu::BlendFactor::OneMinusSrc,
                     operation: wgpu::BlendOperation::Add,
                 },
-                alpha: wgpu::BlendComponent::OVER,
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
             }),
             Self::Multiply => Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Dst,
-                    dst_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                     operation: wgpu::BlendOperation::Add,
                 },
-                alpha: wgpu::BlendComponent::OVER,
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
             }),
         }
     }
@@ -148,6 +168,8 @@ struct PreparedEffectPass {
     program: CompiledShaderProgram,
     constants: BTreeMap<String, Value>,
     aux_textures: Vec<Option<String>>,
+    target: Option<String>,
+    bind: Vec<(usize, String)>,
     visible_prop: vitrail_format::SceneValue<bool>,
     blend: BlendKind,
 }
@@ -268,6 +290,7 @@ struct SceneGpuState {
     scene_fbo: RenderTargetTex,
     ping_a: RenderTargetTex,
     ping_b: RenderTargetTex,
+    named_effect_fbos: HashMap<String, RenderTargetTex>,
     /// Indexed by `(layer_idx, effect_pass_idx)` -> `Option<GpuEffectPass>` (None if pipeline failed validation).
     effect_pipelines: HashMap<(usize, usize), Option<GpuEffectPass>>,
 }
@@ -285,6 +308,7 @@ pub struct SceneWallpaper {
     particles: Vec<PreparedParticleLayer>,
     draw_order: Vec<DrawItem>,
     raw_textures: HashMap<String, TexImage>,
+    effect_fbo_specs: BTreeMap<String, f32>,
     any_shader_uses_pointer: bool,
     any_shader_uses_audio: bool,
     any_particle_uses_pointer: bool,
@@ -1081,6 +1105,7 @@ impl SceneWallpaper {
         let mut layers = Vec::new();
         let mut particles = Vec::new();
         let mut draw_order = Vec::new();
+        let mut effect_fbo_specs: BTreeMap<String, f32> = BTreeMap::new();
         let mut any_shader_uses_pointer = false;
         let mut any_shader_uses_audio = false;
         let mut any_particle_uses_pointer = false;
@@ -1402,6 +1427,15 @@ impl SceneWallpaper {
                         skipped_effects_count += 1;
                         continue;
                     };
+                    for fbo in &eff_doc.fbos {
+                        if !fbo.name.is_empty() {
+                            let scale = fbo.scale.max(1.0);
+                            effect_fbo_specs
+                                .entry(fbo.name.clone())
+                                .and_modify(|s| *s = s.min(scale))
+                                .or_insert(scale);
+                        }
+                    }
 
                     for (pass_i, pass_ref) in eff_doc.passes.iter().enumerate() {
                         let Some(mat_path) = pass_ref.material.as_deref() else {
@@ -1497,6 +1531,12 @@ impl SceneWallpaper {
                                     program,
                                     constants,
                                     aux_textures,
+                                    target: pass_ref.target.clone(),
+                                    bind: pass_ref
+                                        .bind
+                                        .iter()
+                                        .map(|b| (b.index, b.name.clone()))
+                                        .collect(),
                                     visible_prop: eff_ov.visible.clone(),
                                     blend: BlendKind::Opaque,
                                 });
@@ -1526,7 +1566,7 @@ impl SceneWallpaper {
                     alpha_prop: obj.alpha.clone(),
                     color_prop: obj.color.clone(),
                     visible_prop: obj.visible.clone(),
-                    blend: BlendKind::from_we_str(base_pass.blending.as_deref()),
+                    blend: BlendKind::from_we(base_pass.blending.as_deref(), obj.color_blend_mode),
                     effects: prepared_effects,
                     sprite_frames,
                     sprite_time: 0.0,
@@ -1687,6 +1727,7 @@ impl SceneWallpaper {
             particles,
             draw_order,
             raw_textures,
+            effect_fbo_specs,
             any_shader_uses_pointer,
             any_shader_uses_audio,
             any_particle_uses_pointer,
@@ -2131,6 +2172,15 @@ impl SceneWallpaper {
             scaled_fbo_dims(self.ortho_width, self.ortho_height, MAX_EFFECT_FBO_DIM);
         let ping_a = create_render_target(gpu, "vitrail-scene-ping-a", ping_w, ping_h);
         let ping_b = create_render_target(gpu, "vitrail-scene-ping-b", ping_w, ping_h);
+        let mut named_effect_fbos = HashMap::new();
+        for (name, &scale) in &self.effect_fbo_specs {
+            let fw = ((ping_w as f32 / scale.max(1.0)).round() as u32).clamp(1, MAX_EFFECT_FBO_DIM);
+            let fh = ((ping_h as f32 / scale.max(1.0)).round() as u32).clamp(1, MAX_EFFECT_FBO_DIM);
+            named_effect_fbos.insert(
+                name.clone(),
+                create_render_target(gpu, &format!("vitrail-effect-fbo-{name}"), fw, fh),
+            );
+        }
 
         let mut effect_pipelines = HashMap::new();
         for (li, layer) in self.layers.iter().enumerate() {
@@ -2167,6 +2217,7 @@ impl SceneWallpaper {
             scene_fbo,
             ping_a,
             ping_b,
+            named_effect_fbos,
             effect_pipelines,
         });
     }
@@ -2978,11 +3029,21 @@ impl WallpaperInstance for SceneWallpaper {
                     };
                     let layer_cx = origin[0] + px_off + shake_x;
                     let layer_cy = origin[1] + py_off + shake_y;
-                    let layer_w = (layer.size[0] * scale[0]).max(1.0);
-                    let layer_h = (layer.size[1] * scale[1]).max(1.0);
+                    let raw_w = layer.size[0] * scale[0];
+                    let raw_h = layer.size[1] * scale[1];
+                    let layer_w = if raw_w.abs() < 1.0 {
+                        raw_w.signum()
+                    } else {
+                        raw_w
+                    };
+                    let layer_h = if raw_h.abs() < 1.0 {
+                        raw_h.signum()
+                    } else {
+                        raw_h
+                    };
                     let layer_pointer_uv = [
-                        (pointer_world_x - layer_cx) / layer_w + 0.5,
-                        0.5 - (pointer_world_y - layer_cy) / layer_h,
+                        (pointer_world_x - layer_cx) / layer_w.abs().max(1.0) + 0.5,
+                        0.5 - (pointer_world_y - layer_cy) / layer_h.abs().max(1.0),
                     ];
 
                     let base_uv_rect =
@@ -3128,26 +3189,51 @@ impl WallpaperInstance for SceneWallpaper {
                                 continue;
                             };
 
-                            let (src_rt, dst_rt) = if src_is_a {
+                            let (prev_rt, pong_rt) = if src_is_a {
                                 (&state.ping_a, &state.ping_b)
                             } else {
                                 (&state.ping_b, &state.ping_a)
                             };
+                            let (dst_rt, writes_to_named_fbo) = if let Some(tname) = &pass.target
+                                && let Some(named_rt) = state.named_effect_fbos.get(tname)
+                            {
+                                (named_rt, true)
+                            } else {
+                                (pong_rt, false)
+                            };
+
+                            let resolve_bound_rt = |slot: usize| -> Option<&RenderTargetTex> {
+                                if let Some((_, bname)) =
+                                    pass.bind.iter().find(|(idx, _)| *idx == slot)
+                                {
+                                    if bname.eq_ignore_ascii_case("previous") {
+                                        return Some(prev_rt);
+                                    }
+                                    // Guard against read+write hazard on the same named FBO
+                                    if pass.target.as_deref() == Some(bname.as_str()) {
+                                        return Some(prev_rt);
+                                    }
+                                    if let Some(named) = state.named_effect_fbos.get(bname) {
+                                        return Some(named);
+                                    }
+                                    return Some(prev_rt);
+                                }
+                                if slot == 0 { Some(prev_rt) } else { None }
+                            };
 
                             let mut tex_res = [[1.0f32; 4]; 8];
-                            tex_res[0] = [
-                                src_rt.width as f32,
-                                src_rt.height as f32,
-                                src_rt.width as f32,
-                                src_rt.height as f32,
-                            ];
-                            for (slot, maybe_path) in
-                                pass.aux_textures.iter().enumerate().skip(1).take(7)
-                            {
-                                if let Some(p) = maybe_path
+                            for (slot, res) in tex_res.iter_mut().enumerate() {
+                                if let Some(bound_rt) = resolve_bound_rt(slot) {
+                                    *res = [
+                                        bound_rt.width as f32,
+                                        bound_rt.height as f32,
+                                        bound_rt.width as f32,
+                                        bound_rt.height as f32,
+                                    ];
+                                } else if let Some(Some(p)) = pass.aux_textures.get(slot)
                                     && let Some(t) = state.textures.get(p)
                                 {
-                                    tex_res[slot] = [
+                                    *res = [
                                         t.tex_width as f32,
                                         t.tex_height as f32,
                                         t.img_width as f32,
@@ -3180,8 +3266,8 @@ impl WallpaperInstance for SceneWallpaper {
                             }
                             for tb in &pass.program.reflection.textures {
                                 let (tview, tsamp): (&wgpu::TextureView, &wgpu::Sampler) =
-                                    if tb.slot == 0 {
-                                        (&src_rt.view, &state.sampler_linear_clamp)
+                                    if let Some(bound_rt) = resolve_bound_rt(tb.slot as usize) {
+                                        (&bound_rt.view, &state.sampler_linear_clamp)
                                     } else if let Some(aux_path) = pass
                                         .aux_textures
                                         .get(tb.slot as usize)
@@ -3253,7 +3339,9 @@ impl WallpaperInstance for SceneWallpaper {
                                 rp.draw_indexed(0..6, 0, 0..1);
                             }
 
-                            src_is_a = !src_is_a;
+                            if !writes_to_named_fbo {
+                                src_is_a = !src_is_a;
+                            }
                         }
 
                         let out_rt = if src_is_a {
