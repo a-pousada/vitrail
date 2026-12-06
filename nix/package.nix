@@ -39,11 +39,14 @@ let
 
     nativeBuildInputs = with pkgs; [
       pkg-config
+      cmake
       clang
       mold
       patchelf
       rustPlatform.bindgenHook
     ];
+
+    dontUseCmakeConfigure = true;
 
     buildInputs = runtimeLibs;
 
@@ -110,6 +113,7 @@ in
       commonArgs
       // {
         inherit cargoArtifacts;
+        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
       }
     );
 

@@ -103,6 +103,7 @@
                 pkgs.cargo-deny
                 pkgs.cargo-nextest
                 pkgs.pkg-config
+                pkgs.cmake
                 pkgs.clang
                 pkgs.mold
                 pkgs.patchelf
