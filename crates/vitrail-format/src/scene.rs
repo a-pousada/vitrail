@@ -12,6 +12,8 @@ pub struct SceneValue<T> {
     pub value: Option<T>,
     pub user_property: Option<String>,
     pub user_condition: Option<String>,
+    pub script: Option<String>,
+    pub script_properties: BTreeMap<String, Value>,
 }
 
 impl<T> Default for SceneValue<T> {
@@ -20,8 +22,24 @@ impl<T> Default for SceneValue<T> {
             value: None,
             user_property: None,
             user_condition: None,
+            script: None,
+            script_properties: BTreeMap::new(),
         }
     }
+}
+
+fn extract_script_fields(
+    map: &mut serde_json::Map<String, Value>,
+) -> (Option<String>, BTreeMap<String, Value>) {
+    let script = map
+        .remove("script")
+        .and_then(|s| s.as_str().map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    let script_properties = match map.remove("scriptproperties") {
+        Some(Value::Object(props)) => props.into_iter().collect(),
+        _ => BTreeMap::new(),
+    };
+    (script, script_properties)
 }
 
 impl<'de, T> Deserialize<'de> for SceneValue<T>
@@ -52,6 +70,7 @@ where
                     }
                     _ => (None, None),
                 };
+                let (script, script_properties) = extract_script_fields(&mut map);
                 let value = map
                     .remove("value")
                     .and_then(|v| serde_json::from_value::<T>(v).ok());
@@ -59,6 +78,8 @@ where
                     value,
                     user_property,
                     user_condition,
+                    script,
+                    script_properties,
                 })
             }
             other => {
@@ -67,6 +88,8 @@ where
                     value,
                     user_property: None,
                     user_condition: None,
+                    script: None,
+                    script_properties: BTreeMap::new(),
                 })
             }
         }
@@ -193,23 +216,39 @@ where
     };
     match raw {
         Value::Null => Ok(SceneValue::default()),
-        Value::Object(map) => {
-            let user_property = map.get("user").and_then(|u| match u {
-                Value::String(s) => Some(s.clone()),
-                Value::Object(uo) => uo.get("name").and_then(|n| n.as_str()).map(str::to_string),
-                _ => None,
-            });
+        Value::Object(mut map) => {
+            let (user_property, user_condition) = match map.remove("user") {
+                Some(Value::String(s)) => (Some(s), None),
+                Some(Value::Object(mut uo)) => {
+                    let name = uo
+                        .remove("name")
+                        .and_then(|n| n.as_str().map(str::to_string));
+                    let cond = uo.remove("condition").and_then(|c| match c {
+                        Value::String(s) => Some(s),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Bool(b) => Some(if b { "1" } else { "0" }.to_string()),
+                        _ => None,
+                    });
+                    (name, cond)
+                }
+                _ => (None, None),
+            };
+            let (script, script_properties) = extract_script_fields(&mut map);
             let value = map.get("value").and_then(extract_f32);
             Ok(SceneValue {
                 value,
                 user_property,
-                user_condition: None,
+                user_condition,
+                script,
+                script_properties,
             })
         }
         other => Ok(SceneValue {
             value: extract_f32(&other),
             user_property: None,
             user_condition: None,
+            script: None,
+            script_properties: BTreeMap::new(),
         }),
     }
 }
@@ -279,12 +318,46 @@ pub struct LayerEffectOverride {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct ParticleInstanceOverride {
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub rate: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub lifetime: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub alpha: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub count: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub size: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub speed: SceneValue<f32>,
+    pub colorn: SceneValue<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AnimationLayerDef {
+    pub id: Option<i64>,
+    pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default_u32", default)]
+    pub animation: u32,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub rate: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub blend: SceneValue<f32>,
+    pub visible: SceneValue<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct SceneObject {
     pub id: Option<i64>,
+    pub parent: Option<i64>,
     pub name: Option<String>,
     pub image: Option<String>,
     pub particle: Option<String>,
     pub model: Option<String>,
+    pub text: Option<SceneValue<String>>,
     pub sound: Option<Vec<Value>>,
     pub origin: SceneValue<String>,
     pub scale: SceneValue<String>,
@@ -300,6 +373,9 @@ pub struct SceneObject {
     pub visible: SceneValue<bool>,
     pub copybackground: bool,
     pub alignment: Option<String>,
+    pub instanceoverride: Option<ParticleInstanceOverride>,
+    #[serde(default)]
+    pub animationlayers: Vec<AnimationLayerDef>,
     #[serde(default)]
     pub effects: Vec<LayerEffectOverride>,
 }
@@ -320,6 +396,9 @@ pub struct ModelDocument {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub fullscreen: bool,
+    pub solidlayer: bool,
+    pub puppet: Option<String>,
+    pub cropoffset: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -417,6 +496,22 @@ pub fn resolve_shader_constant(
         }
         _ => None,
     }
+}
+
+/// Extracts an embedded SceneScript source + `scriptproperties` from a raw JSON
+/// `constantshadervalues` value object (`{ "value": ..., "script": "...", "scriptproperties": {...} }`).
+pub fn extract_shader_constant_script(raw: &Value) -> Option<(String, BTreeMap<String, Value>)> {
+    let map = raw.as_object()?;
+    let script = map
+        .get("script")
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())?;
+    let props = match map.get("scriptproperties") {
+        Some(Value::Object(p)) => p.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        _ => BTreeMap::new(),
+    };
+    Some((script, props))
 }
 
 pub fn parse_json_lenient<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T, serde_json::Error> {
