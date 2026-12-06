@@ -7,9 +7,39 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+network = [
+    "dep:base64",
+    "dep:image",
+    "dep:oo7",
+    "dep:parking_lot",
+    "dep:prost",
+    "dep:qrcode",
+    "dep:reqwest",
+    "dep:steamroom",
+    "dep:steamroom-client",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:zip",
+]
+
 [dependencies]
 anyhow.workspace = true
+base64 = { workspace = true, optional = true }
+directories.workspace = true
+image = { workspace = true, optional = true }
 keyvalues-parser.workspace = true
+oo7 = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+qrcode = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+steamroom = { workspace = true, optional = true }
+steamroom-client = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 tracing.workspace = true
+zip = { workspace = true, optional = true }

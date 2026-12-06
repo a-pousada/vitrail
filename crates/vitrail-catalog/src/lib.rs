@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
-use vitrail_steam::{DiscoveredWallpaper, WorkshopWallpaperType, discover_local_workshop};
+use vitrail_steam::{
+    DiscoveredWallpaper, WorkshopWallpaperType, discover_local_workshop, parse_workshop_item_dir,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEntry {
@@ -322,6 +324,71 @@ impl Catalog {
         )?;
         Ok(Some(path))
     }
+
+    /// Indexes or refreshes a single downloaded Workshop directory immediately without
+    /// scanning the entire local Steam library, generating its static `320x180` thumbnail.
+    pub fn upsert_workshop_dir(&mut self, item_dir: &Path) -> Result<Option<CatalogEntry>> {
+        let Some(item) = parse_workshop_item_dir(item_dir)? else {
+            return Ok(None);
+        };
+
+        let thumb_static_path = if let Some(preview) = &item.preview_path {
+            match thumbs::generate_static_thumb(preview, &self.thumbs_dir, &item.id) {
+                Ok(p) => Some(p.to_string_lossy().into_owned()),
+                Err(err) => {
+                    warn!(id = %item.id, preview = %preview.display(), %err, "failed to generate static thumbnail");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let tags_json = serde_json::to_string(&item.tags)?;
+        self.conn.execute(
+            "INSERT INTO wallpapers (
+                id, workshop_id, title, description, wallpaper_type,
+                root_dir, entry_path, preview_path, has_animated_preview,
+                thumb_static_path, thumb_hover_path, tags_json, content_rating,
+                file_size_bytes, mtime_secs
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14)
+            ON CONFLICT(id) DO UPDATE SET
+                workshop_id = excluded.workshop_id,
+                title = excluded.title,
+                description = excluded.description,
+                wallpaper_type = excluded.wallpaper_type,
+                root_dir = excluded.root_dir,
+                entry_path = excluded.entry_path,
+                preview_path = excluded.preview_path,
+                has_animated_preview = excluded.has_animated_preview,
+                thumb_static_path = COALESCE(excluded.thumb_static_path, wallpapers.thumb_static_path),
+                thumb_hover_path = NULL,
+                tags_json = excluded.tags_json,
+                content_rating = excluded.content_rating,
+                file_size_bytes = excluded.file_size_bytes,
+                mtime_secs = excluded.mtime_secs",
+            params![
+                item.id,
+                item.workshop_id,
+                item.title,
+                item.description,
+                item.wallpaper_type.as_str(),
+                item.root_dir.to_string_lossy().as_ref(),
+                item.entry_path.to_string_lossy().as_ref(),
+                item.preview_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                i32::from(item.has_animated_preview),
+                thumb_static_path,
+                tags_json,
+                item.content_rating,
+                item.file_size_bytes as i64,
+                item.mtime_secs,
+            ],
+        )?;
+
+        self.get_by_id_or_workshop(&item.id)
+    }
 }
 
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogEntry> {
@@ -414,6 +481,41 @@ mod tests {
         let s2 = cat.sync_discovered(&items[..1]).unwrap();
         assert_eq!(s2.removed, 1);
         assert!(cat.get_by_id_or_workshop("1002").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upsert_workshop_dir_indexes_single_item_with_static_thumb() {
+        let tmp = std::env::temp_dir().join(format!("vitrail-upsert-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db = tmp.join("catalog.db");
+        let thumbs = tmp.join("thumbs");
+        let item_dir = tmp.join("workshop/431960/888123");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        std::fs::write(
+            item_dir.join("project.json"),
+            r#"{"title":"Downloaded Scene","file":"scene.json","preview":"preview.png","type":"scene","tags":["Anime"]}"#,
+        )
+        .unwrap();
+        std::fs::write(item_dir.join("scene.json"), b"{}").unwrap();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([40, 180, 240]));
+        img.save(item_dir.join("preview.png")).unwrap();
+
+        let mut cat = Catalog::open(db, thumbs).expect("open catalog");
+        let entry = cat
+            .upsert_workshop_dir(&item_dir)
+            .expect("upsert")
+            .expect("entry returned");
+        assert_eq!(entry.workshop_id.as_deref(), Some("888123"));
+        assert_eq!(entry.title, "Downloaded Scene");
+        assert_eq!(entry.wallpaper_type, WorkshopWallpaperType::Scene);
+        assert!(
+            entry
+                .thumb_static_path
+                .as_deref()
+                .is_some_and(|p| p.is_file())
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

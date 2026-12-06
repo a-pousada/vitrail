@@ -1,10 +1,30 @@
 use anyhow::{Context, Result};
+use directories::ProjectDirs;
 use keyvalues_parser::Vdf;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
 pub const WALLPAPER_ENGINE_APP_ID: &str = "431960";
+pub const WALLPAPER_ENGINE_APP_ID_U32: u32 = 431960;
+
+/// Returns Vitrail's managed Workshop directory (`~/.local/share/vitrail/workshop/content/431960`)
+/// used for native downloads so Vitrail never mutates Steam's `appworkshop_431960.acf` and works
+/// on standalone Linux setups without the proprietary Steam client installed.
+pub fn default_managed_workshop_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("org", "vitrail", "vitrail") {
+        return dirs
+            .data_dir()
+            .join("workshop/content")
+            .join(WALLPAPER_ENGINE_APP_ID);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local/share/vitrail/workshop/content")
+            .join(WALLPAPER_ENGINE_APP_ID);
+    }
+    PathBuf::from("/tmp/vitrail/workshop/content").join(WALLPAPER_ENGINE_APP_ID)
+}
 
 /// Parses the contents of a Steam `libraryfolders.vdf` file and returns every declared
 /// library root path.
@@ -103,6 +123,15 @@ pub fn discover_workshop_roots(extra_steam_roots: &[PathBuf]) -> Vec<PathBuf> {
         // Also support passing a workshop/content/431960 directory directly in extra_steam_roots.
         if is_direct_workshop_dir(&lib) {
             workshop_dirs.insert(lib);
+        }
+    }
+
+    let managed = default_managed_workshop_dir();
+    if managed.is_dir() {
+        if let Ok(canon_managed) = std::fs::canonicalize(&managed) {
+            workshop_dirs.insert(canon_managed);
+        } else {
+            workshop_dirs.insert(managed);
         }
     }
 
