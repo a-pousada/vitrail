@@ -1,0 +1,571 @@
+mod compat;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use vitrail_catalog::{Catalog, CatalogFilter, CatalogSort, default_catalog_paths};
+use vitrail_proto::{
+    OutputAssignment, OutputTarget, ProceduralPreset, Request, Response, VideoFitMode,
+    WallpaperSpec, default_socket_path, parse_hex_rgb, send_request,
+};
+use vitrail_steam::WorkshopWallpaperType;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vitrailctl",
+    about = "CLI controller for the Vitrail wallpaper daemon"
+)]
+struct Cli {
+    /// Override the daemon Unix socket path.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Check daemon liveness.
+    Ping,
+    /// Print active monitors, power policies, video backend, and shader settings.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure procedural or video wallpaper parameters for one or all outputs.
+    Set {
+        #[arg(long, default_value = "all")]
+        output: String,
+        /// Switch to a video wallpaper file (.mp4/.webm/.mkv).
+        #[arg(long)]
+        video: Option<PathBuf>,
+        /// Switch to a 2D Scene wallpaper directory or `scene.pkg`.
+        #[arg(long)]
+        scene: Option<PathBuf>,
+        #[arg(long)]
+        fit: Option<VideoFitMode>,
+        #[arg(long)]
+        muted: Option<bool>,
+        #[arg(long)]
+        volume: Option<f32>,
+        #[arg(long)]
+        preset: Option<ProceduralPreset>,
+        #[arg(long)]
+        speed: Option<f32>,
+        #[arg(long)]
+        parallax: Option<bool>,
+        #[arg(long)]
+        intensity: Option<f32>,
+        #[arg(long)]
+        render_scale: Option<f32>,
+        #[arg(long)]
+        fps_limit: Option<u16>,
+        #[arg(long)]
+        primary_hex: Option<String>,
+        #[arg(long)]
+        accent_hex: Option<String>,
+    },
+    /// Manage the local Steam Workshop (431960) SQLite catalog and thumbnail cache.
+    Library {
+        /// Override catalog SQLite database path.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Override cached thumbnail directory path.
+        #[arg(long)]
+        thumbs_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: LibraryCommand,
+    },
+    /// Apply a Steam Workshop ID (e.g. `1089054497`) or local video file directly to a monitor.
+    Apply {
+        /// Workshop ID (e.g. `1089054497`), catalog ID (`steam:1089054497`), or direct video path.
+        item: String,
+        #[arg(long, default_value = "all")]
+        output: String,
+        #[arg(long, default_value = "cover")]
+        fit: VideoFitMode,
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        #[arg(long, default_value_t = true)]
+        muted: bool,
+        #[arg(long, default_value_t = 0.7)]
+        volume: f32,
+        #[arg(long)]
+        render_scale: Option<f32>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        thumbs_dir: Option<PathBuf>,
+    },
+    /// Run offline clean-room compatibility scorecard across local Workshop 431960 scenes.
+    CompatScan {
+        /// Optional specific scene directory or parent directory of scenes.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update Hyprland / power-saving pause rules.
+    Rules {
+        #[arg(long)]
+        pause_fullscreen: Option<bool>,
+        #[arg(long)]
+        pause_maximize: Option<bool>,
+        #[arg(long)]
+        throttle_occupied_fps: Option<u16>,
+        #[arg(long)]
+        hyprland_parallax: Option<bool>,
+    },
+    /// Force-pause all outputs.
+    Pause,
+    /// Resume automatic compositor-driven scheduling.
+    Resume,
+    /// Reload active.toml from disk.
+    Reload,
+    /// Ask vitraild to shut down cleanly.
+    Shutdown,
+}
+
+#[derive(Debug, Subcommand)]
+enum LibraryCommand {
+    /// Scan local Steam libraryfolders.vdf (AppID 431960) and update SQLite + static thumbnails.
+    Scan {
+        /// Optional additional Steam root or Workshop 431960 paths.
+        #[arg(long)]
+        extra_root: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List indexed wallpapers from the local SQLite catalog.
+    List {
+        /// Filter by type: all, video, scene, web, application.
+        #[arg(long, default_value = "all")]
+        r#type: String,
+        #[arg(long, default_value = "")]
+        search: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn open_catalog(db: Option<PathBuf>, thumbs_dir: Option<PathBuf>) -> Result<Catalog> {
+    let (def_db, def_thumbs) = default_catalog_paths();
+    Catalog::open(db.unwrap_or(def_db), thumbs_dir.unwrap_or(def_thumbs))
+}
+
+fn parse_type_filter(raw: &str) -> Result<Option<WorkshopWallpaperType>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => Ok(None),
+        "video" => Ok(Some(WorkshopWallpaperType::Video)),
+        "scene" => Ok(Some(WorkshopWallpaperType::Scene)),
+        "web" => Ok(Some(WorkshopWallpaperType::Web)),
+        "application" | "app" => Ok(Some(WorkshopWallpaperType::Application)),
+        other => bail!("unknown library type filter '{other}' (expected: all, video, scene, web)"),
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let socket = cli.socket.unwrap_or_else(default_socket_path);
+
+    match cli.command {
+        Command::Ping => match send_request(&socket, &Request::Ping)? {
+            Response::Pong => println!("Pong"),
+            other => bail!("unexpected response: {other:?}"),
+        },
+        Command::Status { json } => match send_request(&socket, &Request::GetStatus)? {
+            Response::Status(status) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "vitraild (pid={}) | compositor={} | locked={} | suspending={}",
+                        status.pid,
+                        status.compositor,
+                        status.session_locked,
+                        status.system_suspending
+                    );
+                    println!(
+                        "rules: fullscreen_pause={} maximize_pause={} throttle_occupied={}fps hypr_parallax={}",
+                        status.rules.pause_on_fullscreen,
+                        status.rules.pause_on_maximize,
+                        status.rules.throttle_occupied_fps,
+                        status.rules.hyprland_background_parallax
+                    );
+                    for out in &status.outputs {
+                        let extra = match &out.video_backend {
+                            Some(dec) => format!(" | video={dec}/{}", out.presentation_path),
+                            None => format!(" | path={}", out.presentation_path),
+                        };
+                        println!(
+                            "  - {} ({}) | logical={}x{} physical={}x{} scale={:.2}x @{:.1}Hz | {} | {:.1} FPS | cursor={}{}",
+                            out.name,
+                            out.description,
+                            out.logical_size[0],
+                            out.logical_size[1],
+                            out.physical_size[0],
+                            out.physical_size[1],
+                            out.scale_factor,
+                            out.refresh_hz,
+                            out.policy.label(),
+                            out.estimated_fps,
+                            out.cursor_tracking_mode.label(),
+                            extra
+                        );
+                    }
+                }
+            }
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected response: {other:?}"),
+        },
+        Command::Set {
+            output,
+            video,
+            scene,
+            fit,
+            muted,
+            volume,
+            preset,
+            speed,
+            parallax,
+            intensity,
+            render_scale,
+            fps_limit,
+            primary_hex,
+            accent_hex,
+        } => {
+            let status = match send_request(&socket, &Request::GetStatus)? {
+                Response::Status(s) => s,
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            };
+
+            let target = if output.eq_ignore_ascii_case("all") {
+                OutputTarget::All
+            } else {
+                OutputTarget::Output(output.clone())
+            };
+
+            let mut assignment = match &target {
+                OutputTarget::Output(name) => status
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == *name)
+                    .map(|o| o.assignment.clone())
+                    .unwrap_or_default(),
+                OutputTarget::All => status
+                    .outputs
+                    .first()
+                    .map(|o| o.assignment.clone())
+                    .unwrap_or_default(),
+            };
+
+            if let Some(scale) = render_scale {
+                assignment.render_scale = scale;
+            }
+            if let Some(cap) = fps_limit {
+                assignment.fps_limit = cap;
+            }
+
+            if let Some(scene_path) = scene {
+                let abs = std::fs::canonicalize(&scene_path).unwrap_or(scene_path);
+                if !abs.exists() {
+                    bail!("scene path does not exist: {}", abs.display());
+                }
+                assignment.wallpaper = WallpaperSpec::Scene {
+                    path: abs,
+                    properties: BTreeMap::new(),
+                };
+            } else if let Some(video_path) = video {
+                let abs = std::fs::canonicalize(&video_path).unwrap_or(video_path);
+                if !abs.is_file() {
+                    bail!("video file does not exist: {}", abs.display());
+                }
+                assignment.wallpaper = WallpaperSpec::Video {
+                    path: abs,
+                    fit: fit.unwrap_or_default(),
+                    speed: speed.unwrap_or(1.0),
+                    muted: muted.unwrap_or(true),
+                    volume: volume.unwrap_or(0.7),
+                };
+            } else if preset.is_some()
+                && !matches!(assignment.wallpaper, WallpaperSpec::Procedural { .. })
+            {
+                assignment.wallpaper = WallpaperSpec::default();
+            }
+
+            match &mut assignment.wallpaper {
+                WallpaperSpec::Procedural {
+                    preset: cur_preset,
+                    speed: cur_speed,
+                    parallax: cur_parallax,
+                    intensity: cur_intensity,
+                    primary_color,
+                    accent_color,
+                } => {
+                    if let Some(p) = preset {
+                        *cur_preset = p;
+                    }
+                    if let Some(s) = speed {
+                        *cur_speed = s;
+                    }
+                    if let Some(px) = parallax {
+                        *cur_parallax = px;
+                    }
+                    if let Some(i) = intensity {
+                        *cur_intensity = i;
+                    }
+                    if let Some(hex) = primary_hex {
+                        *primary_color = parse_hex_rgb(&hex).map_err(anyhow::Error::msg)?;
+                    }
+                    if let Some(hex) = accent_hex {
+                        *accent_color = parse_hex_rgb(&hex).map_err(anyhow::Error::msg)?;
+                    }
+                }
+                WallpaperSpec::Video {
+                    fit: cur_fit,
+                    speed: cur_speed,
+                    muted: cur_muted,
+                    volume: cur_volume,
+                    ..
+                } => {
+                    if let Some(f) = fit {
+                        *cur_fit = f;
+                    }
+                    if let Some(s) = speed {
+                        *cur_speed = s;
+                    }
+                    if let Some(m) = muted {
+                        *cur_muted = m;
+                    }
+                    if let Some(v) = volume {
+                        *cur_volume = v;
+                    }
+                }
+                WallpaperSpec::Scene { .. } => {}
+            }
+
+            match send_request(&socket, &Request::SetOutput { target, assignment })? {
+                Response::Ack => println!("Updated wallpaper configuration"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::Library {
+            db,
+            thumbs_dir,
+            action,
+        } => {
+            let mut catalog = open_catalog(db, thumbs_dir)?;
+            match action {
+                LibraryCommand::Scan { extra_root, json } => {
+                    let summary = catalog.sync_from_steam(&extra_root)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&summary)?);
+                    } else {
+                        println!(
+                            "Steam Workshop 431960 scan complete: {} items ({} video, {} scene, {} web, {} other) | {} upserted, {} removed, {} thumbnails generated",
+                            summary.total_discovered,
+                            summary.videos,
+                            summary.scenes,
+                            summary.webs,
+                            summary.other,
+                            summary.upserted,
+                            summary.removed,
+                            summary.thumbs_generated
+                        );
+                    }
+                }
+                LibraryCommand::List {
+                    r#type,
+                    search,
+                    json,
+                } => {
+                    let filter = CatalogFilter {
+                        search,
+                        wallpaper_type: parse_type_filter(&r#type)?,
+                        sort: CatalogSort::TitleAsc,
+                    };
+                    let entries = catalog.query(&filter)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else {
+                        println!("Found {} indexed wallpapers:", entries.len());
+                        for e in &entries {
+                            let mb = e.file_size_bytes as f64 / (1024.0 * 1024.0);
+                            println!(
+                                "  [{}] {:<6} {:>6.1} MB | {} ({})",
+                                e.workshop_id.as_deref().unwrap_or(&e.id),
+                                e.wallpaper_type.as_str(),
+                                mb,
+                                e.title,
+                                e.entry_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Command::Apply {
+            item,
+            output,
+            fit,
+            speed,
+            muted,
+            volume,
+            render_scale,
+            db,
+            thumbs_dir,
+        } => {
+            let direct_path = PathBuf::from(&item);
+            let wallpaper = if direct_path.is_dir()
+                || direct_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pkg"))
+                    .unwrap_or(false)
+            {
+                let abs = std::fs::canonicalize(&direct_path).unwrap_or(direct_path);
+                WallpaperSpec::Scene {
+                    path: abs,
+                    properties: BTreeMap::new(),
+                }
+            } else if direct_path.is_file() {
+                let abs = std::fs::canonicalize(&direct_path).unwrap_or(direct_path);
+                WallpaperSpec::Video {
+                    path: abs,
+                    fit,
+                    speed,
+                    muted,
+                    volume,
+                }
+            } else {
+                let mut catalog = open_catalog(db, thumbs_dir)?;
+                let entry = match catalog.get_by_id_or_workshop(&item)? {
+                    Some(e) => e,
+                    None => {
+                        let _ = catalog.sync_from_steam(&[])?;
+                        catalog.get_by_id_or_workshop(&item)?.ok_or_else(|| {
+                            anyhow::anyhow!("wallpaper '{item}' not found in local Steam catalog")
+                        })?
+                    }
+                };
+                match entry.wallpaper_type {
+                    WorkshopWallpaperType::Video => {
+                        if !entry.entry_path.is_file() {
+                            bail!("video entry file missing: {}", entry.entry_path.display());
+                        }
+                        WallpaperSpec::Video {
+                            path: entry.entry_path,
+                            fit,
+                            speed,
+                            muted,
+                            volume,
+                        }
+                    }
+                    WorkshopWallpaperType::Scene => WallpaperSpec::Scene {
+                        path: entry.root_dir,
+                        properties: BTreeMap::new(),
+                    },
+                    other => bail!(
+                        "wallpaper '{}' ({}) is type '{}' (Web wallpapers land in Milestone 6)",
+                        entry.title,
+                        entry.id,
+                        other
+                    ),
+                }
+            };
+
+            let target = if output.eq_ignore_ascii_case("all") {
+                OutputTarget::All
+            } else {
+                OutputTarget::Output(output)
+            };
+
+            let label = match &wallpaper {
+                WallpaperSpec::Video { path, .. } => format!("video wallpaper: {}", path.display()),
+                WallpaperSpec::Scene { path, .. } => {
+                    format!("2D scene wallpaper: {}", path.display())
+                }
+                WallpaperSpec::Procedural { preset, .. } => format!("procedural preset: {preset}"),
+            };
+
+            let assignment = OutputAssignment {
+                wallpaper,
+                render_scale: render_scale.unwrap_or(1.0),
+                fps_limit: 0,
+            };
+
+            match send_request(&socket, &Request::SetOutput { target, assignment })? {
+                Response::Ack => println!("Applied {label}"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::CompatScan { dir, json } => {
+            let report = compat::run_compat_scan(dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                compat::print_compat_report(&report);
+            }
+        }
+        Command::Rules {
+            pause_fullscreen,
+            pause_maximize,
+            throttle_occupied_fps,
+            hyprland_parallax,
+        } => {
+            let mut rules = match send_request(&socket, &Request::GetStatus)? {
+                Response::Status(s) => s.rules,
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            };
+            if let Some(v) = pause_fullscreen {
+                rules.pause_on_fullscreen = v;
+            }
+            if let Some(v) = pause_maximize {
+                rules.pause_on_maximize = v;
+            }
+            if let Some(v) = throttle_occupied_fps {
+                rules.throttle_occupied_fps = v;
+            }
+            if let Some(v) = hyprland_parallax {
+                rules.hyprland_background_parallax = v;
+            }
+            match send_request(&socket, &Request::SetRules { rules })? {
+                Response::Ack => println!("Updated power and compositor rules"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::Pause => {
+            match send_request(&socket, &Request::SetGlobalOverride { paused: Some(true) })? {
+                Response::Ack => println!("Paused all outputs"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::Resume => {
+            match send_request(&socket, &Request::SetGlobalOverride { paused: None })? {
+                Response::Ack => println!("Resumed automatic scheduling"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::Reload => match send_request(&socket, &Request::ReloadConfig)? {
+            Response::Ack => println!("Reloaded config"),
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected response: {other:?}"),
+        },
+        Command::Shutdown => match send_request(&socket, &Request::Shutdown)? {
+            Response::Ack => println!("Daemon shutting down"),
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected response: {other:?}"),
+        },
+    }
+
+    Ok(())
+}

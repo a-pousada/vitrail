@@ -1,0 +1,26 @@
+[package]
+name = "vitrail-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vitraild"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+clap.workspace = true
+smithay-client-toolkit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vitrail-platform.workspace = true
+vitrail-proto.workspace = true
+vitrail-render.workspace = true
+wayland-client.workspace = true
+wgpu.workspace = true

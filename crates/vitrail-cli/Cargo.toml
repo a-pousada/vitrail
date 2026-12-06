@@ -1,0 +1,24 @@
+[package]
+name = "vitrail-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vitrailctl"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vitrail-catalog.workspace = true
+vitrail-format.workspace = true
+vitrail-proto.workspace = true
+vitrail-shader.workspace = true
+vitrail-steam.workspace = true
