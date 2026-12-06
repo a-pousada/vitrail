@@ -397,14 +397,17 @@ pub struct SceneObject {
     pub pointsize: SceneValue<f32>,
     pub horizontalalign: Option<String>,
     pub verticalalign: Option<String>,
-    pub padding: f32,
-    pub opaquebackground: bool,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub padding: SceneValue<f32>,
+    pub opaquebackground: SceneValue<bool>,
     pub backgroundcolor: SceneValue<String>,
-    pub limitwidth: bool,
-    pub maxwidth: f32,
-    pub limitrows: bool,
-    pub maxrows: u32,
-    pub ellipsis: bool,
+    pub limitwidth: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub maxwidth: SceneValue<f32>,
+    pub limitrows: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub maxrows: SceneValue<f32>,
+    pub ellipsis: SceneValue<bool>,
     pub dropshadow: Option<Value>,
     pub sound: Option<Vec<Value>>,
     #[serde(default)]
@@ -705,11 +708,11 @@ mod tests {
                     "pointsize": 48,
                     "horizontalalign": "center",
                     "verticalalign": "center",
-                    "padding": 8.0,
+                    "padding": "8.0",
                     "opaquebackground": true,
                     "backgroundcolor": "0.1 0.2 0.3",
                     "limitwidth": true,
-                    "maxwidth": 400.0,
+                    "maxwidth": { "value": 400.0 },
                     "limitrows": true,
                     "maxrows": 2,
                     "ellipsis": true,
@@ -728,7 +731,9 @@ mod tests {
         assert_eq!(clock.font.as_deref(), Some("systemfont_Arial"));
         assert!((clock.pointsize.resolve(16.0, &BTreeMap::new()) - 48.0).abs() < 1e-4);
         assert_eq!(clock.horizontalalign.as_deref(), Some("center"));
-        assert!(clock.opaquebackground);
+        assert!(clock.opaquebackground.resolve(false, &BTreeMap::new()));
+        assert!((clock.padding.resolve(0.0, &BTreeMap::new()) - 8.0).abs() < 1e-4);
+        assert!((clock.maxwidth.resolve(0.0, &BTreeMap::new()) - 400.0).abs() < 1e-4);
         let ds = clock.parsed_dropshadow().expect("dropshadow object");
         assert!(ds.enabled);
         assert!((ds.distance.resolve(0.0, &BTreeMap::new()) - 3.0).abs() < 1e-4);

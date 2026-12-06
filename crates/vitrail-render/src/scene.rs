@@ -1850,15 +1850,21 @@ impl SceneWallpaper {
                             distance: ds.distance.resolve(2.0, properties),
                             direction_deg: ds.direction.resolve(45.0, properties),
                         });
+                let padding = obj.padding.resolve(0.0, properties);
+                let limit_width = obj.limitwidth.resolve(false, properties);
+                let max_width_val = obj.maxwidth.resolve(0.0, properties);
+                let limit_rows = obj.limitrows.resolve(false, properties);
+                let max_rows_val = obj.maxrows.resolve(0.0, properties).max(0.0).round() as u32;
+                let opaque_background = obj.opaquebackground.resolve(false, properties);
                 let style = TextLayerStyle {
                     font: obj.font.clone(),
                     pointsize,
                     horizontal_align: TextHAlign::from_str_opt(obj.horizontalalign.as_deref()),
                     vertical_align: TextVAlign::from_str_opt(obj.verticalalign.as_deref()),
-                    padding: obj.padding,
-                    max_width: (obj.limitwidth && obj.maxwidth > 1.0).then_some(obj.maxwidth),
-                    max_rows: (obj.limitrows && obj.maxrows > 0).then_some(obj.maxrows),
-                    opaque_background: obj.opaquebackground,
+                    padding,
+                    max_width: (limit_width && max_width_val > 1.0).then_some(max_width_val),
+                    max_rows: (limit_rows && max_rows_val > 0).then_some(max_rows_val),
+                    opaque_background,
                     background_color: bg_color,
                     drop_shadow,
                 };
