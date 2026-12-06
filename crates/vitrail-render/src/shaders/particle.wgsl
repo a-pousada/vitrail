@@ -41,3 +41,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     return col;
 }
+
+@fragment
+fn fs_premul(in: VertexOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(t_sprite, s_sprite, in.uv);
+    let col = texel * in.color * u_part.color_tint;
+    if (col.a < 0.001) {
+        discard;
+    }
+    return vec4<f32>(col.rgb * col.a, col.a);
+}

@@ -32,6 +32,13 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(texel.rgb * quad_u.color_alpha.rgb, texel.a * quad_u.color_alpha.a);
 }
 
+@fragment
+fn fs_quad_premul(in: QuadVertexOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(quad_tex, quad_samp, in.uv);
+    let a = texel.a * quad_u.color_alpha.a;
+    return vec4<f32>(texel.rgb * quad_u.color_alpha.rgb * a, a);
+}
+
 struct PresentUniforms {
     surface_size: vec2<f32>,
     scene_size: vec2<f32>,

@@ -91,6 +91,7 @@ enum BlendKind {
     Translucent,
     Additive,
     Screen,
+    Lighten,
     Multiply,
     Opaque,
 }
@@ -98,10 +99,11 @@ enum BlendKind {
 impl BlendKind {
     fn from_we(blending: Option<&str>, color_blend_mode: i32) -> Self {
         // Wallpaper Engine `colorBlendMode` overrides the base material `"translucent"` mode
-        // (verified from `common_blending.h`: 31 = A + B*opacity, 9 = Add, 7 = Screen, 2 = Multiply).
+        // (from `common_blending.h`: 6/10 = Lighten/Max, 7/8 = Screen/Dodge, 9/31/32 = Add, 2 = Multiply).
         match color_blend_mode {
             9 | 31 | 32 => return Self::Additive,
-            6 | 7 | 8 | 10 => return Self::Screen,
+            6 | 10 => return Self::Lighten,
+            7 | 8 => return Self::Screen,
             1 | 2 | 3 | 5 => return Self::Multiply,
             _ => {}
         }
@@ -112,19 +114,24 @@ impl BlendKind {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("additive") | Some("add") => Self::Additive,
             Some("screen") => Self::Screen,
+            Some("lighten") => Self::Lighten,
             Some("multiply") => Self::Multiply,
             Some("opaque") | Some("none") => Self::Opaque,
             _ => Self::Translucent,
         }
     }
 
+    /// Hardware blend state expecting **premultiplied** RGB (`vec4(rgb * a, a)`) for all
+    /// non-Opaque modes so `Screen` (`P + dst*(1-P)`), `Lighten` (`max(P, dst)`), `Multiply`
+    /// (`P*dst + dst*(1-a)`), `Additive` (`P + dst`), and `Translucent` (`P + dst*(1-a)`)
+    /// are exact across every alpha value without dark fringes on soft/low-alpha pixels.
     fn to_wgpu(self) -> Option<wgpu::BlendState> {
         match self {
             Self::Opaque => None,
-            Self::Translucent => Some(wgpu::BlendState::ALPHA_BLENDING),
+            Self::Translucent => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             Self::Additive => Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::One,
                     operation: wgpu::BlendOperation::Add,
                 },
@@ -136,9 +143,21 @@ impl BlendKind {
             }),
             Self::Screen => Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::OneMinusSrc,
                     operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            Self::Lighten => Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
                 },
                 alpha: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Zero,
@@ -995,7 +1014,11 @@ fn create_quad_pipeline(
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_quad"),
+                entry_point: Some(if matches!(blend, BlendKind::Opaque) {
+                    "fs_quad"
+                } else {
+                    "fs_quad_premul"
+                }),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: blend.to_wgpu(),
@@ -1040,7 +1063,11 @@ fn create_particle_pipeline(
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if matches!(blend, BlendKind::Opaque) {
+                    "fs_main"
+                } else {
+                    "fs_premul"
+                }),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: blend.to_wgpu(),
@@ -2011,6 +2038,7 @@ impl SceneWallpaper {
             BlendKind::Translucent,
             BlendKind::Additive,
             BlendKind::Screen,
+            BlendKind::Lighten,
             BlendKind::Multiply,
             BlendKind::Opaque,
         ] {
@@ -2228,6 +2256,7 @@ impl SceneWallpaper {
             BlendKind::Translucent,
             BlendKind::Additive,
             BlendKind::Screen,
+            BlendKind::Lighten,
             BlendKind::Multiply,
             BlendKind::Opaque,
         ] {

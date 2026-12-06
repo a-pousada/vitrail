@@ -386,25 +386,33 @@ pub fn rewrite_pair_to_glsl450(
             header.push_str(&format!("#ifndef {k}\n#define {k} {v}\n#endif\n"));
         }
 
-        let mut array_shadows: Vec<(String, &'static str, usize)> = Vec::new();
+        let mut array_shadows: Vec<(String, UniformGlslType, usize)> = Vec::new();
         if !fields.is_empty() {
             header.push_str("layout(std140, set = 0, binding = 0) uniform VitrailUniforms {\n");
             for f in &fields {
                 if let Some(cnt) = f.array_len {
+                    // WGSL uniform address space requires 16-byte array element stride;
+                    // pack scalar/vec2/vec3 arrays into 16-byte vector slots matching std140.
+                    let ubo_ty = match f.ty {
+                        UniformGlslType::Float | UniformGlslType::Vec2 | UniformGlslType::Vec3 => {
+                            "vec4"
+                        }
+                        UniformGlslType::Int => "ivec4",
+                        UniformGlslType::Bool => "uvec4",
+                        _ => f.ty.glsl_name(),
+                    };
                     header.push_str(&format!(
                         "    {} _vitrail_ubo_{}[{}];\n",
-                        f.ty.glsl_name(),
-                        f.name,
-                        cnt
+                        ubo_ty, f.name, cnt
                     ));
-                    array_shadows.push((f.name.clone(), f.ty.glsl_name(), cnt));
+                    array_shadows.push((f.name.clone(), f.ty, cnt));
                 } else {
                     header.push_str(&format!("    {} {};\n", f.ty.glsl_name(), f.name));
                 }
             }
             header.push_str("};\n");
             for (name, ty, cnt) in &array_shadows {
-                header.push_str(&format!("{ty} {name}[{cnt}];\n"));
+                header.push_str(&format!("{} {name}[{cnt}];\n", ty.glsl_name()));
             }
         }
 
@@ -498,9 +506,18 @@ pub fn rewrite_pair_to_glsl450(
 
         let mut rewritten_body = rewrite_body_tokens(&body_lines.join("\n"), is_frag);
         let mut prologue = String::new();
-        for (name, _, cnt) in &array_shadows {
+        for (name, ty, cnt) in &array_shadows {
+            let rhs = match ty {
+                UniformGlslType::Float | UniformGlslType::Int => {
+                    format!("_vitrail_ubo_{name}[_vi].x")
+                }
+                UniformGlslType::Bool => format!("(_vitrail_ubo_{name}[_vi].x != 0u)"),
+                UniformGlslType::Vec2 => format!("_vitrail_ubo_{name}[_vi].xy"),
+                UniformGlslType::Vec3 => format!("_vitrail_ubo_{name}[_vi].xyz"),
+                _ => format!("_vitrail_ubo_{name}[_vi]"),
+            };
             prologue.push_str(&format!(
-                "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = _vitrail_ubo_{name}[_vi]; }}\n"
+                "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = {rhs}; }}\n"
             ));
         }
         for (name, src_ty, dst_ty) in &frag_varying_copies {
