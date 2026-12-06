@@ -297,9 +297,6 @@ struct SceneGpuState {
     quad_ib: wgpu::Buffer,
     quad_bgl: wgpu::BindGroupLayout,
     quad_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
-    /// Straight-alpha blending pipeline used when seeding multi-part puppet meshes into `ping_a`
-    /// so overlapping transparent sub-mesh margins do not overwrite underlying puppet parts.
-    puppet_seed_pipeline: wgpu::RenderPipeline,
     quad_uniform_buf: wgpu::Buffer,
     particle_u_bgl: wgpu::BindGroupLayout,
     particle_t_bgl: wgpu::BindGroupLayout,
@@ -2065,33 +2062,6 @@ impl SceneWallpaper {
                 create_quad_pipeline(gpu, &shader, &quad_layout, blend),
             );
         }
-        let puppet_seed_pipeline =
-            gpu.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("vitrail-scene-puppet-seed"),
-                    layout: Some(&quad_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_quad"),
-                        buffers: &[Some(SceneVertex::LAYOUT)],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_quad"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: wgpu::TextureFormat::Rgba8Unorm,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
 
         let quad_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vitrail-scene-quad-ubo"),
@@ -2393,7 +2363,6 @@ impl SceneWallpaper {
             quad_ib,
             quad_bgl,
             quad_pipelines,
-            puppet_seed_pipeline,
             quad_uniform_buf,
             particle_u_bgl,
             particle_t_bgl,
@@ -3300,7 +3269,6 @@ impl WallpaperInstance for SceneWallpaper {
                     }
 
                     let puppet_buf = state.puppet_buffers.get(&li);
-                    let mut drew_puppet_into_ping = false;
 
                     let (final_view, final_uv_rect, final_sampler, final_tex_format): (
                         &wgpu::TextureView,
@@ -3399,23 +3367,14 @@ impl WallpaperInstance for SceneWallpaper {
                                 timestamp_writes: None,
                                 multiview_mask: None,
                             });
-                            if let Some(pb) = puppet_buf {
-                                drew_puppet_into_ping = true;
-                                rp.set_pipeline(&state.puppet_seed_pipeline);
-                                rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
-                                rp.set_vertex_buffer(0, pb.vb.slice(..));
-                                rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
-                                rp.draw_indexed(0..pb.index_count, 0, 0..1);
-                            } else {
-                                rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
-                                rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
-                                rp.set_vertex_buffer(0, state.quad_vb.slice(..));
-                                rp.set_index_buffer(
-                                    state.quad_ib.slice(..),
-                                    wgpu::IndexFormat::Uint16,
-                                );
-                                rp.draw_indexed(0..6, 0, 0..1);
-                            }
+                            // Always seed `ping_a` in base texture UV space so every effect mask
+                            // (iris, shake, waterwaves, pulse, etc.) aligns pixel-for-pixel with
+                            // `base_tex`; skinned puppet geometry is applied during final composite.
+                            rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
+                            rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
+                            rp.set_vertex_buffer(0, state.quad_vb.slice(..));
+                            rp.set_index_buffer(state.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+                            rp.draw_indexed(0..6, 0, 0..1);
                         }
 
                         let mut src_is_a = true;
@@ -3682,9 +3641,7 @@ impl WallpaperInstance for SceneWallpaper {
                             .unwrap_or(&state.quad_pipelines[&BlendKind::Translucent]);
                         rp.set_pipeline(pipe);
                         rp.set_bind_group(0, &bg, &[quad_offset as u32]);
-                        if let Some(pb) = puppet_buf
-                            && !drew_puppet_into_ping
-                        {
+                        if let Some(pb) = puppet_buf {
                             rp.set_vertex_buffer(0, pb.vb.slice(..));
                             rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
                             rp.draw_indexed(0..pb.index_count, 0, 0..1);
