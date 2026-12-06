@@ -284,10 +284,15 @@ impl TexImage {
                 let Ok(frame_time) = r.read_f32() else { break };
                 let Ok(x) = r.read_f32() else { break };
                 let Ok(y) = r.read_f32() else { break };
-                let Ok(width) = r.read_f32() else { break };
-                let Ok(height) = r.read_f32() else { break };
-                let Ok(_unk_x) = r.read_f32() else { break };
-                let Ok(_unk_y) = r.read_f32() else { break };
+                // TEXS stores 2D basis vectors: x_axis = (wx, wy), y_axis = (hx, hy).
+                // For upright frames wy == 0 and hx == 0, so width = wx and height = hy.
+                // For 90-degree rotated frames wx == 0 and hy == 0, so width = hx and height = wy.
+                let Ok(wx) = r.read_f32() else { break };
+                let Ok(wy) = r.read_f32() else { break };
+                let Ok(hx) = r.read_f32() else { break };
+                let Ok(hy) = r.read_f32() else { break };
+                let width = if wx.abs() > 1e-3 { wx } else { hx };
+                let height = if hy.abs() > 1e-3 { hy } else { wy };
                 spritesheet_frames.push(TexSpriteFrame {
                     image_id,
                     frame_time,
@@ -296,6 +301,9 @@ impl TexImage {
                     width,
                     height,
                 });
+            }
+            if image_count > 1 && spritesheet_frames.iter().any(|f| f.image_id == 0) {
+                spritesheet_frames.retain(|f| f.image_id == 0);
             }
         }
 

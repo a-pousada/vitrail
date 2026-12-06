@@ -183,6 +183,7 @@ struct PreparedLayer {
     obj_idx: usize,
     name: String,
     base_tex_path: String,
+    is_fullscreen_post: bool,
     origin: [f32; 3],
     size: [f32; 2],
     scale: [f32; 3],
@@ -1346,15 +1347,23 @@ impl SceneWallpaper {
                     continue;
                 };
 
-                let is_solid = model.solidlayer
-                    || base_pass.shader.eq_ignore_ascii_case("flat")
-                    || base_pass
-                        .textures
-                        .first()
-                        .and_then(|t| t.as_deref())
-                        .is_none();
+                let base_tex_ref = base_pass.textures.first().and_then(|t| t.as_deref());
+                let is_fullscreen_post = model.fullscreen
+                    || obj.copybackground
+                    || base_tex_ref == Some("_rt_FullFrameBuffer");
+                let is_solid = !is_fullscreen_post
+                    && (model.solidlayer
+                        || base_pass.shader.eq_ignore_ascii_case("flat")
+                        || base_tex_ref.is_none());
 
-                let (base_tex_path, img_width, img_height, sprite_frames) = if is_solid {
+                let (base_tex_path, img_width, img_height, sprite_frames) = if is_fullscreen_post {
+                    (
+                        SOLID_WHITE_TEX_KEY.to_string(),
+                        ortho_width,
+                        ortho_height,
+                        Vec::new(),
+                    )
+                } else if is_solid {
                     solid_count += 1;
                     (
                         SOLID_WHITE_TEX_KEY.to_string(),
@@ -1363,11 +1372,10 @@ impl SceneWallpaper {
                         Vec::new(),
                     )
                 } else {
-                    let Some(base_tex_ref) = base_pass.textures.first().and_then(|t| t.as_deref())
-                    else {
+                    let Some(tex_ref) = base_tex_ref else {
                         continue;
                     };
-                    let Some(tex_path) = load_tex(&vfs, &mut raw_textures, base_tex_ref) else {
+                    let Some(tex_path) = load_tex(&vfs, &mut raw_textures, tex_ref) else {
                         continue;
                     };
                     let tex_meta = &raw_textures[&tex_path];
@@ -1558,11 +1566,28 @@ impl SceneWallpaper {
                     obj_idx: idx,
                     name: obj.name.clone().unwrap_or_else(|| format!("layer-{idx}")),
                     base_tex_path,
-                    origin,
-                    size,
-                    scale,
-                    angles_z_rad: angles[2],
-                    parallax_depth,
+                    is_fullscreen_post,
+                    origin: if is_fullscreen_post {
+                        [ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0]
+                    } else {
+                        origin
+                    },
+                    size: if is_fullscreen_post {
+                        [ortho_width as f32, ortho_height as f32]
+                    } else {
+                        size
+                    },
+                    scale: if is_fullscreen_post {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        scale
+                    },
+                    angles_z_rad: if is_fullscreen_post { 0.0 } else { angles[2] },
+                    parallax_depth: if is_fullscreen_post {
+                        [0.0, 0.0]
+                    } else {
+                        parallax_depth
+                    },
                     alpha_prop: obj.alpha.clone(),
                     color_prop: obj.color.clone(),
                     visible_prop: obj.visible.clone(),
@@ -3027,8 +3052,11 @@ impl WallpaperInstance for SceneWallpaper {
                     } else {
                         0.0
                     };
-                    let layer_cx = origin[0] + px_off + shake_x;
-                    let layer_cy = origin[1] + py_off + shake_y;
+                    let (layer_cx, layer_cy) = if layer.is_fullscreen_post {
+                        (ortho_w * 0.5, ortho_h * 0.5)
+                    } else {
+                        (origin[0] + px_off + shake_x, origin[1] + py_off + shake_y)
+                    };
                     let raw_w = layer.size[0] * scale[0];
                     let raw_h = layer.size[1] * scale[1];
                     let layer_w = if raw_w.abs() < 1.0 {
@@ -3087,6 +3115,10 @@ impl WallpaperInstance for SceneWallpaper {
                         })
                         .collect();
 
+                    if layer.is_fullscreen_post && active_effect_indices.is_empty() {
+                        continue;
+                    }
+
                     let puppet_buf = state.puppet_buffers.get(&li);
                     let mut drew_puppet_into_ping = false;
 
@@ -3098,6 +3130,16 @@ impl WallpaperInstance for SceneWallpaper {
                     {
                         let seed_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
                         quad_draw_slot += 1;
+                        let seed_uv = if layer.is_fullscreen_post {
+                            [0.0, 0.0, 1.0, 1.0]
+                        } else {
+                            base_uv_rect
+                        };
+                        let seed_view = if layer.is_fullscreen_post {
+                            &state.scene_fbo.view
+                        } else {
+                            &base_tex.view
+                        };
                         let seed_u = QuadUniforms {
                             mvp: [
                                 [2.0, 0.0, 0.0, 0.0],
@@ -3105,7 +3147,7 @@ impl WallpaperInstance for SceneWallpaper {
                                 [0.0, 0.0, 1.0, 0.0],
                                 [0.0, 0.0, 0.0, 1.0],
                             ],
-                            uv_rect: base_uv_rect,
+                            uv_rect: seed_uv,
                             color_alpha: [1.0, 1.0, 1.0, 1.0],
                         };
                         gpu.queue.write_buffer(
@@ -3113,7 +3155,7 @@ impl WallpaperInstance for SceneWallpaper {
                             seed_offset,
                             bytemuck::bytes_of(&seed_u),
                         );
-                        let seed_samp = if base_tex.nearest {
+                        let seed_samp = if !layer.is_fullscreen_post && base_tex.nearest {
                             &state.sampler_nearest_clamp
                         } else {
                             &state.sampler_linear_clamp
@@ -3136,7 +3178,7 @@ impl WallpaperInstance for SceneWallpaper {
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(&base_tex.view),
+                                    resource: wgpu::BindingResource::TextureView(seed_view),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 2,

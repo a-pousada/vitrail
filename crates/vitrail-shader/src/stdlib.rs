@@ -50,6 +50,14 @@ vec2 frac(vec2 x) { return fract(x); }
 vec3 frac(vec3 x) { return fract(x); }
 vec4 frac(vec4 x) { return fract(x); }
 
+float fmod(float x, float y) { return mod(x, y); }
+vec2 fmod(vec2 x, vec2 y) { return mod(x, y); }
+vec2 fmod(vec2 x, float y) { return mod(x, y); }
+vec3 fmod(vec3 x, vec3 y) { return mod(x, y); }
+vec3 fmod(vec3 x, float y) { return mod(x, y); }
+vec4 fmod(vec4 x, vec4 y) { return mod(x, y); }
+vec4 fmod(vec4 x, float y) { return mod(x, y); }
+
 float saturate(float x) { return clamp(x, 0.0, 1.0); }
 vec2 saturate(vec2 x) { return clamp(x, vec2(0.0), vec2(1.0)); }
 vec3 saturate(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }

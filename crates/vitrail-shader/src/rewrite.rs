@@ -162,6 +162,34 @@ fn parse_decl_line(trimmed: &str, keyword: &str) -> Option<DeclVar> {
     })
 }
 
+fn vec_width(ty: &str) -> u8 {
+    match ty {
+        "float" => 1,
+        "vec2" => 2,
+        "vec3" => 3,
+        "vec4" => 4,
+        _ => 0,
+    }
+}
+
+fn convert_vec_expr(var: &str, src_ty: &str, dst_ty: &str) -> String {
+    if src_ty == dst_ty {
+        return var.to_string();
+    }
+    match (src_ty, dst_ty) {
+        ("float", "vec2") => format!("vec2({var}, 0.0)"),
+        ("float", "vec3") => format!("vec3({var}, 0.0, 0.0)"),
+        ("float", "vec4") => format!("vec4({var}, 0.0, 0.0, 0.0)"),
+        ("vec2", "vec3") => format!("vec3({var}, 0.0)"),
+        ("vec2", "vec4") => format!("vec4({var}, 0.0, 0.0)"),
+        ("vec3", "vec4") => format!("vec4({var}, 0.0)"),
+        ("vec4", "vec3") => format!("{var}.xyz"),
+        ("vec4", "vec2") | ("vec3", "vec2") => format!("{var}.xy"),
+        ("vec4", "float") | ("vec3", "float") | ("vec2", "float") => format!("{var}.x"),
+        _ => var.to_string(),
+    }
+}
+
 fn align_up(offset: usize, align: usize) -> usize {
     if align <= 1 {
         return offset;
@@ -260,7 +288,14 @@ pub fn rewrite_pair_to_glsl450(
         for line in code.lines() {
             let trimmed = line.trim();
             if let Some(v) = parse_decl_line(trimmed, "varying ") {
-                varyings.entry(v.name.clone()).or_insert(v);
+                varyings
+                    .entry(v.name.clone())
+                    .and_modify(|existing| {
+                        if vec_width(&v.ty) > vec_width(&existing.ty) {
+                            existing.ty = v.ty.clone();
+                        }
+                    })
+                    .or_insert(v);
             } else if let Some(u) = parse_decl_line(trimmed, "uniform ") {
                 if u.ty == "sampler2D" || u.ty == "sampler2DShadow" {
                     if let Some(slot) = parse_sampler_slot(&u.name) {
@@ -390,6 +425,8 @@ pub fn rewrite_pair_to_glsl450(
 
         let mut next_attr_loc = 8u32;
         let mut body_lines = Vec::new();
+        let mut frag_varying_copies: Vec<(String, String, String)> = Vec::new();
+        let mut vert_varying_exports: Vec<(String, String, String)> = Vec::new();
         for line in raw_code.lines() {
             let trimmed = line.trim();
             if !is_frag && let Some(attr) = parse_decl_line(trimmed, "attribute ") {
@@ -406,17 +443,34 @@ pub fn rewrite_pair_to_glsl450(
             }
             if let Some(v) = parse_decl_line(trimmed, "varying ") {
                 let loc = *varying_locations.get(&v.name).unwrap_or(&0);
+                let wire_ty = varyings
+                    .get(&v.name)
+                    .map(|g| g.ty.as_str())
+                    .unwrap_or(v.ty.as_str());
                 let qual = if is_frag { "in" } else { "out" };
                 if let Some(cnt) = v.array_len {
                     body_lines.push(format!(
                         "layout(location = {loc}) {qual} {} {}[{cnt}];",
                         v.ty, v.name
                     ));
-                } else {
+                } else if is_frag {
+                    // Shadow fragment varyings into mutable globals so legacy shaders that
+                    // assign to `v_TexCoord` (or mismatch vec2/vec4 across stages) compile cleanly.
                     body_lines.push(format!(
-                        "layout(location = {loc}) {qual} {} {};",
-                        v.ty, v.name
+                        "layout(location = {loc}) in {wire_ty} _vitrail_in_{};",
+                        v.name
                     ));
+                    body_lines.push(format!("{} {};", v.ty, v.name));
+                    frag_varying_copies.push((v.name.clone(), wire_ty.to_string(), v.ty.clone()));
+                } else if v.ty != wire_ty {
+                    body_lines.push(format!(
+                        "layout(location = {loc}) out {wire_ty} _vitrail_out_{};",
+                        v.name
+                    ));
+                    body_lines.push(format!("{} {};", v.ty, v.name));
+                    vert_varying_exports.push((v.name.clone(), v.ty.clone(), wire_ty.to_string()));
+                } else {
+                    body_lines.push(format!("layout(location = {loc}) out {} {};", v.ty, v.name));
                 }
                 continue;
             }
@@ -428,19 +482,36 @@ pub fn rewrite_pair_to_glsl450(
         }
 
         let mut rewritten_body = rewrite_body_tokens(&body_lines.join("\n"), is_frag);
-        if !array_shadows.is_empty() {
-            let mut copy_stmts = String::new();
-            for (name, _, cnt) in &array_shadows {
-                copy_stmts.push_str(&format!(
-                    "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = _vitrail_ubo_{name}[_vi]; }}\n"
-                ));
+        let mut prologue = String::new();
+        for (name, _, cnt) in &array_shadows {
+            prologue.push_str(&format!(
+                "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = _vitrail_ubo_{name}[_vi]; }}\n"
+            ));
+        }
+        for (name, src_ty, dst_ty) in &frag_varying_copies {
+            let expr = convert_vec_expr(&format!("_vitrail_in_{name}"), src_ty, dst_ty);
+            prologue.push_str(&format!("    {name} = {expr};\n"));
+        }
+        if !prologue.is_empty()
+            && let Some(main_pos) = rewritten_body.find("void main")
+            && let Some(brace_rel) = rewritten_body[main_pos..].find('{')
+        {
+            let insert_at = main_pos + brace_rel + 1;
+            rewritten_body.insert_str(insert_at, &format!("\n{prologue}"));
+        }
+        if !vert_varying_exports.is_empty()
+            && let Some(main_pos) = rewritten_body.find("void main")
+        {
+            rewritten_body.replace_range(
+                main_pos..main_pos + "void main".len(),
+                "void _vitrail_user_main",
+            );
+            rewritten_body.push_str("\nvoid main() {\n    _vitrail_user_main();\n");
+            for (name, src_ty, dst_ty) in &vert_varying_exports {
+                let expr = convert_vec_expr(name, src_ty, dst_ty);
+                rewritten_body.push_str(&format!("    _vitrail_out_{name} = {expr};\n"));
             }
-            if let Some(main_pos) = rewritten_body.find("void main")
-                && let Some(brace_rel) = rewritten_body[main_pos..].find('{')
-            {
-                let insert_at = main_pos + brace_rel + 1;
-                rewritten_body.insert_str(insert_at, &format!("\n{copy_stmts}"));
-            }
+            rewritten_body.push_str("}\n");
         }
         header.push_str(&rewritten_body);
         header
