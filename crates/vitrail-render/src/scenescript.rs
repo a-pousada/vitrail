@@ -88,6 +88,7 @@ pub struct ScriptLayerOutput {
     pub scale: [f32; 3],
     pub angles: [f32; 3],
     pub color: [f32; 3],
+    pub text: Option<String>,
     pub effect_visible: Vec<bool>,
 }
 
@@ -177,6 +178,7 @@ impl SceneScriptEngine {
                         scale: l.scale,
                         angles: l.angles,
                         color: l.color,
+                        text: None,
                         effect_visible: l.effect_names.iter().map(|(_, v)| *v).collect(),
                     })
                     .collect(),
@@ -555,6 +557,19 @@ impl SceneScriptEngine {
                     l.color = *v;
                 }
             }
+            (ScriptTarget::LayerText, ScriptVal::String(s)) => {
+                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
+                    l.text = Some(s.clone());
+                }
+                let text_val = s.clone();
+                self.context.with(|ctx| {
+                    if let Ok(arr) = ctx.globals().get::<_, Object>("__vitrail_layers")
+                        && let Ok(layer_obj) = arr.get::<_, Object>(layer_idx as u32)
+                    {
+                        let _ = layer_obj.set("text", text_val);
+                    }
+                });
+            }
             (ScriptTarget::EffectVisible { effect_index }, ScriptVal::Bool(b)) => {
                 if let Some(l) = self.last_output.layers.get_mut(layer_idx)
                     && let Some(ev) = l.effect_visible.get_mut(*effect_index)
@@ -623,6 +638,10 @@ impl SceneScriptEngine {
                     scale: read_v3("scale", [1.0; 3]),
                     angles: read_v3("angles", [0.0; 3]),
                     color: read_v3("color", [1.0; 3]),
+                    text: obj
+                        .get("text")
+                        .and_then(JsonValue::as_str)
+                        .map(ToString::to_string),
                     effects,
                 });
             }
@@ -646,6 +665,9 @@ impl SceneScriptEngine {
                     dst.scale = row.scale;
                     dst.angles = row.angles;
                     dst.color = row.color;
+                    if row.text.is_some() {
+                        dst.text = row.text;
+                    }
                     dst.effect_visible = row.effects;
                 }
             }
@@ -672,6 +694,7 @@ struct LayerSnapshotRow {
     scale: [f32; 3],
     angles: [f32; 3],
     color: [f32; 3],
+    text: Option<String>,
     effects: Vec<bool>,
 }
 
@@ -1390,6 +1413,7 @@ globalThis.__vitrail_dump_layers = function() {
         scale: [Number(l.scale.x) || 1, Number(l.scale.y) || 1, Number(l.scale.z) || 1],
         angles: [Number(l.angles.x) || 0, Number(l.angles.y) || 0, Number(l.angles.z) || 0],
         color: [Number(l.color.x) || 1, Number(l.color.y) || 1, Number(l.color.z) || 1],
+        text: typeof l.text === 'string' ? l.text : null,
         effects: l._effects.map((e) => (typeof e.visible === 'number' ? e.visible > 0 : !!e.visible)),
     }));
     return JSON.stringify(out);
