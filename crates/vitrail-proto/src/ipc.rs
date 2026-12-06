@@ -27,6 +27,9 @@ pub enum Request {
         target: OutputTarget,
         assignment: OutputAssignment,
     },
+    ClearOutput {
+        target: OutputTarget,
+    },
     SetRules {
         rules: PauseRules,
     },

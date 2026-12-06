@@ -44,6 +44,10 @@ struct Args {
     /// Override the active.toml configuration file path.
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Only bind Wayland layer-shell surfaces to outputs explicitly targeted by `set` / `apply`.
+    #[arg(long, default_value_t = false)]
+    on_demand: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -193,6 +197,7 @@ struct DaemonState {
     compositor: ActiveCompositor,
     config_path: PathBuf,
     config: ActiveConfig,
+    on_demand: bool,
     socket_path: PathBuf,
     session_locked: bool,
     system_suspending: bool,
@@ -1075,21 +1080,102 @@ impl DaemonState {
             Request::GetStatus => Response::Status(self.build_status()),
             Request::SetOutput { target, assignment } => {
                 let sanitized = assignment.sanitized();
-                match target {
+                let bind_filter = match &target {
                     OutputTarget::All => {
                         self.config.default_assignment = sanitized.clone();
                         for v in self.config.per_output.values_mut() {
                             *v = sanitized.clone();
                         }
+                        None
                     }
                     OutputTarget::Output(name) => {
-                        self.config.per_output.insert(name, sanitized);
+                        self.config.per_output.insert(name.clone(), sanitized);
+                        Some(name.clone())
                     }
+                };
+                if self.on_demand
+                    && let DisplayBackend::Wayland(wl) = &mut self.display
+                {
+                    wl.bind_outputs_by_target(bind_filter.as_deref());
                 }
                 if let Err(err) = self.config.save_atomic(&self.config_path) {
                     warn!(%err, "failed to persist active.toml");
                 }
                 self.apply_config_to_outputs();
+                Response::Ack
+            }
+            Request::ClearOutput { target } => {
+                match &target {
+                    OutputTarget::All => self.config.per_output.clear(),
+                    OutputTarget::Output(name) => {
+                        self.config.per_output.remove(name);
+                    }
+                }
+
+                match &mut self.display {
+                    DisplayBackend::Wayland(wl) => {
+                        let matching_ids: Vec<ObjectId> = wl
+                            .outputs
+                            .iter()
+                            .filter(|(_, handle)| match &target {
+                                OutputTarget::All => true,
+                                OutputTarget::Output(name) => {
+                                    handle.metrics.name == *name
+                                        || handle.metrics.description == *name
+                                }
+                            })
+                            .map(|(oid, _)| oid.clone())
+                            .collect();
+
+                        for oid in matching_ids {
+                            if let Some(mut ro) =
+                                self.render_outputs.remove(&OutputKey::Wayland(oid.clone()))
+                            {
+                                match &mut ro.backend {
+                                    OutputRenderBackend::Wgpu { instance, .. } => {
+                                        instance.release_gpu_resources();
+                                    }
+                                    OutputRenderBackend::Web { host } => {
+                                        host.stop();
+                                    }
+                                }
+                            }
+                            wl.remove_output_surface(&oid);
+                        }
+                        let _ = wl.conn.flush();
+                    }
+                    DisplayBackend::X11(x11) => {
+                        let matching_keys: Vec<u32> = x11
+                            .outputs
+                            .iter()
+                            .filter(|(_, handle)| match &target {
+                                OutputTarget::All => true,
+                                OutputTarget::Output(name) => {
+                                    handle.metrics.name == *name
+                                        || handle.metrics.description == *name
+                                }
+                            })
+                            .map(|(k, _)| *k)
+                            .collect();
+
+                        for xk in matching_keys {
+                            if let Some(mut ro) = self.render_outputs.remove(&OutputKey::X11(xk)) {
+                                match &mut ro.backend {
+                                    OutputRenderBackend::Wgpu { instance, .. } => {
+                                        instance.release_gpu_resources();
+                                    }
+                                    OutputRenderBackend::Web { host } => {
+                                        host.stop();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.broadcast_status();
                 Response::Ack
             }
             Request::SetRules { rules } => {
@@ -1205,7 +1291,7 @@ fn main() -> Result<()> {
         EventLoop::try_new().context("creating calloop event loop")?;
     let loop_handle = event_loop.handle();
 
-    let display = match WaylandAppState::connect() {
+    let display = match WaylandAppState::connect_with_auto_bind(!args.on_demand) {
         Ok((wayland, event_queue)) => {
             loop_handle
                 .insert_source(
@@ -1357,6 +1443,7 @@ fn main() -> Result<()> {
         compositor,
         config_path,
         config,
+        on_demand: args.on_demand,
         socket_path: socket_path.clone(),
         session_locked: false,
         system_suspending: false,

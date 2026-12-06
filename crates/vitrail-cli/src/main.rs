@@ -98,10 +98,17 @@ enum Command {
         volume: f32,
         #[arg(long)]
         render_scale: Option<f32>,
+        #[arg(long, default_value_t = 0)]
+        fps_limit: u16,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
         thumbs_dir: Option<PathBuf>,
+    },
+    /// Clear (remove) Vitrail's layer-shell surface from one or all outputs.
+    Clear {
+        #[arg(long, default_value = "all")]
+        output: String,
     },
     /// Native Steam authentication (QR/Steam Guard/Keyring) and Workshop 431960 browse/download.
     Steam {
@@ -461,6 +468,7 @@ fn main() -> Result<()> {
             muted,
             volume,
             render_scale,
+            fps_limit,
             db,
             thumbs_dir,
         } => {
@@ -495,7 +503,7 @@ fn main() -> Result<()> {
                     path: abs,
                     fit,
                     properties: BTreeMap::new(),
-                    muted: false,
+                    muted,
                     volume,
                 }
             } else if direct_path.is_file() {
@@ -535,7 +543,7 @@ fn main() -> Result<()> {
                         path: entry.root_dir,
                         fit,
                         properties: BTreeMap::new(),
-                        muted: false,
+                        muted,
                         volume,
                     },
                     WorkshopWallpaperType::Web => {
@@ -586,11 +594,23 @@ fn main() -> Result<()> {
             let assignment = OutputAssignment {
                 wallpaper,
                 render_scale: render_scale.unwrap_or(1.0),
-                fps_limit: 0,
+                fps_limit,
             };
 
             match send_request(&socket, &Request::SetOutput { target, assignment })? {
                 Response::Ack => println!("Applied {label}"),
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::Clear { output } => {
+            let target = if output.eq_ignore_ascii_case("all") {
+                OutputTarget::All
+            } else {
+                OutputTarget::Output(output)
+            };
+            match send_request(&socket, &Request::ClearOutput { target })? {
+                Response::Ack => println!("Cleared output"),
                 Response::Error { message } => bail!("{message}"),
                 other => bail!("unexpected response: {other:?}"),
             }

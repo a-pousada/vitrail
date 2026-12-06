@@ -140,10 +140,20 @@ pub struct WaylandAppState {
     pub outputs: HashMap<ObjectId, LayerOutputHandle>,
     pub surface_to_output: HashMap<ObjectId, ObjectId>,
     pub pending_events: Vec<WaylandEvent>,
+    pub auto_bind_outputs: bool,
 }
 
 impl WaylandAppState {
     pub fn connect() -> Result<(
+        Self,
+        smithay_client_toolkit::reexports::client::EventQueue<Self>,
+    )> {
+        Self::connect_with_auto_bind(true)
+    }
+
+    pub fn connect_with_auto_bind(
+        auto_bind_outputs: bool,
+    ) -> Result<(
         Self,
         smithay_client_toolkit::reexports::client::EventQueue<Self>,
     )> {
@@ -191,6 +201,7 @@ impl WaylandAppState {
             outputs: HashMap::new(),
             surface_to_output: HashMap::new(),
             pending_events: Vec::new(),
+            auto_bind_outputs,
         };
 
         // Complete one roundtrip so SCTK receives `wl_output::done` + `zxdg_output_v1`
@@ -430,8 +441,35 @@ impl WaylandAppState {
         )
     }
 
+    pub fn bind_outputs_by_target(&mut self, output_name: Option<&str>) {
+        let candidates: Vec<wl_output::WlOutput> = self
+            .output_state
+            .outputs()
+            .filter(|out| {
+                if self.outputs.contains_key(&out.id()) {
+                    return false;
+                }
+                let Some(target) = output_name else {
+                    return true;
+                };
+                self.output_state.info(out).is_some_and(|info| {
+                    info.name.as_deref() == Some(target)
+                        || info.description.as_deref() == Some(target)
+                })
+            })
+            .collect();
+        for output in candidates {
+            self.bind_output_surface(output);
+        }
+        let _ = self.conn.flush();
+    }
+
     pub fn recreate_all_surfaces(&mut self) {
-        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let outputs: Vec<wl_output::WlOutput> = if self.auto_bind_outputs {
+            self.output_state.outputs().collect()
+        } else {
+            self.outputs.values().map(|h| h.output.clone()).collect()
+        };
         let existing_ids: Vec<ObjectId> = self.outputs.keys().cloned().collect();
         for id in existing_ids {
             self.remove_output_surface(&id);
@@ -521,7 +559,9 @@ impl OutputHandler for WaylandAppState {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.bind_output_surface(output);
+        if self.auto_bind_outputs {
+            self.bind_output_surface(output);
+        }
     }
 
     fn update_output(
