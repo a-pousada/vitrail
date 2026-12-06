@@ -47,6 +47,42 @@ pub fn extract_combo_defaults(src: &str) -> BTreeMap<String, i32> {
     combos
 }
 
+/// Scans `uniform sampler2D g_TextureN; // { ..., "combo": "MASK" }` declarations
+/// and returns `(slot, combo_name)` pairs. Wallpaper Engine automatically enables
+/// `combo_name = 1` whenever `textures[slot]` is bound to a non-empty texture.
+pub fn extract_texture_combos(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let Some(comment_pos) = trimmed.find("//") else {
+            continue;
+        };
+        let decl = trimmed[..comment_pos].trim();
+        if !decl.contains("sampler2D") || !decl.contains("g_Texture") {
+            continue;
+        }
+        let Some(tpos) = decl.find("g_Texture") else {
+            continue;
+        };
+        let after = &decl[tpos + "g_Texture".len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(slot) = digits.parse::<usize>() else {
+            continue;
+        };
+        let comment = trimmed[comment_pos + 2..].trim();
+        let Some(brace) = comment.find('{') else {
+            continue;
+        };
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&comment[brace..])
+            && let Some(combo) = obj.get("combo").and_then(|v| v.as_str())
+            && !combo.trim().is_empty()
+        {
+            out.push((slot, combo.trim().to_string()));
+        }
+    }
+    out
+}
+
 fn parse_default_floats(val: &Value) -> Option<Vec<f32>> {
     match val {
         Value::Number(n) => n.as_f64().map(|f| vec![f as f32]),

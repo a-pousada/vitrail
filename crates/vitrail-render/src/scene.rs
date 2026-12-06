@@ -1532,6 +1532,24 @@ impl SceneWallpaper {
                             continue;
                         };
 
+                        // Wallpaper Engine automatically enables `"combo": "MASK"` (and similar
+                        // texture-gated combos) whenever the corresponding `textures[slot]` is bound.
+                        for (slot, combo_name) in
+                            vitrail_shader::preprocess::extract_texture_combos(&vert_src)
+                                .into_iter()
+                                .chain(vitrail_shader::preprocess::extract_texture_combos(
+                                    &frag_src,
+                                ))
+                        {
+                            let is_bound = textures
+                                .get(slot)
+                                .and_then(Option::as_deref)
+                                .is_some_and(|s| !s.trim().is_empty());
+                            if is_bound {
+                                combos.entry(combo_name).or_insert(1);
+                            }
+                        }
+
                         match compile_we_shader_pair(
                             &vert_src,
                             &frag_src,

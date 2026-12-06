@@ -385,12 +385,38 @@ pub fn run_compat_scan(dir: Option<PathBuf>) -> Result<CompatScanReport> {
                     };
                     if let Some(mp) = mat.passes.first() {
                         let mut combos = mp.combos.clone();
+                        let mut textures = mp.textures.clone();
                         if let Some(ov_p) = eff_ov.passes.get(pi) {
                             for (k, v) in &ov_p.combos {
                                 combos.insert(k.clone(), *v);
                             }
+                            for (slot, ov_tex) in ov_p.textures.iter().enumerate() {
+                                if slot >= textures.len() {
+                                    textures.resize(slot + 1, None);
+                                }
+                                if ov_tex.is_some() {
+                                    textures[slot] = ov_tex.clone();
+                                }
+                            }
                         }
                         if !mp.shader.is_empty() {
+                            if let Some((vs, fs)) = vfs.read_shader_sources(&mp.shader) {
+                                for (slot, cname) in
+                                    vitrail_shader::preprocess::extract_texture_combos(&vs)
+                                        .into_iter()
+                                        .chain(vitrail_shader::preprocess::extract_texture_combos(
+                                            &fs,
+                                        ))
+                                {
+                                    if textures
+                                        .get(slot)
+                                        .and_then(Option::as_deref)
+                                        .is_some_and(|s| !s.trim().is_empty())
+                                    {
+                                        combos.entry(cname).or_insert(1);
+                                    }
+                                }
+                            }
                             test_shader(&mp.shader, &combos);
                         }
                     }
