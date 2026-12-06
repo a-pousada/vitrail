@@ -276,6 +276,7 @@ pub fn rewrite_pair_to_glsl450(
     frag: &PreprocessedSource,
 ) -> RewrittenPair {
     let mut varyings: BTreeMap<String, DeclVar> = BTreeMap::new();
+    let mut vert_varyings: BTreeSet<String> = BTreeSet::new();
     let mut uniforms: BTreeMap<String, (UniformGlslType, Option<usize>)> = BTreeMap::new();
     let mut samplers: BTreeMap<String, u32> = BTreeMap::new();
     let mut used_slots: BTreeSet<u32> = BTreeSet::new();
@@ -284,10 +285,13 @@ pub fn rewrite_pair_to_glsl450(
         uniform_meta.entry(k.clone()).or_insert_with(|| v.clone());
     }
 
-    let mut scan_stage = |code: &str| {
+    let mut scan_stage = |code: &str, is_vert: bool| {
         for line in code.lines() {
             let trimmed = line.trim();
             if let Some(v) = parse_decl_line(trimmed, "varying ") {
+                if is_vert {
+                    vert_varyings.insert(v.name.clone());
+                }
                 varyings
                     .entry(v.name.clone())
                     .and_modify(|existing| {
@@ -318,8 +322,8 @@ pub fn rewrite_pair_to_glsl450(
         }
     };
 
-    scan_stage(&vert.code);
-    scan_stage(&frag.code);
+    scan_stage(&vert.code, true);
+    scan_stage(&frag.code, false);
 
     // Compute exact std140 offsets for the unified uniform block.
     let mut fields = Vec::with_capacity(uniforms.len());
@@ -454,14 +458,25 @@ pub fn rewrite_pair_to_glsl450(
                         v.ty, v.name
                     ));
                 } else if is_frag {
-                    // Shadow fragment varyings into mutable globals so legacy shaders that
-                    // assign to `v_TexCoord` (or mismatch vec2/vec4 across stages) compile cleanly.
-                    body_lines.push(format!(
-                        "layout(location = {loc}) in {wire_ty} _vitrail_in_{};",
-                        v.name
-                    ));
-                    body_lines.push(format!("{} {};", v.ty, v.name));
-                    frag_varying_copies.push((v.name.clone(), wire_ty.to_string(), v.ty.clone()));
+                    if vert_varyings.contains(&v.name) {
+                        // Shadow fragment varyings into mutable globals so legacy shaders that
+                        // assign to `v_TexCoord` (or mismatch vec2/vec4 across stages) compile cleanly.
+                        body_lines.push(format!(
+                            "layout(location = {loc}) in {wire_ty} _vitrail_in_{};",
+                            v.name
+                        ));
+                        body_lines.push(format!("{} {};", v.ty, v.name));
+                        frag_varying_copies.push((
+                            v.name.clone(),
+                            wire_ty.to_string(),
+                            v.ty.clone(),
+                        ));
+                    } else {
+                        // Fragment declared a varying not exported by the vertex stage (e.g.
+                        // unused `v_Scroll` in `waterripple`/`waterflow`); keep it zeroed locally
+                        // so wgpu does not demand a nonexistent vertex output location.
+                        body_lines.push(format!("{} {} = {}(0.0);", v.ty, v.name, v.ty));
+                    }
                 } else if v.ty != wire_ty {
                     body_lines.push(format!(
                         "layout(location = {loc}) out {wire_ty} _vitrail_out_{};",
