@@ -1,0 +1,18 @@
+[package]
+name = "vitrail-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+image.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+vitrail-steam.workspace = true
