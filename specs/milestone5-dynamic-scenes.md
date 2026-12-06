@@ -12,18 +12,20 @@ This document specifies the clean-room binary and runtime contracts for Mileston
 ## 1. Puppet Warp Skeletal Meshes (`*.mdl`)
 
 ### Observations
-Surveyed across 23 local Workshop `431960` `.mdl` files (`22` `MDLV0021`, `1` `MDLV0023`):
+Surveyed across 214 local Workshop `431960` `.mdl` files (`MDLV0013`..`MDLV0023`):
 - **Header (`MDLV`):**
-  - Magic: 9-byte null-terminated ASCII string `"MDLV0021\0"` or `"MDLV0023\0"` (prefix `"MDLV00"`).
-  - Three `u32` little-endian header fields (12 bytes).
+  - Magic: 9-byte null-terminated ASCII string `"MDLV0013\0"` through `"MDLV0023\0"` (prefix `"MDLV00"`).
+  - Three `u32` little-endian header fields (12 bytes; `h0` encodes vertex format flags on legacy `MDLV <= 0014`).
   - Null-terminated ASCII `material` path string.
-  - Seven `u32` little-endian fields (28 bytes).
-  - `vertex_format: u32` (observed `0x0180000f` for skinned puppet meshes).
-  - `vertex_byte_len: u32`: byte length of interleaved vertex buffer. For `0x0180000f`, stride is **80 bytes** per vertex:
-    - `+0..+12`: `pos: [f32; 3]` (local model space; `+X` right, `+Y` up)
-    - `+40..+56`: `bone_indices: [u32; 4]`
-    - `+56..+72`: `bone_weights: [f32; 4]`
-    - `+72..+80`: `uv: [f32; 2]` (`u` right, `v` down)
+  - Versioned submesh header between `material` and `vertex_byte_len`:
+    - `MDLV <= 0014`: 1 `u32` (`submesh_flags`), `vertex_format` inherited from `h0`.
+    - `MDLV 0015..0016`: 1 `u32` (`submesh_flags`), followed by `vertex_format: u32`.
+    - `MDLV >= 0017`: 7 `u32` fields (28 bytes: `submesh_flags` + 6-float AABB), followed by `vertex_format: u32`.
+  - `vertex_byte_len: u32`: byte length of interleaved vertex buffer. Observed vertex formats:
+    - `0x00000009` (**20 bytes**): `pos: [f32; 3]` (`+0`), `uv: [f32; 2]` (`+12`)
+    - `0x0000000f` (**48 bytes**, static 3D mesh): `pos: [f32; 3]` (`+0`), `normal: [f32; 3]` (`+12`), `tangent: [f32; 4]` (`+24`), `uv: [f32; 2]` (`+40`)
+    - `0x01800009` (**52 bytes**, legacy skinned puppet): `pos: [f32; 3]` (`+0`), `bone_indices: [u32; 4]` (`+12`), `bone_weights: [f32; 4]` (`+28`), `uv: [f32; 2]` (`+44`)
+    - `0x0180000f` (**80 bytes**, skinned puppet): `pos: [f32; 3]` (`+0`), `bone_indices: [u32; 4]` (`+40`), `bone_weights: [f32; 4]` (`+56`), `uv: [f32; 2]` (`+72`)
   - `index_byte_len: u32`: byte length of `u16` little-endian triangle index list (`index_byte_len / 2` indices).
 - **Skeleton Section (`MDLS`):**
   - Located by scanning forward after the index buffer for magic prefix `b"MDLS00"` (9-byte null-terminated string, e.g., `"MDLS0003\0"`).
