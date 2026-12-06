@@ -30,6 +30,11 @@ use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_han
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use tracing::{debug, info, warn};
+use vitrail_proto::{OutputPowerPolicy, PauseRules};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
 
 /// Events emitted by the Wayland Layer-Shell backend to the daemon coordinator.
 #[derive(Debug, Clone)]
@@ -50,6 +55,23 @@ pub enum WaylandEvent {
         inside: bool,
         normalized: [f32; 2],
     },
+    ToplevelsChanged,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ForeignToplevelSnapshot {
+    pub outputs: Vec<ObjectId>,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub activated: bool,
+    pub fullscreen: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForeignToplevelEntry {
+    pub handle: ZwlrForeignToplevelHandleV1,
+    pub pending: ForeignToplevelSnapshot,
+    pub committed: ForeignToplevelSnapshot,
 }
 
 pub struct LayerOutputHandle {
@@ -112,6 +134,8 @@ pub struct WaylandAppState {
     pub seat_state: SeatState,
     pub viewporter: Option<WpViewporter>,
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    pub foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
+    pub foreign_toplevels: HashMap<ObjectId, ForeignToplevelEntry>,
     pub pointers: Vec<wl_pointer::WlPointer>,
     pub outputs: HashMap<ObjectId, LayerOutputHandle>,
     pub surface_to_output: HashMap<ObjectId, ObjectId>,
@@ -140,10 +164,14 @@ impl WaylandAppState {
         let fractional_scale_manager = globals
             .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
+        let foreign_toplevel_manager = globals
+            .bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ())
+            .ok();
 
         info!(
             has_viewporter = viewporter.is_some(),
             has_fractional_scale = fractional_scale_manager.is_some(),
+            has_foreign_toplevel = foreign_toplevel_manager.is_some(),
             "connected to Wayland compositor"
         );
 
@@ -157,6 +185,8 @@ impl WaylandAppState {
             seat_state,
             viewporter,
             fractional_scale_manager,
+            foreign_toplevel_manager,
+            foreign_toplevels: HashMap::new(),
             pointers: Vec::new(),
             outputs: HashMap::new(),
             surface_to_output: HashMap::new(),
@@ -195,39 +225,48 @@ impl WaylandAppState {
         }
 
         let info = self.output_state.info(&output);
-        let (name, description, logical_size, scale_120, refresh_millihz) = if let Some(i) = info {
-            let name = i
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("output-{}", output_id.protocol_id()));
-            let description = i.description.clone().unwrap_or_default();
-            let logical = i
-                .logical_size
-                .map(|(w, h)| [w.max(0) as u32, h.max(0) as u32])
-                .or_else(|| {
-                    i.modes
-                        .iter()
-                        .find(|m| m.current)
-                        .map(|m| [m.dimensions.0.max(0) as u32, m.dimensions.1.max(0) as u32])
-                })
-                .unwrap_or([0, 0]);
-            let refresh = i
-                .modes
-                .iter()
-                .find(|m| m.current)
-                .map(|m| m.refresh_rate.max(0) as u32)
-                .unwrap_or(60_000);
-            let scale_120 = (i.scale_factor.max(1) as u32) * 120;
-            (name, description, logical, scale_120, refresh)
-        } else {
-            (
-                format!("output-{}", output_id.protocol_id()),
-                String::new(),
-                [0, 0],
-                120,
-                60_000,
-            )
-        };
+        let (name, description, logical_origin, logical_size, scale_120, refresh_millihz) =
+            if let Some(i) = info {
+                let name = i
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("output-{}", output_id.protocol_id()));
+                let description = i.description.clone().unwrap_or_default();
+                let logical_origin = i.logical_position.map(|(x, y)| [x, y]).unwrap_or([0, 0]);
+                let logical =
+                    i.logical_size
+                        .map(|(w, h)| [w.max(0) as u32, h.max(0) as u32])
+                        .or_else(|| {
+                            i.modes.iter().find(|m| m.current).map(|m| {
+                                [m.dimensions.0.max(0) as u32, m.dimensions.1.max(0) as u32]
+                            })
+                        })
+                        .unwrap_or([0, 0]);
+                let refresh = i
+                    .modes
+                    .iter()
+                    .find(|m| m.current)
+                    .map(|m| m.refresh_rate.max(0) as u32)
+                    .unwrap_or(60_000);
+                let scale_120 = (i.scale_factor.max(1) as u32) * 120;
+                (
+                    name,
+                    description,
+                    logical_origin,
+                    logical,
+                    scale_120,
+                    refresh,
+                )
+            } else {
+                (
+                    format!("output-{}", output_id.protocol_id()),
+                    String::new(),
+                    [0, 0],
+                    [0, 0],
+                    120,
+                    60_000,
+                )
+            };
 
         let wl_surface = self.compositor_state.create_surface(&self.qh);
         let surface_id = wl_surface.id();
@@ -267,6 +306,7 @@ impl WaylandAppState {
                 metrics: OutputMetrics {
                     name,
                     description,
+                    logical_origin,
                     logical_size,
                     scale_120,
                     refresh_millihz,
@@ -295,6 +335,99 @@ impl WaylandAppState {
                 output_id: output_id.clone(),
             });
         }
+    }
+
+    /// Replaces an output's `LayerSurface` with a fresh unmapped `Layer::Background` surface
+    /// (no `wl_buffer` attached) while keeping `WlOutput` & metrics intact.
+    /// Called strictly AFTER dropping any `wgpu::Surface` bound to that output, so an external
+    /// `vitrail-web-helper` owns the sole mapped background surface with 0 MB `vitraild` VRAM.
+    pub fn reset_output_surface_unmapped(&mut self, output_id: &ObjectId) {
+        let Some(old) = self.outputs.remove(output_id) else {
+            return;
+        };
+        self.surface_to_output.remove(&old.surface_id);
+        if let Some(vp) = old.viewport {
+            vp.destroy();
+        }
+        if let Some(fs) = old.fractional_scale {
+            fs.destroy();
+        }
+        drop(old.layer_surface);
+
+        let wl_surface = self.compositor_state.create_surface(&self.qh);
+        let surface_id = wl_surface.id();
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+        let fractional_scale = self
+            .fractional_scale_manager
+            .as_ref()
+            .map(|fs| fs.get_fractional_scale(&wl_surface, &self.qh, output_id.clone()));
+
+        let layer_surface = self.layer_shell.create_layer_surface(
+            &self.qh,
+            wl_surface,
+            Layer::Background,
+            Some("vitrail"),
+            Some(&old.output),
+        );
+        layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer_surface.set_exclusive_zone(-1);
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer_surface.set_size(0, 0);
+        // Clear input region while unmapped so an external Web helper receives all desktop clicks.
+        if let Ok(empty_region) =
+            smithay_client_toolkit::compositor::Region::new(&self.compositor_state)
+        {
+            layer_surface
+                .wl_surface()
+                .set_input_region(Some(empty_region.wl_region()));
+        }
+        layer_surface.commit();
+
+        self.surface_to_output
+            .insert(surface_id.clone(), output_id.clone());
+        self.outputs.insert(
+            output_id.clone(),
+            LayerOutputHandle {
+                output: old.output,
+                output_id: old.output_id,
+                surface_id,
+                metrics: old.metrics,
+                configured: false,
+                direct_pointer_inside: false,
+                direct_pointer_norm: [0.5, 0.5],
+                viewport,
+                fractional_scale,
+                layer_surface,
+            },
+        );
+        let _ = self.conn.flush();
+    }
+
+    /// Evaluates pause/throttle policy using `zwlr_foreign_toplevel_management_v1` for compositors
+    /// without a bespoke socket IPC (KDE Plasma, COSMIC, River, Labwc, Wayfire).
+    pub fn evaluate_foreign_toplevel_policy(
+        &self,
+        output_name: &str,
+        rules: &PauseRules,
+    ) -> OutputPowerPolicy {
+        if self.foreign_toplevel_manager.is_none() {
+            return OutputPowerPolicy::Active;
+        }
+        let target_oid = self
+            .outputs
+            .iter()
+            .find(|(_, h)| h.metrics.name == output_name)
+            .map(|(oid, _)| oid);
+        let single_output = self.outputs.len() <= 1;
+        evaluate_foreign_toplevel_snapshots(
+            self.foreign_toplevels.values().map(|e| &e.committed),
+            target_oid,
+            single_output,
+            rules,
+        )
     }
 
     pub fn recreate_all_surfaces(&mut self) {
@@ -407,6 +540,9 @@ impl OutputHandler for WaylandAppState {
             }
             if let Some(desc) = info.description {
                 handle.metrics.description = desc;
+            }
+            if let Some((x, y)) = info.logical_position {
+                handle.metrics.logical_origin = [x, y];
             }
             if let Some(mode) = info.modes.iter().find(|m| m.current) {
                 handle.metrics.refresh_millihz = mode.refresh_rate.max(0) as u32;
@@ -636,5 +772,207 @@ impl Dispatch<WpFractionalScaleV1, ObjectId> for WaylandAppState {
     }
 }
 
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
+                let id = toplevel.id();
+                state.foreign_toplevels.insert(
+                    id,
+                    ForeignToplevelEntry {
+                        handle: toplevel,
+                        pending: ForeignToplevelSnapshot::default(),
+                        committed: ForeignToplevelSnapshot::default(),
+                    },
+                );
+            }
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                state.foreign_toplevel_manager = None;
+                state.foreign_toplevels.clear();
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(
+        WaylandAppState,
+        ZwlrForeignToplevelManagerV1,
+        [
+            zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ())
+        ]
+    );
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id();
+        match event {
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                if let Some(entry) = state.foreign_toplevels.get_mut(&id) {
+                    let oid = output.id();
+                    if !entry.pending.outputs.contains(&oid) {
+                        entry.pending.outputs.push(oid);
+                    }
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                if let Some(entry) = state.foreign_toplevels.get_mut(&id) {
+                    let oid = output.id();
+                    entry.pending.outputs.retain(|o| o != &oid);
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw_states } => {
+                if let Some(entry) = state.foreign_toplevels.get_mut(&id) {
+                    entry.pending.maximized = false;
+                    entry.pending.minimized = false;
+                    entry.pending.activated = false;
+                    entry.pending.fullscreen = false;
+                    for &chunk in raw_states.as_chunks::<4>().0 {
+                        let code = u32::from_ne_bytes(chunk);
+                        if let Ok(st) = zwlr_foreign_toplevel_handle_v1::State::try_from(code) {
+                            match st {
+                                zwlr_foreign_toplevel_handle_v1::State::Maximized => {
+                                    entry.pending.maximized = true;
+                                }
+                                zwlr_foreign_toplevel_handle_v1::State::Minimized => {
+                                    entry.pending.minimized = true;
+                                }
+                                zwlr_foreign_toplevel_handle_v1::State::Activated => {
+                                    entry.pending.activated = true;
+                                }
+                                zwlr_foreign_toplevel_handle_v1::State::Fullscreen => {
+                                    entry.pending.fullscreen = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Done => {
+                if let Some(entry) = state.foreign_toplevels.get_mut(&id) {
+                    entry.committed = entry.pending.clone();
+                    state.pending_events.push(WaylandEvent::ToplevelsChanged);
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                if let Some(entry) = state.foreign_toplevels.remove(&id) {
+                    entry.handle.destroy();
+                    state.pending_events.push(WaylandEvent::ToplevelsChanged);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn evaluate_foreign_toplevel_snapshots<'a>(
+    snapshots: impl IntoIterator<Item = &'a ForeignToplevelSnapshot>,
+    target_output: Option<&ObjectId>,
+    single_output_fallback: bool,
+    rules: &PauseRules,
+) -> OutputPowerPolicy {
+    let mut visible_windows = 0u32;
+    let mut has_fullscreen = false;
+    let mut has_maximize = false;
+
+    for snap in snapshots {
+        if snap.minimized {
+            continue;
+        }
+        let matches_output = match target_output {
+            Some(oid) => {
+                snap.outputs.contains(oid) || (snap.outputs.is_empty() && single_output_fallback)
+            }
+            None => single_output_fallback,
+        };
+        if !matches_output {
+            continue;
+        }
+        visible_windows = visible_windows.saturating_add(1);
+        if snap.fullscreen {
+            has_fullscreen = true;
+        }
+        if snap.maximized {
+            has_maximize = true;
+        }
+    }
+
+    if (rules.pause_on_fullscreen && has_fullscreen) || (rules.pause_on_maximize && has_maximize) {
+        return OutputPowerPolicy::Paused;
+    }
+    if rules.throttle_occupied_fps > 0 && visible_windows > 0 {
+        return OutputPowerPolicy::Throttled {
+            fps: rules.throttle_occupied_fps,
+        };
+    }
+    OutputPowerPolicy::Active
+}
+
 delegate_registry!(WaylandAppState);
 delegate_dispatch2!(WaylandAppState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_toplevel_policy_evaluates_fullscreen_maximize_and_minimized() {
+        let rules = PauseRules {
+            pause_on_fullscreen: true,
+            pause_on_maximize: true,
+            throttle_occupied_fps: 10,
+            hyprland_background_parallax: true,
+        };
+
+        let minimized = ForeignToplevelSnapshot {
+            outputs: vec![],
+            maximized: false,
+            minimized: true,
+            activated: false,
+            fullscreen: true,
+        };
+        assert_eq!(
+            evaluate_foreign_toplevel_snapshots([&minimized], None, true, &rules),
+            OutputPowerPolicy::Active
+        );
+
+        let maximized = ForeignToplevelSnapshot {
+            outputs: vec![],
+            maximized: true,
+            minimized: false,
+            activated: true,
+            fullscreen: false,
+        };
+        assert_eq!(
+            evaluate_foreign_toplevel_snapshots([&maximized], None, true, &rules),
+            OutputPowerPolicy::Paused
+        );
+
+        let normal = ForeignToplevelSnapshot {
+            outputs: vec![],
+            maximized: false,
+            minimized: false,
+            activated: true,
+            fullscreen: false,
+        };
+        assert_eq!(
+            evaluate_foreign_toplevel_snapshots([&normal], None, true, &rules),
+            OutputPowerPolicy::Throttled { fps: 10 }
+        );
+    }
+}

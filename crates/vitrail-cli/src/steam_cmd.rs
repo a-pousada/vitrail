@@ -384,8 +384,23 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                         muted: false,
                         volume: 1.0,
                     },
+                    WorkshopWallpaperType::Web => {
+                        let entry_html = entry
+                            .entry_path
+                            .strip_prefix(&entry.root_dir)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|_| entry.entry_path.clone());
+                        WallpaperSpec::Web {
+                            path: entry.root_dir,
+                            entry_html,
+                            fit,
+                            properties: BTreeMap::new(),
+                            muted: false,
+                            volume: 1.0,
+                        }
+                    }
                     other => bail!(
-                        "downloaded wallpaper '{}' is type '{other}' (Web wallpapers land in Milestone 6)",
+                        "downloaded wallpaper '{}' is type '{other}' (only Video, Scene, and Web are supported)",
                         entry.title
                     ),
                 };

@@ -1,3 +1,5 @@
+mod web_host;
+
 use anyhow::{Context, Result};
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
@@ -5,6 +7,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
 use clap::Parser;
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -12,22 +15,27 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
-use vitrail_platform::hyprland::{HyprlandEndpoints, HyprlandPolicyState, spawn_hyprland_observer};
+use vitrail_platform::compositor::ActiveCompositor;
+use vitrail_platform::hyprland::{HyprlandEndpoints, spawn_hyprland_observer};
 use vitrail_platform::logind::spawn_logind_observers;
+use vitrail_platform::niri::{NiriEndpoints, spawn_niri_observer};
+use vitrail_platform::sway::{SwayEndpoints, spawn_sway_observer};
 use vitrail_platform::wayland::{WaylandAppState, WaylandEvent};
-use vitrail_platform::{CompositorPolicySource, PlatformEvent};
+use vitrail_platform::x11::{X11AppState, X11Event};
+use vitrail_platform::{CompositorPolicySource, OutputMetrics, PlatformEvent};
 use vitrail_proto::{
     ActiveConfig, CursorTrackingMode, DaemonEvent, DaemonStatus, OutputAssignment,
     OutputPowerPolicy, OutputStatus, OutputTarget, Request, Response, WallpaperSpec,
     default_config_path, default_socket_path, read_frame, send_request, write_frame,
 };
 use vitrail_render::{
-    GpuContext, OutputGpuSurface, ProceduralWallpaper, SceneWallpaper, SharedVideoPool,
-    VideoWallpaper, WallpaperInstance,
+    DemandAudioMonitor, GpuContext, OutputGpuSurface, ProceduralWallpaper, SceneWallpaper,
+    SharedVideoPool, VideoWallpaper, WallpaperInstance,
 };
+use web_host::WebHelperController;
 
 #[derive(Debug, Parser)]
-#[command(name = "vitraild", about = "Vitrail Wayland live wallpaper daemon")]
+#[command(name = "vitraild", about = "Vitrail live wallpaper daemon")]
 struct Args {
     /// Override the Unix domain socket path for IPC control.
     #[arg(long)]
@@ -38,9 +46,96 @@ struct Args {
     config: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum OutputKey {
+    Wayland(ObjectId),
+    X11(u32),
+}
+
+enum DisplayBackend {
+    Wayland(Box<WaylandAppState>),
+    X11(Box<X11AppState>),
+}
+
+impl DisplayBackend {
+    fn is_wayland(&self) -> bool {
+        matches!(self, Self::Wayland(_))
+    }
+
+    fn output_keys(&self) -> Vec<OutputKey> {
+        match self {
+            Self::Wayland(wl) => wl.outputs.keys().cloned().map(OutputKey::Wayland).collect(),
+            Self::X11(x11) => x11.outputs.keys().copied().map(OutputKey::X11).collect(),
+        }
+    }
+
+    fn output_metrics(&self, key: &OutputKey) -> Option<OutputMetrics> {
+        match (self, key) {
+            (Self::Wayland(wl), OutputKey::Wayland(oid)) => {
+                wl.outputs.get(oid).map(|h| h.metrics.clone())
+            }
+            (Self::X11(x11), OutputKey::X11(k)) => x11.outputs.get(k).map(|h| h.metrics.clone()),
+            _ => None,
+        }
+    }
+
+    fn output_ready(&self, key: &OutputKey) -> bool {
+        match (self, key) {
+            (Self::Wayland(wl), OutputKey::Wayland(oid)) => wl
+                .outputs
+                .get(oid)
+                .map(|h| {
+                    h.configured && h.metrics.logical_size[0] > 0 && h.metrics.logical_size[1] > 0
+                })
+                .unwrap_or(false),
+            (Self::X11(x11), OutputKey::X11(k)) => x11
+                .outputs
+                .get(k)
+                .map(|h| h.metrics.logical_size[0] > 0 && h.metrics.logical_size[1] > 0)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn raw_handles(&self, key: &OutputKey) -> Option<(RawDisplayHandle, RawWindowHandle)> {
+        match (self, key) {
+            (Self::Wayland(wl), OutputKey::Wayland(oid)) => {
+                wl.outputs.get(oid).and_then(|h| h.raw_handles(&wl.conn))
+            }
+            (Self::X11(x11), OutputKey::X11(k)) => x11.raw_handles(*k),
+            _ => None,
+        }
+    }
+
+    fn direct_pointer(&self, key: &OutputKey) -> (bool, [f32; 2]) {
+        match (self, key) {
+            (Self::Wayland(wl), OutputKey::Wayland(oid)) => wl
+                .outputs
+                .get(oid)
+                .map(|h| (h.direct_pointer_inside, h.direct_pointer_norm))
+                .unwrap_or((false, [0.5, 0.5])),
+            (Self::X11(x11), OutputKey::X11(k)) => x11
+                .outputs
+                .get(k)
+                .map(|h| (h.direct_pointer_inside, h.direct_pointer_norm))
+                .unwrap_or((false, [0.5, 0.5])),
+            _ => (false, [0.5, 0.5]),
+        }
+    }
+}
+
+enum OutputRenderBackend {
+    Wgpu {
+        gpu_surface: OutputGpuSurface,
+        instance: Box<dyn WallpaperInstance>,
+    },
+    Web {
+        host: WebHelperController,
+    },
+}
+
 struct RenderOutput {
-    gpu_surface: OutputGpuSurface,
-    instance: Box<dyn WallpaperInstance>,
+    backend: OutputRenderBackend,
     assignment: OutputAssignment,
     policy: OutputPowerPolicy,
     frame_callback_pending: bool,
@@ -52,7 +147,7 @@ struct RenderOutput {
     estimated_fps: f32,
 }
 
-fn spec_same_kind(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
+fn spec_same_wgpu_kind(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
     match (a, b) {
         (WallpaperSpec::Procedural { .. }, WallpaperSpec::Procedural { .. }) => true,
         (WallpaperSpec::Video { .. }, WallpaperSpec::Video { .. }) => true,
@@ -61,7 +156,7 @@ fn spec_same_kind(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
     }
 }
 
-fn create_wallpaper_instance(
+fn create_wgpu_wallpaper_instance(
     spec: &WallpaperSpec,
     video_pool: &SharedVideoPool,
 ) -> Box<dyn WallpaperInstance> {
@@ -81,17 +176,21 @@ fn create_wallpaper_instance(
                 Box::new(ProceduralWallpaper::from_spec(&WallpaperSpec::default()))
             }
         },
+        WallpaperSpec::Web { .. } => {
+            Box::new(ProceduralWallpaper::from_spec(&WallpaperSpec::default()))
+        }
     }
 }
 
 struct DaemonState {
-    // CRITICAL SAFETY ORDER: `render_outputs` and `gpu` MUST be declared before `wayland`
-    // so `wgpu::Surface`s are dropped before Wayland `LayerSurface`s and `Connection`.
-    render_outputs: HashMap<ObjectId, RenderOutput>,
+    // CRITICAL SAFETY ORDER: `render_outputs` and `gpu` MUST be declared before `display`
+    // so `wgpu::Surface`s and `WebHelperController`s are dropped before Wayland/X11 connections.
+    render_outputs: HashMap<OutputKey, RenderOutput>,
     gpu: Option<GpuContext>,
+    web_audio_monitor: DemandAudioMonitor,
     video_pool: SharedVideoPool,
-    wayland: WaylandAppState,
-    hyprland: HyprlandPolicyState,
+    display: DisplayBackend,
+    compositor: ActiveCompositor,
     config_path: PathBuf,
     config: ActiveConfig,
     socket_path: PathBuf,
@@ -121,13 +220,54 @@ impl DaemonState {
         if self.global_paused_override == Some(false) {
             return OutputPowerPolicy::Active;
         }
-        self.hyprland
-            .evaluate_output_policy(output_name, &self.config.rules)
+        if self.compositor.uses_display_backend_policy() {
+            match &self.display {
+                DisplayBackend::Wayland(wl) => {
+                    wl.evaluate_foreign_toplevel_policy(output_name, &self.config.rules)
+                }
+                DisplayBackend::X11(x11) => {
+                    x11.evaluate_output_policy(output_name, &self.config.rules)
+                }
+            }
+        } else {
+            self.compositor
+                .evaluate_output_policy(output_name, &self.config.rules)
+        }
+    }
+
+    fn query_demand_cursor(&self, output_name: &str) -> Option<(CursorTrackingMode, [f32; 2])> {
+        if !self.config.rules.hyprland_background_parallax {
+            return None;
+        }
+        if self.compositor.is_hyprland() {
+            return self
+                .compositor
+                .query_cursor_normalized(output_name)
+                .map(|p| (CursorTrackingMode::HyprlandDemandSocket, p));
+        }
+        if self.compositor.supports_socket_cursor() {
+            return self
+                .compositor
+                .query_cursor_normalized(output_name)
+                .map(|p| (CursorTrackingMode::CompositorSocket, p));
+        }
+        if let DisplayBackend::X11(x11) = &self.display {
+            return x11
+                .query_cursor_normalized(output_name)
+                .map(|p| (CursorTrackingMode::DirectX11, p));
+        }
+        None
     }
 
     fn build_status(&self) -> DaemonStatus {
-        let mut outputs = Vec::with_capacity(self.wayland.outputs.len());
-        for (output_id, handle) in &self.wayland.outputs {
+        let keys = self.display.output_keys();
+        let mut outputs = Vec::with_capacity(keys.len());
+        let is_wayland = self.display.is_wayland();
+
+        for key in &keys {
+            let Some(metrics) = self.display.output_metrics(key) else {
+                continue;
+            };
             let (
                 assignment,
                 policy,
@@ -136,24 +276,56 @@ impl DaemonState {
                 physical_size,
                 video_backend,
                 presentation_path,
-            ) = if let Some(ro) = self.render_outputs.get(output_id) {
-                (
-                    ro.assignment.clone(),
-                    ro.policy,
-                    ro.cursor_tracking_mode,
-                    ro.estimated_fps,
-                    ro.gpu_surface.size(),
-                    ro.instance.video_backend_name(),
-                    ro.instance.presentation_path_name().to_string(),
-                )
+            ) = if let Some(ro) = self.render_outputs.get(key) {
+                match &ro.backend {
+                    OutputRenderBackend::Wgpu {
+                        gpu_surface,
+                        instance,
+                    } => (
+                        ro.assignment.clone(),
+                        ro.policy,
+                        ro.cursor_tracking_mode,
+                        ro.estimated_fps,
+                        gpu_surface.size(),
+                        instance.video_backend_name(),
+                        instance.presentation_path_name().to_string(),
+                    ),
+                    OutputRenderBackend::Web { .. } => {
+                        let phys = metrics.physical_size(ro.assignment.render_scale);
+                        let fps_est = if matches!(
+                            ro.policy,
+                            OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                        ) {
+                            0.0
+                        } else if ro.assignment.fps_limit > 0 {
+                            ro.assignment.fps_limit as f32
+                        } else {
+                            (metrics.refresh_millihz as f32) / 1000.0
+                        };
+                        let path_name = if is_wayland {
+                            "webkitgtk-layer-shell".to_string()
+                        } else {
+                            "webkitgtk-x11-desktop".to_string()
+                        };
+                        (
+                            ro.assignment.clone(),
+                            ro.policy,
+                            ro.cursor_tracking_mode,
+                            fps_est,
+                            phys,
+                            Some("WebKitGTK 6.0".to_string()),
+                            path_name,
+                        )
+                    }
+                }
             } else {
                 let assignment = self
                     .config
-                    .assignment_for(&handle.metrics.name, &handle.metrics.description);
-                let phys = handle.metrics.physical_size(assignment.render_scale);
+                    .assignment_for(&metrics.name, &metrics.description);
+                let phys = metrics.physical_size(assignment.render_scale);
                 (
                     assignment,
-                    self.effective_policy(&handle.metrics.name),
+                    self.effective_policy(&metrics.name),
                     CursorTrackingMode::Disabled,
                     0.0,
                     phys,
@@ -162,13 +334,14 @@ impl DaemonState {
                 )
             };
 
+            let scale_factor = metrics.scale_factor();
             outputs.push(OutputStatus {
-                name: handle.metrics.name.clone(),
-                description: handle.metrics.description.clone(),
-                logical_size: handle.metrics.logical_size,
+                name: metrics.name,
+                description: metrics.description,
+                logical_size: metrics.logical_size,
                 physical_size,
-                scale_factor: handle.metrics.scale_factor(),
-                refresh_hz: (handle.metrics.refresh_millihz as f32) / 1000.0,
+                scale_factor,
+                refresh_hz: (metrics.refresh_millihz as f32) / 1000.0,
                 policy,
                 assignment,
                 cursor_tracking_mode,
@@ -181,7 +354,7 @@ impl DaemonState {
 
         DaemonStatus {
             pid: std::process::id(),
-            compositor: self.hyprland.compositor_name(),
+            compositor: self.compositor.compositor_name(),
             session_locked: self.session_locked,
             system_suspending: self.system_suspending,
             global_paused_override: self.global_paused_override,
@@ -199,96 +372,223 @@ impl DaemonState {
             .retain_mut(|stream| write_frame(stream, &resp).is_ok());
     }
 
-    fn handle_wayland_events(&mut self) {
-        let events = self.wayland.drain_events();
-        let mut status_changed = false;
+    fn handle_display_events(&mut self) {
+        match &mut self.display {
+            DisplayBackend::Wayland(wl) => {
+                let events = wl.drain_events();
+                let mut status_changed = false;
+                let mut toplevels_changed = false;
 
-        for event in events {
-            match event {
-                WaylandEvent::OutputConfigured { output_id, .. } => {
-                    self.sync_output_surface(&output_id);
-                    status_changed = true;
-                }
-                WaylandEvent::OutputRemoved { output_id } => {
-                    // Drop wgpu::Surface explicitly (already removed in WaylandAppState only
-                    // after compositor destroyed output; ensure no stale GPU surface remains).
-                    self.render_outputs.remove(&output_id);
-                    status_changed = true;
-                }
-                WaylandEvent::FrameReady { output_id, .. } => {
-                    if let Some(ro) = self.render_outputs.get_mut(&output_id) {
-                        ro.frame_callback_pending = false;
+                for event in events {
+                    match event {
+                        WaylandEvent::OutputConfigured { output_id, .. } => {
+                            self.sync_output_surface(&OutputKey::Wayland(output_id));
+                            status_changed = true;
+                        }
+                        WaylandEvent::OutputRemoved { output_id } => {
+                            self.render_outputs.remove(&OutputKey::Wayland(output_id));
+                            status_changed = true;
+                        }
+                        WaylandEvent::FrameReady { output_id, .. } => {
+                            let key = OutputKey::Wayland(output_id);
+                            if let Some(ro) = self.render_outputs.get_mut(&key) {
+                                ro.frame_callback_pending = false;
+                            }
+                            self.render_or_schedule_output(&key);
+                        }
+                        WaylandEvent::PointerActivity {
+                            output_id,
+                            normalized,
+                            ..
+                        } => {
+                            let key = OutputKey::Wayland(output_id);
+                            if let Some(ro) = self.render_outputs.get_mut(&key) {
+                                ro.last_pointer = normalized;
+                            }
+                        }
+                        WaylandEvent::ToplevelsChanged => {
+                            toplevels_changed = true;
+                        }
                     }
-                    self.render_or_schedule_output(&output_id);
                 }
-                WaylandEvent::PointerActivity {
-                    output_id,
-                    normalized,
-                    ..
-                } => {
-                    if let Some(ro) = self.render_outputs.get_mut(&output_id) {
-                        ro.last_pointer = normalized;
-                    }
+
+                if toplevels_changed && self.compositor.uses_display_backend_policy() {
+                    self.refresh_all_policies();
+                } else if status_changed {
+                    self.broadcast_status();
                 }
             }
-        }
+            DisplayBackend::X11(x11) => {
+                let events = x11.drain_events();
+                let mut status_changed = false;
+                let mut policy_changed = false;
 
-        if status_changed {
-            self.broadcast_status();
+                for event in events {
+                    match event {
+                        X11Event::OutputConfigured { output_key, .. } => {
+                            self.sync_output_surface(&OutputKey::X11(output_key));
+                            status_changed = true;
+                        }
+                        X11Event::OutputRemoved { output_key } => {
+                            self.render_outputs.remove(&OutputKey::X11(output_key));
+                            status_changed = true;
+                        }
+                        X11Event::PolicyChanged => {
+                            policy_changed = true;
+                        }
+                        X11Event::PointerActivity {
+                            output_key,
+                            normalized,
+                            ..
+                        } => {
+                            let key = OutputKey::X11(output_key);
+                            if let Some(ro) = self.render_outputs.get_mut(&key) {
+                                ro.last_pointer = normalized;
+                            }
+                        }
+                    }
+                }
+
+                if policy_changed && self.compositor.uses_display_backend_policy() {
+                    self.refresh_all_policies();
+                } else if status_changed {
+                    self.broadcast_status();
+                }
+            }
         }
     }
 
-    fn sync_output_surface(&mut self, output_id: &ObjectId) {
+    fn sync_output_surface(&mut self, key: &OutputKey) {
         if self.system_suspending {
             return;
         }
-        let (output_name, output_desc, logical_size, scale_factor, physical_size, raw_handles) = {
-            let Some(handle) = self.wayland.outputs.get(output_id) else {
-                return;
-            };
-            if !handle.configured
-                || handle.metrics.logical_size[0] == 0
-                || handle.metrics.logical_size[1] == 0
-            {
-                return;
-            }
-            let assignment = self
-                .config
-                .assignment_for(&handle.metrics.name, &handle.metrics.description);
-            let phys = handle.metrics.physical_size(assignment.render_scale);
-            (
-                handle.metrics.name.clone(),
-                handle.metrics.description.clone(),
-                handle.metrics.logical_size,
-                handle.metrics.scale_factor(),
-                phys,
-                handle.raw_handles(&self.wayland.conn),
-            )
+        let Some(metrics) = self.display.output_metrics(key) else {
+            return;
         };
+        if !self.display.output_ready(key) {
+            return;
+        }
 
-        let assignment = self.config.assignment_for(&output_name, &output_desc);
-        let policy = self.effective_policy(&output_name);
+        let assignment = self
+            .config
+            .assignment_for(&metrics.name, &metrics.description);
+        let policy = self.effective_policy(&metrics.name);
+        let paused = matches!(
+            policy,
+            OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+        );
 
-        if let Some(ro) = self.render_outputs.get_mut(output_id) {
-            if !spec_same_kind(&ro.assignment.wallpaper, &assignment.wallpaper) {
-                ro.instance.release_gpu_resources();
-                ro.instance = create_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
-            } else {
-                ro.instance.apply_spec(&assignment.wallpaper);
+        // Branch A: On-demand WebKitGTK Web wallpaper helper.
+        if matches!(assignment.wallpaper, WallpaperSpec::Web { .. }) {
+            let fps_hint = Self::effective_fps_cap(policy, assignment.fps_limit)
+                .unwrap_or_else(|| ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16);
+
+            if let Some(ro) = self.render_outputs.get_mut(key)
+                && let OutputRenderBackend::Web { host } = &mut ro.backend
+                && host.matches_source(&assignment.wallpaper)
+            {
+                host.apply_spec(&assignment.wallpaper);
+                host.set_paused(paused);
+                host.set_fps_hint(fps_hint);
+                ro.assignment = assignment;
+                ro.policy = policy;
+                return;
             }
-            ro.assignment = assignment.clone();
-            ro.policy = policy;
-            ro.instance.set_paused(matches!(
-                policy,
-                OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
-            ));
-            ro.force_redraw = true;
-            if let Some(gpu) = &self.gpu {
-                ro.gpu_surface.resize(gpu, physical_size);
+
+            // Transitioning from Wgpu (or another Web wallpaper): drop previous backend FIRST!
+            let was_wgpu = self
+                .render_outputs
+                .get(key)
+                .map(|r| matches!(r.backend, OutputRenderBackend::Wgpu { .. }))
+                .unwrap_or(false);
+            if let Some(mut old) = self.render_outputs.remove(key)
+                && let OutputRenderBackend::Wgpu { instance, .. } = &mut old.backend
+            {
+                instance.release_gpu_resources();
+            }
+
+            match (&mut self.display, key) {
+                (DisplayBackend::Wayland(wl), OutputKey::Wayland(oid)) if was_wgpu => {
+                    // Release mapped wl_buffer on our own Layer::Background surface so
+                    // vitrail-web-helper owns the sole mapped background surface on this output.
+                    wl.reset_output_surface_unmapped(oid);
+                }
+                (DisplayBackend::X11(x11), OutputKey::X11(xk)) => {
+                    x11.set_output_window_visible(*xk, false);
+                }
+                _ => {}
+            }
+
+            match WebHelperController::spawn(
+                &metrics.name,
+                metrics.logical_origin,
+                metrics.logical_size,
+                &assignment.wallpaper,
+                fps_hint,
+                paused,
+            ) {
+                Ok(host) => {
+                    self.render_outputs.insert(
+                        key.clone(),
+                        RenderOutput {
+                            backend: OutputRenderBackend::Web { host },
+                            assignment,
+                            policy,
+                            frame_callback_pending: false,
+                            throttle_timer_scheduled: false,
+                            force_redraw: false,
+                            last_frame_at: Instant::now(),
+                            last_pointer: [0.5, 0.5],
+                            cursor_tracking_mode: CursorTrackingMode::Disabled,
+                            estimated_fps: 0.0,
+                        },
+                    );
+                }
+                Err(err) => {
+                    error!(%err, output = %metrics.name, "failed spawning vitrail-web-helper");
+                }
+            }
+            return;
+        }
+
+        // Branch B: Native wgpu rendering (Procedural, Video, 2D Scene).
+        if let (DisplayBackend::X11(x11), OutputKey::X11(xk)) = (&self.display, key) {
+            x11.set_output_window_visible(*xk, true);
+        }
+
+        let physical_size = metrics.physical_size(assignment.render_scale);
+
+        // If previously running Web helper, stop & remove it before creating OutputGpuSurface.
+        if let Some(existing) = self.render_outputs.get(key)
+            && matches!(existing.backend, OutputRenderBackend::Web { .. })
+        {
+            self.render_outputs.remove(key);
+        }
+
+        if let Some(ro) = self.render_outputs.get_mut(key) {
+            if let OutputRenderBackend::Wgpu {
+                gpu_surface,
+                instance,
+            } = &mut ro.backend
+            {
+                if !spec_same_wgpu_kind(&ro.assignment.wallpaper, &assignment.wallpaper) {
+                    instance.release_gpu_resources();
+                    *instance =
+                        create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+                } else {
+                    instance.apply_spec(&assignment.wallpaper);
+                }
+                ro.assignment = assignment.clone();
+                ro.policy = policy;
+                instance.set_paused(paused);
+                ro.force_redraw = true;
+                if let Some(gpu) = &self.gpu {
+                    gpu_surface.resize(gpu, physical_size);
+                }
             }
         } else {
-            let Some((raw_display, raw_window)) = raw_handles else {
-                warn!(output = %output_name, "failed to extract Wayland raw handles");
+            let Some((raw_display, raw_window)) = self.display.raw_handles(key) else {
+                warn!(output = %metrics.name, "failed to extract display raw handles");
                 return;
             };
             if let Err(err) = self.ensure_gpu() {
@@ -296,37 +596,37 @@ impl DaemonState {
                 return;
             }
             let gpu = self.gpu.as_ref().expect("gpu initialized");
-            // SAFETY: `DaemonState` drops `render_outputs` before `wayland`, and
+            // SAFETY: `DaemonState` drops `render_outputs` before `display`, and
             // `OutputRemoved` / `PrepareForSleep` explicitly drop `OutputGpuSurface` first.
             let gpu_surface =
                 match unsafe { OutputGpuSurface::new(gpu, raw_display, raw_window, physical_size) }
                 {
                     Ok(s) => s,
                     Err(err) => {
-                        error!(%err, output = %output_name, "failed to create wgpu surface");
+                        error!(%err, output = %metrics.name, "failed to create wgpu surface");
                         return;
                     }
                 };
 
-            let mut instance = create_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
-            instance.set_paused(matches!(
-                policy,
-                OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
-            ));
+            let mut instance =
+                create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+            instance.set_paused(paused);
 
             info!(
-                output = %output_name,
-                logical = ?logical_size,
+                output = %metrics.name,
+                logical = ?metrics.logical_size,
                 physical = ?physical_size,
-                scale = scale_factor,
+                scale = metrics.scale_factor(),
                 "bound output surface to wgpu renderer"
             );
 
             self.render_outputs.insert(
-                output_id.clone(),
+                key.clone(),
                 RenderOutput {
-                    gpu_surface,
-                    instance,
+                    backend: OutputRenderBackend::Wgpu {
+                        gpu_surface,
+                        instance,
+                    },
                     assignment,
                     policy,
                     frame_callback_pending: false,
@@ -340,7 +640,7 @@ impl DaemonState {
             );
         }
 
-        self.render_or_schedule_output(output_id);
+        self.render_or_schedule_output(key);
     }
 
     fn effective_fps_cap(policy: OutputPowerPolicy, assignment_cap: u16) -> Option<u16> {
@@ -363,33 +663,46 @@ impl DaemonState {
         }
     }
 
-    fn render_or_schedule_output(&mut self, output_id: &ObjectId) {
+    fn render_or_schedule_output(&mut self, key: &OutputKey) {
         if self.system_suspending {
             return;
         }
-        let Some(handle) = self.wayland.outputs.get(output_id) else {
+        let Some(metrics) = self.display.output_metrics(key) else {
             return;
         };
-        let output_name = handle.metrics.name.clone();
-        let direct_pointer_inside = handle.direct_pointer_inside;
-        let direct_pointer_norm = handle.direct_pointer_norm;
+        let (direct_pointer_inside, direct_pointer_norm) = self.display.direct_pointer(key);
+        let new_policy = self.effective_policy(&metrics.name);
+        let demand_cursor = self.query_demand_cursor(&metrics.name);
+        let is_wayland = self.display.is_wayland();
 
-        let new_policy = self.effective_policy(&output_name);
-        let Some(ro) = self.render_outputs.get_mut(output_id) else {
+        let Some(ro) = self.render_outputs.get_mut(key) else {
             return;
         };
         ro.policy = new_policy;
 
-        if matches!(
+        let paused = matches!(
             new_policy,
             OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
-        ) {
-            ro.instance.set_paused(true);
+        );
+
+        let OutputRenderBackend::Wgpu {
+            gpu_surface,
+            instance,
+        } = &mut ro.backend
+        else {
+            if let OutputRenderBackend::Web { host } = &mut ro.backend {
+                host.set_paused(paused);
+            }
+            return;
+        };
+
+        if paused {
+            instance.set_paused(true);
             ro.estimated_fps = 0.0;
             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
             return;
         }
-        ro.instance.set_paused(false);
+        instance.set_paused(false);
 
         if ro.frame_callback_pending {
             return;
@@ -398,23 +711,20 @@ impl DaemonState {
         let now = Instant::now();
         let dt_check = now.saturating_duration_since(ro.last_frame_at);
 
-        // Skip redundant GPU render passes & Wayland commits for video wallpapers when
-        // no new decoded video frame has arrived yet (e.g., 30 FPS video on a 180 Hz display).
-        if !ro.force_redraw && !ro.instance.poll_frame_ready(dt_check) {
+        if !ro.force_redraw && !instance.poll_frame_ready(dt_check) {
             if !ro.throttle_timer_scheduled {
                 ro.throttle_timer_scheduled = true;
-                let delay = ro
-                    .instance
+                let delay = instance
                     .next_wakeup_delay()
                     .unwrap_or(Duration::from_millis(8));
-                let oid = output_id.clone();
+                let k = key.clone();
                 let _ = self.loop_handle.insert_source(
                     Timer::from_duration(delay),
                     move |_, _, state: &mut DaemonState| {
-                        if let Some(r) = state.render_outputs.get_mut(&oid) {
+                        if let Some(r) = state.render_outputs.get_mut(&k) {
                             r.throttle_timer_scheduled = false;
                         }
-                        state.render_or_schedule_output(&oid);
+                        state.render_or_schedule_output(&k);
                         TimeoutAction::Drop
                     },
                 );
@@ -432,14 +742,14 @@ impl DaemonState {
                 if !ro.throttle_timer_scheduled {
                     ro.throttle_timer_scheduled = true;
                     let delay = min_interval - elapsed;
-                    let oid = output_id.clone();
+                    let k = key.clone();
                     let _ = self.loop_handle.insert_source(
                         Timer::from_duration(delay),
                         move |_, _, state: &mut DaemonState| {
-                            if let Some(r) = state.render_outputs.get_mut(&oid) {
+                            if let Some(r) = state.render_outputs.get_mut(&k) {
                                 r.throttle_timer_scheduled = false;
                             }
-                            state.render_or_schedule_output(&oid);
+                            state.render_or_schedule_output(&k);
                             TimeoutAction::Drop
                         },
                     );
@@ -448,25 +758,22 @@ impl DaemonState {
             }
         }
 
-        // Demand-driven cursor tracking: zero IPC queries unless wallpaper uses pointer AND
-        // output is Active AND direct Wayland pointer is not already on the background surface.
-        let target_pointer = if !ro.instance.needs_pointer()
-            || new_policy != OutputPowerPolicy::Active
+        let target_pointer = if !instance.needs_pointer() || new_policy != OutputPowerPolicy::Active
         {
             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
             ro.last_pointer
         } else if direct_pointer_inside {
-            ro.cursor_tracking_mode = CursorTrackingMode::DirectWayland;
+            ro.cursor_tracking_mode = if is_wayland {
+                CursorTrackingMode::DirectWayland
+            } else {
+                CursorTrackingMode::DirectX11
+            };
             ro.last_pointer = direct_pointer_norm;
             direct_pointer_norm
-        } else if self.config.rules.hyprland_background_parallax && self.hyprland.is_hyprland() {
-            ro.cursor_tracking_mode = CursorTrackingMode::HyprlandDemandSocket;
-            if let Some(p) = self.hyprland.query_cursor_normalized(&output_name) {
-                ro.last_pointer = p;
-                p
-            } else {
-                ro.last_pointer
-            }
+        } else if let Some((mode, p)) = demand_cursor {
+            ro.cursor_tracking_mode = mode;
+            ro.last_pointer = p;
+            p
         } else {
             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
             ro.last_pointer
@@ -483,33 +790,33 @@ impl DaemonState {
             };
         }
 
-        ro.instance.update(dt, target_pointer);
+        instance.update(dt, target_pointer);
 
         let Some(gpu) = &self.gpu else {
             return;
         };
 
-        let frame = match ro.gpu_surface.acquire_frame() {
+        let frame = match gpu_surface.acquire_frame() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                debug!(output = %output_name, "reconfiguring lost/outdated wgpu surface");
-                ro.gpu_surface.reconfigure(gpu);
-                match ro.gpu_surface.acquire_frame() {
+                debug!(output = %metrics.name, "reconfiguring lost/outdated wgpu surface");
+                gpu_surface.reconfigure(gpu);
+                match gpu_surface.acquire_frame() {
                     wgpu::CurrentSurfaceTexture::Success(f)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     other => {
-                        warn!(?other, output = %output_name, "surface recovery failed on retry");
+                        warn!(?other, output = %metrics.name, "surface recovery failed on retry");
                         return;
                     }
                 }
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                debug!(output = %output_name, "surface acquire skipped (timeout/occluded)");
+                debug!(output = %metrics.name, "surface acquire skipped (timeout/occluded)");
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                error!(output = %output_name, "wgpu surface validation error");
+                error!(output = %metrics.name, "wgpu surface validation error");
                 return;
             }
         };
@@ -517,66 +824,162 @@ impl DaemonState {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let format = ro.gpu_surface.format();
-        let phys = ro.gpu_surface.size();
-        if let Err(err) = ro.instance.render(gpu, &view, format, phys) {
-            error!(%err, output = %output_name, "wallpaper render failed");
+        let format = gpu_surface.format();
+        let phys = gpu_surface.size();
+        if let Err(err) = instance.render(gpu, &view, format, phys) {
+            error!(%err, output = %metrics.name, "wallpaper render failed");
             drop(frame);
             return;
         }
 
-        // CRITICAL Wayland + Vulkan invariant:
-        // Queue `wp_viewport.set_destination`, `set_opaque_region`, and `wl_surface.frame()`
-        // and flush the Wayland display connection BEFORE `frame.present()`, because Vulkan's
-        // `vkQueuePresentKHR` performs the `wl_surface.commit()` that latches them.
-        let handle = self.wayland.outputs.get(output_id).expect("output exists");
-        handle.prepare_present(&self.wayland.compositor_state, &self.wayland.qh, true);
-        let _ = self.wayland.conn.flush();
-        ro.frame_callback_pending = true;
+        match (&self.display, key) {
+            (DisplayBackend::Wayland(wl), OutputKey::Wayland(oid)) => {
+                // CRITICAL Wayland + Vulkan invariant: queue wp_viewport + wl_surface.frame()
+                // and flush BEFORE vkQueuePresentKHR latches them.
+                if let Some(handle) = wl.outputs.get(oid) {
+                    handle.prepare_present(&wl.compositor_state, &wl.qh, true);
+                    let _ = wl.conn.flush();
+                    ro.frame_callback_pending = true;
+                }
+                gpu.queue.present(frame);
+            }
+            (DisplayBackend::X11(_), OutputKey::X11(_)) => {
+                gpu.queue.present(frame);
+                if !ro.throttle_timer_scheduled {
+                    ro.throttle_timer_scheduled = true;
+                    let hz = ((metrics.refresh_millihz as f64) / 1000.0).clamp(24.0, 240.0);
+                    let interval = Duration::from_secs_f64(1.0 / hz);
+                    let k = key.clone();
+                    let _ = self.loop_handle.insert_source(
+                        Timer::from_duration(interval),
+                        move |_, _, state: &mut DaemonState| {
+                            if let Some(r) = state.render_outputs.get_mut(&k) {
+                                r.throttle_timer_scheduled = false;
+                            }
+                            state.render_or_schedule_output(&k);
+                            TimeoutAction::Drop
+                        },
+                    );
+                }
+            }
+            _ => {
+                gpu.queue.present(frame);
+            }
+        }
+    }
 
-        gpu.queue.present(frame);
+    /// 30 Hz demand-driven feeder for active `WallpaperSpec::Web` helpers:
+    /// opens `@DEFAULT_MONITOR@` FFT ONLY when a Web wallpaper called `wallpaperRegisterAudioListener`,
+    /// and forwards cursor coordinates ONLY when it attached `mousemove`/`pointermove` listeners.
+    fn tick_web_helpers(&mut self) {
+        let mut any_web_needs_audio = false;
+        let mut web_cursor_targets: Vec<(OutputKey, String)> = Vec::new();
+
+        for (key, ro) in &mut self.render_outputs {
+            if let OutputRenderBackend::Web { host } = &mut ro.backend {
+                host.check_exited();
+                if !matches!(
+                    ro.policy,
+                    OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                ) {
+                    if host.needs_audio() {
+                        any_web_needs_audio = true;
+                    }
+                    if host.needs_pointer()
+                        && ro.policy == OutputPowerPolicy::Active
+                        && let Some(metrics) = self.display.output_metrics(key)
+                    {
+                        web_cursor_targets.push((key.clone(), metrics.name));
+                    }
+                }
+            }
+        }
+
+        self.web_audio_monitor.set_active(any_web_needs_audio);
+        if any_web_needs_audio {
+            let spectrum = self.web_audio_monitor.snapshot();
+            for ro in self.render_outputs.values_mut() {
+                if let OutputRenderBackend::Web { host } = &mut ro.backend
+                    && !matches!(
+                        ro.policy,
+                        OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                    )
+                    && host.needs_audio()
+                {
+                    host.send_audio_spectrum(&spectrum);
+                }
+            }
+        }
+
+        for (key, out_name) in web_cursor_targets {
+            if let Some((mode, uv)) = self.query_demand_cursor(&out_name)
+                && let Some(ro) = self.render_outputs.get_mut(&key)
+                && let OutputRenderBackend::Web { host } = &mut ro.backend
+            {
+                ro.cursor_tracking_mode = mode;
+                host.send_cursor(uv);
+            }
+        }
     }
 
     fn refresh_all_policies(&mut self) {
-        let output_ids: Vec<ObjectId> = self.wayland.outputs.keys().cloned().collect();
-        for oid in output_ids {
-            let Some(handle) = self.wayland.outputs.get(&oid) else {
+        let keys = self.display.output_keys();
+        for key in keys {
+            let Some(metrics) = self.display.output_metrics(&key) else {
                 continue;
             };
-            let new_policy = self.effective_policy(&handle.metrics.name);
-            let should_kick = if let Some(ro) = self.render_outputs.get_mut(&oid) {
+            let new_policy = self.effective_policy(&metrics.name);
+            let paused = matches!(
+                new_policy,
+                OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+            );
+
+            let should_kick = if let Some(ro) = self.render_outputs.get_mut(&key) {
                 let prev = ro.policy;
                 ro.policy = new_policy;
-                if matches!(
-                    new_policy,
-                    OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
-                ) {
-                    ro.instance.set_paused(true);
-                    ro.estimated_fps = 0.0;
-                    ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
-                    false
-                } else {
-                    ro.instance.set_paused(false);
-                    matches!(
-                        prev,
-                        OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
-                    ) || !ro.frame_callback_pending
+                match &mut ro.backend {
+                    OutputRenderBackend::Wgpu { instance, .. } => {
+                        if paused {
+                            instance.set_paused(true);
+                            ro.estimated_fps = 0.0;
+                            ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
+                            false
+                        } else {
+                            instance.set_paused(false);
+                            matches!(
+                                prev,
+                                OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                            ) || !ro.frame_callback_pending
+                        }
+                    }
+                    OutputRenderBackend::Web { host } => {
+                        host.set_paused(paused);
+                        if paused {
+                            ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
+                        }
+                        let fps_hint = Self::effective_fps_cap(new_policy, ro.assignment.fps_limit)
+                            .unwrap_or_else(|| {
+                                ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16
+                            });
+                        host.set_fps_hint(fps_hint);
+                        false
+                    }
                 }
             } else {
                 false
             };
 
             if should_kick {
-                self.render_or_schedule_output(&oid);
+                self.render_or_schedule_output(&key);
             }
         }
         self.broadcast_status();
     }
 
     fn apply_config_to_outputs(&mut self) {
-        let output_ids: Vec<ObjectId> = self.wayland.outputs.keys().cloned().collect();
-        for oid in output_ids {
-            self.sync_output_surface(&oid);
+        let keys = self.display.output_keys();
+        for key in keys {
+            self.sync_output_surface(&key);
         }
         self.refresh_all_policies();
     }
@@ -584,7 +987,21 @@ impl DaemonState {
     fn handle_platform_event(&mut self, evt: PlatformEvent) {
         match evt {
             PlatformEvent::HyprlandState(snapshot) => {
-                self.hyprland.snapshot = snapshot;
+                if let ActiveCompositor::Hyprland(h) = &mut self.compositor {
+                    h.snapshot = snapshot;
+                }
+                self.refresh_all_policies();
+            }
+            PlatformEvent::SwayState(snapshot) => {
+                if let ActiveCompositor::Sway(s) = &mut self.compositor {
+                    s.snapshot = snapshot;
+                }
+                self.refresh_all_policies();
+            }
+            PlatformEvent::NiriState(snapshot) => {
+                if let ActiveCompositor::Niri(n) = &mut self.compositor {
+                    n.snapshot = snapshot;
+                }
                 self.refresh_all_policies();
             }
             PlatformEvent::SessionLockChanged(locked) => {
@@ -593,10 +1010,18 @@ impl DaemonState {
                 self.refresh_all_policies();
             }
             PlatformEvent::PrepareForSleep(gate) => {
-                info!("draining all GPU surfaces before system suspend");
+                info!("draining all GPU surfaces and stopping web helpers before system suspend");
                 self.system_suspending = true;
+                self.web_audio_monitor.set_active(false);
                 for ro in self.render_outputs.values_mut() {
-                    ro.instance.release_gpu_resources();
+                    match &mut ro.backend {
+                        OutputRenderBackend::Wgpu { instance, .. } => {
+                            instance.release_gpu_resources();
+                        }
+                        OutputRenderBackend::Web { host } => {
+                            host.stop();
+                        }
+                    }
                 }
                 // Drop all wgpu::Surfaces BEFORE dropping the GpuContext.
                 self.render_outputs.clear();
@@ -605,9 +1030,13 @@ impl DaemonState {
                 gate.mark_drained();
             }
             PlatformEvent::ResumeFromSleep => {
-                info!("recreating GPU context and Wayland surfaces after resume");
+                info!("recreating GPU context and display surfaces after resume");
                 self.system_suspending = false;
-                self.wayland.recreate_all_surfaces();
+                match &mut self.display {
+                    DisplayBackend::Wayland(wl) => wl.recreate_all_surfaces(),
+                    DisplayBackend::X11(x11) => x11.recreate_all_outputs(),
+                }
+                self.apply_config_to_outputs();
                 self.broadcast_status();
             }
         }
@@ -697,18 +1126,33 @@ impl DaemonState {
 
     fn shutdown_cleanly(&mut self) {
         info!("shutting down vitraild cleanly");
+        self.web_audio_monitor.set_active(false);
         for ro in self.render_outputs.values_mut() {
-            ro.instance.release_gpu_resources();
+            match &mut ro.backend {
+                OutputRenderBackend::Wgpu { instance, .. } => {
+                    instance.release_gpu_resources();
+                }
+                OutputRenderBackend::Web { host } => {
+                    host.stop();
+                }
+            }
         }
-        // Drop GPU surfaces strictly before Wayland surfaces & Connection.
+        // Drop GPU surfaces strictly before Wayland/X11 surfaces & connections.
         self.render_outputs.clear();
         self.gpu = None;
 
-        let output_ids: Vec<ObjectId> = self.wayland.outputs.keys().cloned().collect();
-        for oid in output_ids {
-            self.wayland.remove_output_surface(&oid);
+        match &mut self.display {
+            DisplayBackend::Wayland(wl) => {
+                let output_ids: Vec<ObjectId> = wl.outputs.keys().cloned().collect();
+                for oid in output_ids {
+                    wl.remove_output_surface(&oid);
+                }
+                let _ = wl.conn.flush();
+            }
+            DisplayBackend::X11(x11) => {
+                x11.destroy_all_windows();
+            }
         }
-        let _ = self.wayland.conn.flush();
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -756,17 +1200,82 @@ fn main() -> Result<()> {
     });
 
     let listener = bind_ipc_socket(&socket_path)?;
-    let (wayland, event_queue) = WaylandAppState::connect()?;
-    let hypr_endpoints = HyprlandEndpoints::discover();
-    let hyprland = HyprlandPolicyState::new(hypr_endpoints.clone());
 
     let mut event_loop: EventLoop<'static, DaemonState> =
         EventLoop::try_new().context("creating calloop event loop")?;
     let loop_handle = event_loop.handle();
 
+    let display = match WaylandAppState::connect() {
+        Ok((wayland, event_queue)) => {
+            loop_handle
+                .insert_source(
+                    WaylandSource::new(wayland.conn.clone(), event_queue),
+                    |_, queue, state: &mut DaemonState| {
+                        if let DisplayBackend::Wayland(wl) = &mut state.display {
+                            queue.dispatch_pending(wl)
+                        } else {
+                            Ok(0)
+                        }
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("registering WaylandSource: {e}"))?;
+            DisplayBackend::Wayland(Box::new(wayland))
+        }
+        Err(wl_err) => {
+            warn!(
+                %wl_err,
+                "Wayland zwlr_layer_shell_v1 unavailable; attempting X11 RandR + EWMH desktop fallback"
+            );
+            let x11 = X11AppState::connect().with_context(|| {
+                format!(
+                    "failed both Wayland ({wl_err}) and X11 fallback (is WAYLAND_DISPLAY or DISPLAY set?)"
+                )
+            })?;
+            let x11_fd = x11
+                .raw_fd()
+                .try_clone_to_owned()
+                .context("cloning XCB fd for calloop")?;
+            loop_handle
+                .insert_source(
+                    Generic::new(x11_fd, Interest::READ, Mode::Level),
+                    |_, _, state: &mut DaemonState| {
+                        if let DisplayBackend::X11(x) = &mut state.display
+                            && let Err(err) = x.dispatch_pending()
+                        {
+                            warn!(%err, "X11 event dispatch error");
+                        }
+                        Ok(PostAction::Continue)
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("registering X11 calloop source: {e}"))?;
+            DisplayBackend::X11(Box::new(x11))
+        }
+    };
+
+    let hypr_ep = HyprlandEndpoints::discover();
+    let sway_ep = SwayEndpoints::discover();
+    let niri_ep = NiriEndpoints::discover();
+    let compositor = ActiveCompositor::discover(
+        display.is_wayland(),
+        hypr_ep.clone(),
+        sway_ep.clone(),
+        niri_ep.clone(),
+    );
+
     let (platform_tx, platform_rx) = calloop::channel::channel::<PlatformEvent>();
-    if let Some(ep) = hypr_endpoints {
-        spawn_hyprland_observer(ep, platform_tx.clone());
+    match &compositor {
+        ActiveCompositor::Hyprland(_) => {
+            if let Some(ep) = hypr_ep {
+                spawn_hyprland_observer(ep, platform_tx.clone());
+            }
+        }
+        ActiveCompositor::Sway(s) => {
+            spawn_sway_observer(s.endpoints().clone(), platform_tx.clone());
+        }
+        ActiveCompositor::Niri(n) => {
+            spawn_niri_observer(n.endpoints().clone(), platform_tx.clone());
+        }
+        ActiveCompositor::WaylandGeneric { .. } | ActiveCompositor::X11Generic { .. } => {}
     }
     spawn_logind_observers(platform_tx);
 
@@ -777,13 +1286,6 @@ fn main() -> Result<()> {
             }
         })
         .map_err(|e| anyhow::anyhow!("registering platform channel: {e}"))?;
-
-    loop_handle
-        .insert_source(
-            WaylandSource::new(wayland.conn.clone(), event_queue),
-            |_, queue, state: &mut DaemonState| queue.dispatch_pending(&mut state.wayland),
-        )
-        .map_err(|e| anyhow::anyhow!("registering WaylandSource: {e}"))?;
 
     loop_handle
         .insert_source(
@@ -826,12 +1328,33 @@ fn main() -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("registering telemetry timer: {e}"))?;
 
+    // Demand-driven 30 Hz audio FFT & cursor feeder for active Web helpers (no-op when no Web active).
+    loop_handle
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(33)),
+            |_, _, state: &mut DaemonState| {
+                if state
+                    .render_outputs
+                    .values()
+                    .any(|r| matches!(r.backend, OutputRenderBackend::Web { .. }))
+                {
+                    state.tick_web_helpers();
+                    TimeoutAction::ToDuration(Duration::from_millis(33))
+                } else {
+                    state.web_audio_monitor.set_active(false);
+                    TimeoutAction::ToDuration(Duration::from_millis(250))
+                }
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("registering web helper feeder timer: {e}"))?;
+
     let mut state = DaemonState {
         render_outputs: HashMap::new(),
         gpu: None,
+        web_audio_monitor: DemandAudioMonitor::new(),
         video_pool: SharedVideoPool::new(),
-        wayland,
-        hyprland,
+        display,
+        compositor,
         config_path,
         config,
         socket_path: socket_path.clone(),
@@ -845,17 +1368,19 @@ fn main() -> Result<()> {
 
     info!(
         socket = %socket_path.display(),
-        compositor = %state.hyprland.compositor_name(),
+        compositor = %state.compositor.compositor_name(),
+        backend = if state.display.is_wayland() { "wayland" } else { "x11" },
         "vitraild ready"
     );
 
-    // Flush any layer surfaces created during the initial Wayland roundtrip and drain events.
-    let _ = state.wayland.conn.flush();
-    state.handle_wayland_events();
+    if let DisplayBackend::Wayland(wl) = &state.display {
+        let _ = wl.conn.flush();
+    }
+    state.handle_display_events();
 
     while state.running {
         event_loop.dispatch(Some(Duration::from_millis(500)), &mut state)?;
-        state.handle_wayland_events();
+        state.handle_display_events();
     }
 
     state.shutdown_cleanly();

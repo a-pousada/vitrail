@@ -68,7 +68,7 @@ pub fn render_rules_tab(
             primary_color,
             accent_color,
         ),
-        WallpaperSpec::Video { .. } | WallpaperSpec::Scene { .. } => (
+        WallpaperSpec::Video { .. } | WallpaperSpec::Scene { .. } | WallpaperSpec::Web { .. } => (
             ProceduralPreset::StainedGlass,
             1.0,
             true,

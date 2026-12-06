@@ -160,7 +160,7 @@ impl VitrailApp {
                                     false
                                 }
                             }
-                            WallpaperSpec::Scene { .. } => false,
+                            WallpaperSpec::Scene { .. } | WallpaperSpec::Web { .. } => false,
                         }
                     };
                     if changed {
@@ -207,6 +207,9 @@ impl VitrailApp {
                                 volume: cur_vol, ..
                             }
                             | WallpaperSpec::Scene {
+                                volume: cur_vol, ..
+                            }
+                            | WallpaperSpec::Web {
                                 volume: cur_vol, ..
                             } => {
                                 if (*cur_vol - vol).abs() > 0.005 {
@@ -340,7 +343,9 @@ impl VitrailApp {
 
     pub(crate) fn find_entry_for_spec(&self, spec: &WallpaperSpec) -> Option<&CatalogEntry> {
         let path = match spec {
-            WallpaperSpec::Video { path, .. } | WallpaperSpec::Scene { path, .. } => path,
+            WallpaperSpec::Video { path, .. }
+            | WallpaperSpec::Scene { path, .. }
+            | WallpaperSpec::Web { path, .. } => path,
             WallpaperSpec::Procedural { .. } => return None,
         };
         self.all_catalog_entries
@@ -354,7 +359,9 @@ impl VitrailApp {
         }
         match spec {
             WallpaperSpec::Procedural { preset, .. } => preset.display_name().to_string(),
-            WallpaperSpec::Video { path, .. } | WallpaperSpec::Scene { path, .. } => path
+            WallpaperSpec::Video { path, .. }
+            | WallpaperSpec::Scene { path, .. }
+            | WallpaperSpec::Web { path, .. } => path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Wallpaper")
@@ -383,7 +390,9 @@ impl VitrailApp {
     pub(crate) fn entry_matches_editing(&self, entry: &CatalogEntry) -> bool {
         match &self.editing_assignment.wallpaper {
             WallpaperSpec::Video { path, .. } => *path == entry.entry_path,
-            WallpaperSpec::Scene { path, .. } => *path == entry.root_dir,
+            WallpaperSpec::Scene { path, .. } | WallpaperSpec::Web { path, .. } => {
+                *path == entry.root_dir
+            }
             WallpaperSpec::Procedural { .. } => false,
         }
     }
@@ -401,7 +410,9 @@ impl VitrailApp {
             if let Some(a) = assignment {
                 return match &a.wallpaper {
                     WallpaperSpec::Video { path, .. } => *path == entry.entry_path,
-                    WallpaperSpec::Scene { path, .. } => *path == entry.root_dir,
+                    WallpaperSpec::Scene { path, .. } | WallpaperSpec::Web { path, .. } => {
+                        *path == entry.root_dir
+                    }
                     WallpaperSpec::Procedural { .. } => false,
                 };
             }
@@ -427,8 +438,10 @@ impl VitrailApp {
 
     fn is_inspected_entry_scene_and_inactive(&self) -> bool {
         if let Some(entry) = self.inspected_entry() {
-            entry.wallpaper_type == WorkshopWallpaperType::Scene
-                && !self.entry_matches_editing(entry)
+            matches!(
+                entry.wallpaper_type,
+                WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web
+            ) && !self.entry_matches_editing(entry)
         } else {
             false
         }
@@ -437,7 +450,8 @@ impl VitrailApp {
     pub(crate) fn inspected_scene_audio(&self) -> (bool, f32) {
         if let Some(entry) = self.inspected_entry()
             && self.entry_matches_editing(entry)
-            && let WallpaperSpec::Scene { muted, volume, .. } = self.editing_assignment.wallpaper
+            && let WallpaperSpec::Scene { muted, volume, .. }
+            | WallpaperSpec::Web { muted, volume, .. } = self.editing_assignment.wallpaper
         {
             return (muted, volume);
         }
@@ -449,7 +463,9 @@ impl VitrailApp {
             && self.entry_matches_editing(entry)
         {
             return match self.editing_assignment.wallpaper {
-                WallpaperSpec::Video { fit, .. } | WallpaperSpec::Scene { fit, .. } => fit,
+                WallpaperSpec::Video { fit, .. }
+                | WallpaperSpec::Scene { fit, .. }
+                | WallpaperSpec::Web { fit, .. } => fit,
                 WallpaperSpec::Procedural { .. } => self.staged_fit,
             };
         }
@@ -459,7 +475,8 @@ impl VitrailApp {
     pub(crate) fn inspected_scene_values(&self) -> BTreeMap<String, ScenePropertyValue> {
         if let Some(entry) = self.inspected_entry()
             && self.entry_matches_editing(entry)
-            && let WallpaperSpec::Scene { properties, .. } = &self.editing_assignment.wallpaper
+            && let WallpaperSpec::Scene { properties, .. } | WallpaperSpec::Web { properties, .. } =
+                &self.editing_assignment.wallpaper
         {
             return properties.clone();
         }
@@ -588,11 +605,18 @@ impl VitrailApp {
         let is_active = self.entry_matches_editing(&entry);
 
         match entry.wallpaper_type {
-            WorkshopWallpaperType::Scene => {
+            WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
                 let defs = parse_project_properties(&entry.root_dir.join("project.json"))
                     .unwrap_or_default();
                 let (values, muted, volume) = if is_active
                     && let WallpaperSpec::Scene {
+                        properties,
+                        fit,
+                        muted,
+                        volume,
+                        ..
+                    }
+                    | WallpaperSpec::Web {
                         properties,
                         fit,
                         muted,
@@ -779,7 +803,8 @@ impl VitrailApp {
             .map(|e| self.entry_matches_editing(e))
             .unwrap_or(false);
         if is_active
-            && let WallpaperSpec::Scene { properties, .. } = &mut self.editing_assignment.wallpaper
+            && let WallpaperSpec::Scene { properties, .. } | WallpaperSpec::Web { properties, .. } =
+                &mut self.editing_assignment.wallpaper
         {
             properties.insert(key, value);
             if debounce {
@@ -828,7 +853,8 @@ impl VitrailApp {
             .map(|e| self.entry_matches_editing(e))
             .unwrap_or(false);
         if is_active
-            && let WallpaperSpec::Scene { muted: m, .. } = &mut self.editing_assignment.wallpaper
+            && let WallpaperSpec::Scene { muted: m, .. } | WallpaperSpec::Web { muted: m, .. } =
+                &mut self.editing_assignment.wallpaper
         {
             *m = muted;
             self.push_assignment();
@@ -844,7 +870,9 @@ impl VitrailApp {
             .unwrap_or(false);
         if is_active {
             match &mut self.editing_assignment.wallpaper {
-                WallpaperSpec::Video { fit: cur, .. } | WallpaperSpec::Scene { fit: cur, .. } => {
+                WallpaperSpec::Video { fit: cur, .. }
+                | WallpaperSpec::Scene { fit: cur, .. }
+                | WallpaperSpec::Web { fit: cur, .. } => {
                     *cur = fit;
                     self.push_assignment();
                 }
@@ -864,13 +892,19 @@ impl VitrailApp {
         };
         let is_active = self.entry_matches_editing(&entry);
         match entry.wallpaper_type {
-            WorkshopWallpaperType::Scene => {
+            WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
                 let defaults = default_property_map(&self.inspected_scene_prop_defs);
                 self.staged_scene_props = defaults.clone();
                 self.staged_scene_muted = false;
                 self.staged_scene_volume = 1.0;
                 if is_active
                     && let WallpaperSpec::Scene {
+                        properties,
+                        muted,
+                        volume,
+                        ..
+                    }
+                    | WallpaperSpec::Web {
                         properties,
                         muted,
                         volume,
@@ -1113,10 +1147,12 @@ impl VitrailApp {
     ) {
         if !matches!(
             entry.wallpaper_type,
-            WorkshopWallpaperType::Video | WorkshopWallpaperType::Scene
+            WorkshopWallpaperType::Video
+                | WorkshopWallpaperType::Scene
+                | WorkshopWallpaperType::Web
         ) {
             self.info_notice = Some(format!(
-                "'{}' is a {} wallpaper (Web wallpapers arrive in Milestone 6).",
+                "'{}' is an unsupported '{}' wallpaper.",
                 entry.title,
                 entry.wallpaper_type.as_str()
             ));
@@ -1167,9 +1203,9 @@ impl VitrailApp {
                             volume,
                             ..
                         } => (*fit, *speed, *muted, *volume),
-                        WallpaperSpec::Procedural { .. } | WallpaperSpec::Scene { .. } => {
-                            (VideoFitMode::Cover, 1.0, true, 0.7)
-                        }
+                        WallpaperSpec::Procedural { .. }
+                        | WallpaperSpec::Scene { .. }
+                        | WallpaperSpec::Web { .. } => (VideoFitMode::Cover, 1.0, true, 0.7),
                     }
                 };
 
@@ -1198,6 +1234,35 @@ impl VitrailApp {
                 };
                 self.editing_assignment.wallpaper = WallpaperSpec::Scene {
                     path: entry.root_dir.clone(),
+                    fit,
+                    properties,
+                    muted,
+                    volume,
+                };
+            }
+            WorkshopWallpaperType::Web => {
+                let defs = parse_project_properties(&entry.root_dir.join("project.json"))
+                    .unwrap_or_default();
+                let (fit, properties, muted, volume) = if same_inspected
+                    && self.inspected_props_path.as_ref() == Some(&entry.root_dir)
+                {
+                    (
+                        self.staged_fit,
+                        self.staged_scene_props.clone(),
+                        self.staged_scene_muted,
+                        self.staged_scene_volume,
+                    )
+                } else {
+                    (VideoFitMode::Cover, default_property_map(&defs), false, 1.0)
+                };
+                let entry_html = entry
+                    .entry_path
+                    .strip_prefix(&entry.root_dir)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| entry.entry_path.clone());
+                self.editing_assignment.wallpaper = WallpaperSpec::Web {
+                    path: entry.root_dir.clone(),
+                    entry_html,
                     fit,
                     properties,
                     muted,
@@ -1258,7 +1323,7 @@ impl VitrailApp {
                 self.volume_slider
                     .update(cx, |s, cx| s.set_value(volume, window, cx));
             }
-            WallpaperSpec::Scene { volume, .. } => {
+            WallpaperSpec::Scene { volume, .. } | WallpaperSpec::Web { volume, .. } => {
                 self.volume_slider
                     .update(cx, |s, cx| s.set_value(volume, window, cx));
             }
@@ -1464,119 +1529,120 @@ impl VitrailApp {
         let is_favorites_tab = self.active_tab == ActiveTab::Favorites;
         let scanning = self.scanning_catalog;
 
-        let grid: AnyElement =
-            if row_count == 0 {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(theme::lucide(
-                        if is_favorites_tab {
-                            LucideIcon::Heart
+        let grid: AnyElement = if row_count == 0 {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(theme::lucide(
+                    if is_favorites_tab {
+                        LucideIcon::Heart
+                    } else {
+                        LucideIcon::LayoutGrid
+                    },
+                    26.0,
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(theme::text_secondary())
+                        .child(if scanning {
+                            "Scanning local Steam Workshop library..."
+                        } else if is_favorites_tab {
+                            "No favorite wallpapers yet"
                         } else {
-                            LucideIcon::LayoutGrid
-                        },
-                        26.0,
-                        theme::text_muted(),
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(theme::text_secondary())
-                            .child(if scanning {
-                                "Scanning local Steam Workshop library..."
-                            } else if is_favorites_tab {
-                                "No favorite wallpapers yet"
-                            } else {
-                                "No wallpapers match your filter"
-                            }),
-                    )
-                    .child(div().text_xs().text_color(theme::text_muted()).child(
-                        if is_favorites_tab {
+                            "No wallpapers match your filter"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(if is_favorites_tab {
                             "Click the heart on any wallpaper card to pin it here."
                         } else {
                             "Try clearing the search query or switch filters above."
-                        },
-                    ))
-                    .into_any_element()
-            } else {
-                uniform_list(
-                    "vitrail-library-grid",
-                    row_count,
-                    move |range, _window, cx| {
-                        let app = view_entity.read(cx);
-                        let thumb_cache = app.thumb_cache.clone();
-                        let hover_gif_cache = app.hover_gif_cache.clone();
-                        let active_hover_gif = app.active_hover_gif.clone();
-                        let hovered_id = app.hovered_card_id.clone();
-                        let selected_id = app.selected_entry_id.clone();
-                        let show_type_always = app.type_filter.is_none();
-                        let blur_nsfw = app.blur_nsfw;
-                        let entries_snapshot = app.catalog_entries.clone();
-                        let active_path = match &app.editing_assignment.wallpaper {
-                            WallpaperSpec::Video { path, .. }
-                            | WallpaperSpec::Scene { path, .. } => Some(path.clone()),
-                            WallpaperSpec::Procedural { .. } => None,
-                        };
-
-                        range
-                            .map(|row_idx| {
-                                let start = row_idx * cols;
-                                let end = (start + cols).min(entries_snapshot.len());
-                                let mut row_div = div()
-                                    .h_flex()
-                                    .w_full()
-                                    .gap(px(theme::GRID_GAP))
-                                    .pb(px(theme::GRID_GAP));
-
-                                for entry in &entries_snapshot[start..end] {
-                                    let is_active_on_target = active_path
-                                        .as_ref()
-                                        .map(|p| *p == entry.entry_path || *p == entry.root_dir)
-                                        .unwrap_or(false);
-                                    let is_selected =
-                                        selected_id.as_deref() == Some(entry.id.as_str());
-                                    let is_hovered =
-                                        hovered_id.as_deref() == Some(entry.id.as_str());
-                                    let hover_gif = active_hover_gif
-                                        .as_ref()
-                                        .filter(|(id, _)| id == &entry.id)
-                                        .map(|(_, path)| path.clone());
-
-                                    row_div = row_div.child(render_wallpaper_card(
-                                        entry,
-                                        CardRenderProps {
-                                            card_height: card_h,
-                                            is_selected,
-                                            is_active_on_target,
-                                            is_hovered,
-                                            show_type_badge_always: show_type_always,
-                                            blur_nsfw,
-                                            hover_gif,
-                                            thumb_cache: thumb_cache.clone(),
-                                            hover_gif_cache: hover_gif_cache.clone(),
-                                        },
-                                        view_entity.clone(),
-                                    ));
-                                }
-
-                                for _ in (end - start)..cols {
-                                    row_div = row_div.child(div().flex_1().min_w_0());
-                                }
-                                row_div
-                            })
-                            .collect::<Vec<_>>()
-                    },
+                        }),
                 )
-                .flex_1()
-                .w_full()
-                .track_scroll(&self.library_scroll)
                 .into_any_element()
-            };
+        } else {
+            uniform_list(
+                "vitrail-library-grid",
+                row_count,
+                move |range, _window, cx| {
+                    let app = view_entity.read(cx);
+                    let thumb_cache = app.thumb_cache.clone();
+                    let hover_gif_cache = app.hover_gif_cache.clone();
+                    let active_hover_gif = app.active_hover_gif.clone();
+                    let hovered_id = app.hovered_card_id.clone();
+                    let selected_id = app.selected_entry_id.clone();
+                    let show_type_always = app.type_filter.is_none();
+                    let blur_nsfw = app.blur_nsfw;
+                    let entries_snapshot = app.catalog_entries.clone();
+                    let active_path = match &app.editing_assignment.wallpaper {
+                        WallpaperSpec::Video { path, .. }
+                        | WallpaperSpec::Scene { path, .. }
+                        | WallpaperSpec::Web { path, .. } => Some(path.clone()),
+                        WallpaperSpec::Procedural { .. } => None,
+                    };
+
+                    range
+                        .map(|row_idx| {
+                            let start = row_idx * cols;
+                            let end = (start + cols).min(entries_snapshot.len());
+                            let mut row_div = div()
+                                .h_flex()
+                                .w_full()
+                                .gap(px(theme::GRID_GAP))
+                                .pb(px(theme::GRID_GAP));
+
+                            for entry in &entries_snapshot[start..end] {
+                                let is_active_on_target = active_path
+                                    .as_ref()
+                                    .map(|p| *p == entry.entry_path || *p == entry.root_dir)
+                                    .unwrap_or(false);
+                                let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
+                                let is_hovered = hovered_id.as_deref() == Some(entry.id.as_str());
+                                let hover_gif = active_hover_gif
+                                    .as_ref()
+                                    .filter(|(id, _)| id == &entry.id)
+                                    .map(|(_, path)| path.clone());
+
+                                row_div = row_div.child(render_wallpaper_card(
+                                    entry,
+                                    CardRenderProps {
+                                        card_height: card_h,
+                                        is_selected,
+                                        is_active_on_target,
+                                        is_hovered,
+                                        show_type_badge_always: show_type_always,
+                                        blur_nsfw,
+                                        hover_gif,
+                                        thumb_cache: thumb_cache.clone(),
+                                        hover_gif_cache: hover_gif_cache.clone(),
+                                    },
+                                    view_entity.clone(),
+                                ));
+                            }
+
+                            for _ in (end - start)..cols {
+                                row_div = row_div.child(div().flex_1().min_w_0());
+                            }
+                            row_div
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .flex_1()
+            .w_full()
+            .track_scroll(&self.library_scroll)
+            .into_any_element()
+        };
 
         div()
             .v_flex()

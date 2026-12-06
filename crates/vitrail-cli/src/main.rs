@@ -45,6 +45,9 @@ enum Command {
         /// Switch to a 2D Scene wallpaper directory or `scene.pkg`.
         #[arg(long)]
         scene: Option<PathBuf>,
+        /// Switch to a Web wallpaper directory (with `project.json` / `index.html`) or `.html` file.
+        #[arg(long)]
+        web: Option<PathBuf>,
         #[arg(long)]
         fit: Option<VideoFitMode>,
         #[arg(long)]
@@ -230,6 +233,7 @@ fn main() -> Result<()> {
             output,
             video,
             scene,
+            web,
             fit,
             muted,
             volume,
@@ -275,7 +279,17 @@ fn main() -> Result<()> {
                 assignment.fps_limit = cap;
             }
 
-            if let Some(scene_path) = scene {
+            if let Some(web_path) = web {
+                let (root_dir, entry_html) = resolve_web_wallpaper_target(&web_path)?;
+                assignment.wallpaper = WallpaperSpec::Web {
+                    path: root_dir,
+                    entry_html,
+                    fit: fit.unwrap_or_default(),
+                    properties: BTreeMap::new(),
+                    muted: muted.unwrap_or(false),
+                    volume: volume.unwrap_or(1.0),
+                };
+            } else if let Some(scene_path) = scene {
                 let abs = std::fs::canonicalize(&scene_path).unwrap_or(scene_path);
                 if !abs.exists() {
                     bail!("scene path does not exist: {}", abs.display());
@@ -354,6 +368,12 @@ fn main() -> Result<()> {
                     }
                 }
                 WallpaperSpec::Scene {
+                    fit: cur_fit,
+                    muted: cur_muted,
+                    volume: cur_volume,
+                    ..
+                }
+                | WallpaperSpec::Web {
                     fit: cur_fit,
                     muted: cur_muted,
                     volume: cur_volume,
@@ -445,7 +465,25 @@ fn main() -> Result<()> {
             thumbs_dir,
         } => {
             let direct_path = PathBuf::from(&item);
-            let wallpaper = if direct_path.is_dir()
+            let is_html_file = direct_path.is_file()
+                && direct_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+                    .unwrap_or(false);
+            let wallpaper = if is_html_file
+                || (direct_path.is_dir() && is_web_project_dir(&direct_path))
+            {
+                let (root_dir, entry_html) = resolve_web_wallpaper_target(&direct_path)?;
+                WallpaperSpec::Web {
+                    path: root_dir,
+                    entry_html,
+                    fit,
+                    properties: BTreeMap::new(),
+                    muted: false,
+                    volume,
+                }
+            } else if direct_path.is_dir()
                 || direct_path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -500,8 +538,23 @@ fn main() -> Result<()> {
                         muted: false,
                         volume,
                     },
+                    WorkshopWallpaperType::Web => {
+                        let entry_html = entry
+                            .entry_path
+                            .strip_prefix(&entry.root_dir)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|_| entry.entry_path.clone());
+                        WallpaperSpec::Web {
+                            path: entry.root_dir,
+                            entry_html,
+                            fit,
+                            properties: BTreeMap::new(),
+                            muted: false,
+                            volume,
+                        }
+                    }
                     other => bail!(
-                        "wallpaper '{}' ({}) is type '{}' (Web wallpapers land in Milestone 6)",
+                        "wallpaper '{}' ({}) is type '{}' (only Video, Scene, and Web are supported)",
                         entry.title,
                         entry.id,
                         other
@@ -520,6 +573,13 @@ fn main() -> Result<()> {
                 WallpaperSpec::Scene { path, .. } => {
                     format!("2D scene wallpaper: {}", path.display())
                 }
+                WallpaperSpec::Web {
+                    path, entry_html, ..
+                } => format!(
+                    "web wallpaper: {} ({})",
+                    path.display(),
+                    entry_html.display()
+                ),
                 WallpaperSpec::Procedural { preset, .. } => format!("procedural preset: {preset}"),
             };
 
@@ -602,4 +662,49 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn is_web_project_dir(dir: &std::path::Path) -> bool {
+    let project_json = dir.join("project.json");
+    if let Ok(raw) = std::fs::read_to_string(&project_json)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(ty) = val.get("type").and_then(|v| v.as_str())
+    {
+        return ty.eq_ignore_ascii_case("web");
+    }
+    dir.join("index.html").is_file() && !dir.join("scene.pkg").is_file()
+}
+
+fn resolve_web_wallpaper_target(input: &std::path::Path) -> Result<(PathBuf, PathBuf)> {
+    let abs = std::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
+    if !abs.exists() {
+        bail!("web wallpaper path does not exist: {}", abs.display());
+    }
+    if abs.is_file() {
+        let root = abs
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("web entry file has no parent directory"))?
+            .to_path_buf();
+        let entry = PathBuf::from(
+            abs.file_name()
+                .ok_or_else(|| anyhow::anyhow!("invalid web entry filename"))?,
+        );
+        return Ok((root, entry));
+    }
+
+    let project_json = abs.join("project.json");
+    if let Ok(raw) = std::fs::read_to_string(&project_json)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(file) = val.get("file").and_then(|v| v.as_str())
+        && !file.trim().is_empty()
+    {
+        return Ok((abs, PathBuf::from(file.trim())));
+    }
+    if abs.join("index.html").is_file() {
+        return Ok((abs, PathBuf::from("index.html")));
+    }
+    bail!(
+        "web wallpaper directory {} contains neither project.json nor index.html",
+        abs.display()
+    )
 }

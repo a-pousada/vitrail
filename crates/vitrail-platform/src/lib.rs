@@ -1,6 +1,10 @@
+pub mod compositor;
 pub mod hyprland;
 pub mod logind;
+pub mod niri;
+pub mod sway;
 pub mod wayland;
+pub mod x11;
 
 use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
@@ -10,6 +14,7 @@ use vitrail_proto::{OutputPowerPolicy, PauseRules};
 pub struct OutputMetrics {
     pub name: String,
     pub description: String,
+    pub logical_origin: [i32; 2],
     pub logical_size: [u32; 2],
     pub scale_120: u32,
     pub refresh_millihz: u32,
@@ -61,6 +66,8 @@ impl SleepDrainGate {
 #[derive(Debug, Clone)]
 pub enum PlatformEvent {
     HyprlandState(hyprland::HyprlandSnapshot),
+    SwayState(sway::SwaySnapshot),
+    NiriState(niri::NiriSnapshot),
     SessionLockChanged(bool),
     PrepareForSleep(SleepDrainGate),
     ResumeFromSleep,

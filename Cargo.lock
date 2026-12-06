@@ -8789,6 +8789,9 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "clap",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "tracing",
  "tracing-subscriber",
@@ -8821,6 +8824,7 @@ dependencies = [
  "anyhow",
  "calloop",
  "calloop-wayland-source",
+ "libc",
  "parking_lot",
  "raw-window-handle",
  "serde",
@@ -8834,6 +8838,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "x11rb",
  "zbus 5.19.0",
 ]
 
@@ -8922,6 +8927,22 @@ dependencies = [
  "vitrail-format",
  "vitrail-proto",
  "vitrail-steam",
+]
+
+[[package]]
+name = "vitrail-web-helper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "vitrail-proto",
+ "x11rb",
 ]
 
 [[package]]

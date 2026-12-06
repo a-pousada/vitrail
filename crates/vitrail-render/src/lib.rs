@@ -8,6 +8,7 @@ pub mod scenescript;
 pub mod surface;
 pub mod video;
 
+pub use audio_fft::{AudioSpectrumFrame, DemandAudioMonitor};
 pub use gpu::GpuContext;
 pub use procedural::ProceduralWallpaper;
 pub use scene::SceneWallpaper;

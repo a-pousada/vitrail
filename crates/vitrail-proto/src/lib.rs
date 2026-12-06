@@ -38,7 +38,9 @@ impl OutputPowerPolicy {
 pub enum CursorTrackingMode {
     Disabled,
     DirectWayland,
+    DirectX11,
     HyprlandDemandSocket,
+    CompositorSocket,
 }
 
 impl CursorTrackingMode {
@@ -46,7 +48,9 @@ impl CursorTrackingMode {
         match self {
             Self::Disabled => "Off",
             Self::DirectWayland => "Wayland Direct",
+            Self::DirectX11 => "X11 Pointer",
             Self::HyprlandDemandSocket => "Hyprland Socket",
+            Self::CompositorSocket => "Compositor IPC",
         }
     }
 }
@@ -230,6 +234,21 @@ pub enum WallpaperSpec {
         #[serde(default = "default_scene_volume")]
         volume: f32,
     },
+    Web {
+        /// Wallpaper root directory served over a sandboxed loopback 127.0.0.1 HTTP server.
+        path: PathBuf,
+        /// Entry HTML file relative to `path` (or absolute path within `path`), e.g. `index.html`.
+        #[serde(default = "default_web_entry")]
+        entry_html: PathBuf,
+        #[serde(default)]
+        fit: VideoFitMode,
+        #[serde(default)]
+        properties: BTreeMap<String, ScenePropertyValue>,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default = "default_scene_volume")]
+        volume: f32,
+    },
 }
 
 fn default_speed() -> f32 {
@@ -250,6 +269,10 @@ fn default_volume() -> f32 {
 
 fn default_scene_volume() -> f32 {
     1.0
+}
+
+fn default_web_entry() -> PathBuf {
+    PathBuf::from("index.html")
 }
 
 fn default_primary_color() -> [f32; 3] {
@@ -279,6 +302,7 @@ impl WallpaperSpec {
             Self::Procedural { parallax, .. } => *parallax,
             Self::Video { .. } => false,
             Self::Scene { .. } => true,
+            Self::Web { .. } => false,
         }
     }
 }
@@ -319,6 +343,14 @@ impl OutputAssignment {
             }
             WallpaperSpec::Scene { volume, .. } => {
                 *volume = volume.clamp(0.0, 1.0);
+            }
+            WallpaperSpec::Web {
+                entry_html, volume, ..
+            } => {
+                *volume = volume.clamp(0.0, 1.0);
+                if entry_html.as_os_str().is_empty() {
+                    *entry_html = default_web_entry();
+                }
             }
         }
         self
@@ -402,5 +434,54 @@ mod tests {
             "minimal-gradient".parse::<ProceduralPreset>().unwrap(),
             ProceduralPreset::MinimalGradient
         );
+    }
+
+    #[test]
+    fn web_spec_serde_defaults_and_sanitize() {
+        let json = r#"{"kind":"web","path":"/tmp/demo-web"}"#;
+        let parsed: WallpaperSpec = serde_json::from_str(json).expect("deserialize web spec");
+        match &parsed {
+            WallpaperSpec::Web {
+                path,
+                entry_html,
+                fit,
+                properties,
+                muted,
+                volume,
+            } => {
+                assert_eq!(path, &PathBuf::from("/tmp/demo-web"));
+                assert_eq!(entry_html, &PathBuf::from("index.html"));
+                assert_eq!(*fit, VideoFitMode::Cover);
+                assert!(properties.is_empty());
+                assert!(!muted);
+                assert!((*volume - 1.0).abs() < 1e-5);
+            }
+            other => panic!("expected Web spec, got {other:?}"),
+        }
+
+        let assignment = OutputAssignment {
+            wallpaper: WallpaperSpec::Web {
+                path: PathBuf::from("/tmp/demo-web"),
+                entry_html: PathBuf::new(),
+                fit: VideoFitMode::Contain,
+                properties: BTreeMap::new(),
+                muted: false,
+                volume: 2.5,
+            },
+            render_scale: 1.5,
+            fps_limit: 0,
+        }
+        .sanitized();
+
+        assert!((assignment.render_scale - 1.0).abs() < 1e-5);
+        match assignment.wallpaper {
+            WallpaperSpec::Web {
+                entry_html, volume, ..
+            } => {
+                assert_eq!(entry_html, PathBuf::from("index.html"));
+                assert!((volume - 1.0).abs() < 1e-5);
+            }
+            other => panic!("expected Web spec, got {other:?}"),
+        }
     }
 }

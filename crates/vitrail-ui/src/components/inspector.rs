@@ -90,7 +90,7 @@ pub fn render_inspector(
     let veil_mature = app.blur_nsfw && is_mature_entry(&entry);
     let is_playable = matches!(
         entry.wallpaper_type,
-        WorkshopWallpaperType::Scene | WorkshopWallpaperType::Video
+        WorkshopWallpaperType::Scene | WorkshopWallpaperType::Video | WorkshopWallpaperType::Web
     );
     let is_applied = app.is_entry_applied_on_target(&entry);
     let is_previewing = app.is_entry_in_live_preview(&entry);
@@ -144,7 +144,7 @@ pub fn render_inspector(
     let subtitle = subtitle_parts.join(" · ");
 
     let apply_label = if !is_playable {
-        "Web (Coming in M6)".to_string()
+        "Unsupported (.exe)".to_string()
     } else if is_applied && !is_previewing {
         "Applied".to_string()
     } else {
@@ -200,7 +200,7 @@ pub fn render_inspector(
     );
 
     let (prop_count, props_body): (usize, AnyElement) = match entry.wallpaper_type {
-        WorkshopWallpaperType::Scene => {
+        WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
             let defs = &app.inspected_scene_prop_defs;
             let vals = app.inspected_scene_values();
             if defs.is_empty() {
@@ -239,7 +239,7 @@ pub fn render_inspector(
                 .justify_center()
                 .text_xs()
                 .text_color(theme::text_muted())
-                .child("Web wallpapers will be supported in Milestone 6.")
+                .child("Windows Application (.exe) wallpapers are not natively supported on Linux.")
                 .into_any_element(),
         ),
     };
@@ -505,66 +505,75 @@ pub fn render_inspector(
                                     .child(fit_control),
                             )
                         })
-                        // Compact Scene Audio row (Mute toggle + master volume slider)
-                        .when(entry.wallpaper_type == WorkshopWallpaperType::Scene, |d| {
-                            let (scene_muted, scene_vol) = app.inspected_scene_audio();
-                            d.child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("insp-scene-mute")
-                                            .flex_shrink_0()
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .rounded_full()
-                                            .bg(theme::bg_elevated())
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme::bg_hover()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_inspected_scene_muted(!scene_muted, cx);
-                                            }))
-                                            .child(theme::lucide(
-                                                if scene_muted {
-                                                    LucideIcon::VolumeX
-                                                } else {
-                                                    LucideIcon::Volume2
-                                                },
-                                                13.0,
-                                                if scene_muted {
-                                                    theme::text_muted()
-                                                } else {
-                                                    theme::text_primary()
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .when(scene_muted, |s| s.opacity(0.45))
-                                            .child(Slider::new(&app.volume_slider)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(32.0))
-                                            .text_right()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(format!(
-                                                "{}%",
-                                                (scene_vol * 100.0).round() as u32
-                                            )),
-                                    ),
-                            )
-                        }),
+                        // Compact Scene / Web Audio row (Mute toggle + master volume slider)
+                        .when(
+                            matches!(
+                                entry.wallpaper_type,
+                                WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web
+                            ),
+                            |d| {
+                                let (scene_muted, scene_vol) = app.inspected_scene_audio();
+                                d.child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("insp-scene-mute")
+                                                .flex_shrink_0()
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded_full()
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_inspected_scene_muted(
+                                                        !scene_muted,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(theme::lucide(
+                                                    if scene_muted {
+                                                        LucideIcon::VolumeX
+                                                    } else {
+                                                        LucideIcon::Volume2
+                                                    },
+                                                    13.0,
+                                                    if scene_muted {
+                                                        theme::text_muted()
+                                                    } else {
+                                                        theme::text_primary()
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .when(scene_muted, |s| s.opacity(0.45))
+                                                .child(Slider::new(&app.volume_slider)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(32.0))
+                                                .text_right()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(format!(
+                                                    "{}%",
+                                                    (scene_vol * 100.0).round() as u32
+                                                )),
+                                        ),
+                                )
+                            },
+                        ),
                 )
                 // Properties header + independent vertical scroll area
                 .child(

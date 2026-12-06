@@ -31,6 +31,34 @@ let
     libpulseaudio
   ];
 
+  # Libraries linked/wrapped ONLY onto the on-demand vitrail-web-helper binary
+  # so vitraild and vitrail stay 0 MB WebKitGTK/GTK4 when no Web wallpaper is active.
+  webHelperLibs = with pkgs; [
+    glib
+    glib-networking
+    gtk4
+    gtk4-layer-shell
+    libsoup_3
+    pipewire
+    webkitgtk_6_0
+    gst_all_1.gstreamer
+    gst_all_1.gst-plugins-base
+    gst_all_1.gst-plugins-good
+    gst_all_1.gst-plugins-bad
+    gst_all_1.gst-libav
+  ];
+
+  gstPluginPath = lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" (
+    [ pkgs.pipewire ]
+    ++ (with pkgs.gst_all_1; [
+      gstreamer
+      gst-plugins-base
+      gst-plugins-good
+      gst-plugins-bad
+      gst-libav
+    ])
+  );
+
   commonArgs = {
     inherit src;
     strictDeps = true;
@@ -43,12 +71,13 @@ let
       clang
       mold
       patchelf
+      makeWrapper
       rustPlatform.bindgenHook
     ];
 
     dontUseCmakeConfigure = true;
 
-    buildInputs = runtimeLibs;
+    buildInputs = runtimeLibs ++ webHelperLibs;
 
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
@@ -84,6 +113,17 @@ let
             patchelf --add-rpath "$rpath" "$bin"
           fi
         done
+
+        if [ -f "$out/bin/vitrail-web-helper" ]; then
+          web_rpath="${lib.makeLibraryPath (runtimeLibs ++ webHelperLibs)}:/run/opengl-driver/lib"
+          patchelf --add-rpath "$web_rpath" "$out/bin/vitrail-web-helper"
+          wrapProgram "$out/bin/vitrail-web-helper" \
+            --set GTK_IM_MODULE none \
+            --unset GTK_PATH \
+            --unset GTK_EXE_PREFIX \
+            --prefix GIO_EXTRA_MODULES : "${pkgs.glib-networking}/lib/gio/modules" \
+            --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}"
+        fi
       '';
 
       meta = with lib; {
@@ -96,7 +136,7 @@ let
   );
 in
 {
-  inherit vitrail runtimeLibs;
+  inherit vitrail runtimeLibs webHelperLibs gstPluginPath;
 
   checks = {
     inherit vitrail;

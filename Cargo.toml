@@ -9,6 +9,7 @@ members = [
     "crates/vitrail-steam",
     "crates/vitrail-catalog",
     "crates/vitrail-daemon",
+    "crates/vitrail-web-helper",
     "crates/vitrail-cli",
     "crates/vitrail-ui",
 ]
@@ -45,6 +46,7 @@ ffmpeg-the-third = { version = "6.0.0", default-features = false, features = ["c
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 keyvalues-parser = "0.2.4"
+libc = "0.2"
 libpulse-binding = "2.29"
 libpulse-simple-binding = "2.29"
 lz4_flex = "0.14"
@@ -76,5 +78,6 @@ wayland-client = "0.31.14"
 wayland-protocols = { version = "0.32.9", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["allow-unsafe-code", "randr"] }
 zbus = "5.5"
 zip = { version = "8", default-features = false, features = ["deflate"] }

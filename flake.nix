@@ -111,13 +111,16 @@
                 pkgs.vulkan-tools
                 pkgs.wayland-utils
               ]
-              ++ built.runtimeLibs;
+              ++ built.runtimeLibs
+              ++ built.webHelperLibs;
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
             RUSTFLAGS = "-C link-arg=-fuse-ld=${pkgs.mold}/bin/mold";
-            LD_LIBRARY_PATH = "${pkgs.lib.makeLibraryPath built.runtimeLibs}:/run/opengl-driver/lib";
+            LD_LIBRARY_PATH = "${pkgs.lib.makeLibraryPath (built.runtimeLibs ++ built.webHelperLibs)}:/run/opengl-driver/lib";
+            GIO_EXTRA_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
+            GST_PLUGIN_SYSTEM_PATH_1_0 = built.gstPluginPath;
           };
         }
       );
