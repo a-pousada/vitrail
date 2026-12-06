@@ -36,14 +36,56 @@ pub const GLSL_PREAMBLE: &str = r#"
 #endif
 
 #ifndef texSample2D
-#define texSample2D(s, uv) texture(s, uv)
+#define texSample2D(s, uv) texture(s, (uv).xy)
 #endif
 #ifndef texSample2DLod
-#define texSample2DLod(s, uv, lod) textureLod(s, uv, lod)
+#define texSample2DLod(s, uv, lod) textureLod(s, (uv).xy, lod)
 #endif
 #ifndef texSample2DCompare
-#define texSample2DCompare(s, uv, cmp) texture(s, uv).r
+#define texSample2DCompare(s, uv, cmp) texture(s, (uv).xy).r
 #endif
+
+// Mixed-type GLSL/HLSL compatibility overloads for naga::front::glsl
+vec2 max(float a, vec2 b) { return max(vec2(a), b); }
+vec3 max(float a, vec3 b) { return max(vec3(a), b); }
+vec4 max(float a, vec4 b) { return max(vec4(a), b); }
+vec2 max(int a, vec2 b) { return max(vec2(float(a)), b); }
+vec3 max(int a, vec3 b) { return max(vec3(float(a)), b); }
+vec4 max(int a, vec4 b) { return max(vec4(float(a)), b); }
+vec2 max(vec2 a, int b) { return max(a, vec2(float(b))); }
+vec3 max(vec3 a, int b) { return max(a, vec3(float(b))); }
+vec4 max(vec4 a, int b) { return max(a, vec4(float(b))); }
+
+vec2 min(float a, vec2 b) { return min(vec2(a), b); }
+vec3 min(float a, vec3 b) { return min(vec3(a), b); }
+vec4 min(float a, vec4 b) { return min(vec4(a), b); }
+vec2 min(int a, vec2 b) { return min(vec2(float(a)), b); }
+vec3 min(int a, vec3 b) { return min(vec3(float(a)), b); }
+vec4 min(int a, vec4 b) { return min(vec4(float(a)), b); }
+vec2 min(vec2 a, int b) { return min(a, vec2(float(b))); }
+vec3 min(vec3 a, int b) { return min(a, vec3(float(b))); }
+vec4 min(vec4 a, int b) { return min(a, vec4(float(b))); }
+
+vec2 pow(vec2 x, float y) { return pow(x, vec2(y)); }
+vec3 pow(vec3 x, float y) { return pow(x, vec3(y)); }
+vec4 pow(vec4 x, float y) { return pow(x, vec4(y)); }
+
+vec3 mix(vec4 a, vec3 b, float t) { return mix(a.rgb, b, t); }
+vec3 mix(vec3 a, vec4 b, float t) { return mix(a, b.rgb, t); }
+vec3 mix(vec4 a, vec3 b, vec3 t) { return mix(a.rgb, b, t); }
+vec3 mix(vec3 a, vec4 b, vec3 t) { return mix(a, b.rgb, t); }
+vec2 mix(vec4 a, vec2 b, float t) { return mix(a.xy, b, t); }
+vec2 mix(vec2 a, vec4 b, float t) { return mix(a, b.xy, t); }
+vec2 mix(vec3 a, vec2 b, float t) { return mix(a.xy, b, t); }
+vec2 mix(vec2 a, vec3 b, float t) { return mix(a, b.xy, t); }
+
+// Clean-room fallback when a scene shader calls PerformLighting_V1 without base lighting stdlib
+vec3 PerformLighting_V1(vec3 normal, vec3 worldPos, vec3 viewDir) {
+    return vec3(1.0);
+}
+vec3 PerformLighting_V1(vec3 normal, vec3 worldPos) {
+    return vec3(1.0);
+}
 
 float frac(float x) { return fract(x); }
 vec2 frac(vec2 x) { return fract(x); }
