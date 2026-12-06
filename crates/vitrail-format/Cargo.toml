@@ -1,0 +1,19 @@
+[package]
+name = "vitrail-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vitrail-proto.workspace = true
+vitrail-steam.workspace = true

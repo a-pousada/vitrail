@@ -1,0 +1,201 @@
+//! 100% original clean-room AGPL-3.0 fallback stdlib for standard Wallpaper Engine
+//! shader include contracts. Used when local Wallpaper Engine base assets are absent
+//! (standalone mode / headless CI).
+
+pub const GLSL_PREAMBLE: &str = r#"
+#define GLSL 1
+#define HLSL 0
+#define highp
+#define mediump
+#define lowp
+#define half float
+#define half2 vec2
+#define half3 vec3
+#define half4 vec4
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+#define float2x2 mat2
+#define float3x3 mat3
+#define float4x4 mat4
+
+#ifndef CAST2
+#define CAST2(x) vec2(x)
+#endif
+#ifndef CAST3
+#define CAST3(x) vec3(x)
+#endif
+#ifndef CAST4
+#define CAST4(x) vec4(x)
+#endif
+#ifndef CAST3X3
+#define CAST3X3(x) mat3(x)
+#endif
+#ifndef CAST4X4
+#define CAST4X4(x) mat4(x)
+#endif
+
+#ifndef texSample2D
+#define texSample2D(s, uv) texture(s, uv)
+#endif
+#ifndef texSample2DLod
+#define texSample2DLod(s, uv, lod) textureLod(s, uv, lod)
+#endif
+#ifndef texSample2DCompare
+#define texSample2DCompare(s, uv, cmp) texture(s, uv).r
+#endif
+
+float frac(float x) { return fract(x); }
+vec2 frac(vec2 x) { return fract(x); }
+vec3 frac(vec3 x) { return fract(x); }
+vec4 frac(vec4 x) { return fract(x); }
+
+float saturate(float x) { return clamp(x, 0.0, 1.0); }
+vec2 saturate(vec2 x) { return clamp(x, vec2(0.0), vec2(1.0)); }
+vec3 saturate(vec3 x) { return clamp(x, vec3(0.0), vec3(1.0)); }
+vec4 saturate(vec4 x) { return clamp(x, vec4(0.0), vec4(1.0)); }
+
+float lerp(float a, float b, float t) { return mix(a, b, t); }
+vec2 lerp(vec2 a, vec2 b, float t) { return mix(a, b, t); }
+vec3 lerp(vec3 a, vec3 b, float t) { return mix(a, b, t); }
+vec4 lerp(vec4 a, vec4 b, float t) { return mix(a, b, t); }
+vec2 lerp(vec2 a, vec2 b, vec2 t) { return mix(a, b, t); }
+vec3 lerp(vec3 a, vec3 b, vec3 t) { return mix(a, b, t); }
+vec4 lerp(vec4 a, vec4 b, vec4 t) { return mix(a, b, t); }
+
+float atan2(float y, float x) { return atan(y, x); }
+vec2 atan2(vec2 y, vec2 x) { return atan(y, x); }
+
+float ddx(float x) { return dFdx(x); }
+vec2 ddx(vec2 x) { return dFdx(x); }
+vec3 ddx(vec3 x) { return dFdx(x); }
+float ddy(float x) { return dFdy(x); }
+vec2 ddy(vec2 x) { return dFdy(x); }
+vec3 ddy(vec3 x) { return dFdy(x); }
+
+vec2 mul(vec2 v, mat2 m) { return m * v; }
+vec2 mul(mat2 m, vec2 v) { return m * v; }
+mat2 mul(mat2 a, mat2 b) { return a * b; }
+vec3 mul(vec3 v, mat3 m) { return m * v; }
+vec3 mul(mat3 m, vec3 v) { return m * v; }
+mat3 mul(mat3 a, mat3 b) { return a * b; }
+vec4 mul(vec4 v, mat4 m) { return m * v; }
+vec4 mul(mat4 m, vec4 v) { return m * v; }
+mat4 mul(mat4 a, mat4 b) { return a * b; }
+"#;
+
+const CLEAN_COMMON_H: &str = r#"
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#ifndef M_PI_2
+#define M_PI_2 6.28318530717958647692
+#endif
+#ifndef M_2_PI
+#define M_2_PI 6.28318530717958647692
+#endif
+
+float greyscale(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec2 rotateVec2(vec2 v, float a) {
+    float s = sin(a);
+    float c = cos(a);
+    return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
+}
+
+vec3 rgb2hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+"#;
+
+const CLEAN_BLENDING_H: &str = r#"
+vec3 _vitrail_blend_overlay(vec3 b, vec3 f) {
+    return mix(2.0 * b * f, 1.0 - 2.0 * (1.0 - b) * (1.0 - f), step(vec3(0.5), b));
+}
+
+vec3 _vitrail_blend_softlight(vec3 b, vec3 f) {
+    return mix(2.0 * b * f + b * b * (1.0 - 2.0 * f),
+               sqrt(max(b, vec3(0.0))) * (2.0 * f - 1.0) + 2.0 * b * (1.0 - f),
+               step(vec3(0.5), f));
+}
+
+vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, float opacity) {
+    vec3 res = fg;
+    if (mode == 1) { res = min(bg, fg); }
+    else if (mode == 2) { res = bg * fg; }
+    else if (mode == 3) { res = 1.0 - clamp((1.0 - bg) / max(fg, vec3(0.0001)), 0.0, 1.0); }
+    else if (mode == 4) { res = clamp(bg + fg - 1.0, 0.0, 1.0); }
+    else if (mode == 6) { res = max(bg, fg); }
+    else if (mode == 7) { res = 1.0 - (1.0 - bg) * (1.0 - fg); }
+    else if (mode == 8) { res = clamp(bg / max(1.0 - fg, vec3(0.0001)), 0.0, 1.0); }
+    else if (mode == 9) { res = clamp(bg + fg, 0.0, 1.0); }
+    else if (mode == 11) { res = _vitrail_blend_overlay(bg, fg); }
+    else if (mode == 12) { res = _vitrail_blend_softlight(bg, fg); }
+    else if (mode == 13) { res = _vitrail_blend_overlay(fg, bg); }
+    else if (mode == 18) { res = abs(bg - fg); }
+    else if (mode == 19) { res = bg + fg - 2.0 * bg * fg; }
+    else if (mode == 20) { res = clamp(bg - fg, 0.0, 1.0); }
+    else if (mode == 21) { res = clamp(bg / max(fg, vec3(0.0001)), 0.0, 1.0); }
+    return mix(bg, res, opacity);
+}
+"#;
+
+const CLEAN_FRAGMENT_H: &str = r#"
+float ConvertSampleR8(vec4 sampleVal) { return sampleVal.r; }
+vec2 ConvertSampleRG88(vec4 sampleVal) { return sampleVal.rg; }
+vec3 DecompressNormal(vec4 normalSample) {
+    vec2 xy = normalSample.xy * 2.0 - 1.0;
+    float z = sqrt(clamp(1.0 - dot(xy, xy), 0.0, 1.0));
+    return vec3(xy, z);
+}
+"#;
+
+const CLEAN_VERTEX_H: &str = r#"
+vec2 ComputeScreenUV(vec4 clipPos) {
+    return (clipPos.xy / max(clipPos.w, 0.0001)) * 0.5 + 0.5;
+}
+"#;
+
+const CLEAN_FOLIAGE_H: &str = r#"
+vec2 ComputeFoliageOffset(vec2 uv, float time, float speed, float strength, float phase) {
+    float sway = sin(time * speed + phase + uv.y * 4.0) * strength;
+    return vec2(sway, 0.0);
+}
+"#;
+
+pub fn clean_room_include(name: &str) -> Option<&'static str> {
+    let clean = name
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+    match leaf {
+        "common.h" => Some(CLEAN_COMMON_H),
+        "common_blending.h" => Some(CLEAN_BLENDING_H),
+        "common_fragment.h" => Some(CLEAN_FRAGMENT_H),
+        "common_vertex.h" => Some(CLEAN_VERTEX_H),
+        "common_foliage.h" => Some(CLEAN_FOLIAGE_H),
+        "common_blur.h"
+        | "common_composite.h"
+        | "common_fog.h"
+        | "common_perspective.h"
+        | "common_pbr.h"
+        | "common_pbr_2.h"
+        | "common_particles.h" => Some(""),
+        _ => None,
+    }
+}

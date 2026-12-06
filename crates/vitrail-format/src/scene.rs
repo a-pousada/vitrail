@@ -1,0 +1,437 @@
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use vitrail_proto::ScenePropertyValue;
+
+/// Polymorphic value used throughout Wallpaper Engine JSON manifests:
+/// accepts either a plain JSON value (`0.5`, `true`, `"1 0 0"`) OR a property-bound
+/// object `{ "value": ..., "user": "prop_name" }` / `{ "value": ..., "script": "..." }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneValue<T> {
+    pub value: Option<T>,
+    pub user_property: Option<String>,
+}
+
+impl<T> Default for SceneValue<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            user_property: None,
+        }
+    }
+}
+
+impl<'de, T> Deserialize<'de> for SceneValue<T>
+where
+    T: de::DeserializeOwned,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        match raw {
+            Value::Null => Ok(Self::default()),
+            Value::Object(mut map) => {
+                let user_property = map.remove("user").and_then(|u| match u {
+                    Value::String(s) => Some(s),
+                    Value::Object(mut uo) => uo
+                        .remove("name")
+                        .and_then(|n| n.as_str().map(str::to_string)),
+                    _ => None,
+                });
+                let value = map
+                    .remove("value")
+                    .and_then(|v| serde_json::from_value::<T>(v).ok());
+                Ok(Self {
+                    value,
+                    user_property,
+                })
+            }
+            other => {
+                let value = serde_json::from_value::<T>(other).ok();
+                Ok(Self {
+                    value,
+                    user_property: None,
+                })
+            }
+        }
+    }
+}
+
+impl SceneValue<bool> {
+    pub fn resolve(&self, default: bool, overrides: &BTreeMap<String, ScenePropertyValue>) -> bool {
+        if let Some(key) = &self.user_property
+            && let Some(ScenePropertyValue::Bool(v)) = overrides.get(key)
+        {
+            return *v;
+        }
+        self.value.unwrap_or(default)
+    }
+}
+
+impl SceneValue<f32> {
+    pub fn resolve(&self, default: f32, overrides: &BTreeMap<String, ScenePropertyValue>) -> f32 {
+        if let Some(key) = &self.user_property
+            && let Some(ScenePropertyValue::Float(v)) = overrides.get(key)
+        {
+            return *v;
+        }
+        self.value.unwrap_or(default)
+    }
+}
+
+impl SceneValue<String> {
+    pub fn resolve_color(
+        &self,
+        default: [f32; 3],
+        overrides: &BTreeMap<String, ScenePropertyValue>,
+    ) -> [f32; 3] {
+        if let Some(key) = &self.user_property
+            && let Some(ScenePropertyValue::Color(c)) = overrides.get(key)
+        {
+            return *c;
+        }
+        self.value
+            .as_deref()
+            .map(|s| parse_vec3(s, default))
+            .unwrap_or(default)
+    }
+}
+
+pub fn parse_vec2(raw: &str, default: [f32; 2]) -> [f32; 2] {
+    let mut it = raw.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+    let x = it.next().unwrap_or(default[0]);
+    let y = it.next().unwrap_or(default[1]);
+    [x, y]
+}
+
+pub fn parse_vec3(raw: &str, default: [f32; 3]) -> [f32; 3] {
+    let mut it = raw.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+    let x = it.next().unwrap_or(default[0]);
+    let y = it.next().unwrap_or(default[1]);
+    let z = it.next().unwrap_or(default[2]);
+    [x, y, z]
+}
+
+pub fn parse_vec4(raw: &str, default: [f32; 4]) -> [f32; 4] {
+    let mut it = raw.split_whitespace().filter_map(|t| t.parse::<f32>().ok());
+    let x = it.next().unwrap_or(default[0]);
+    let y = it.next().unwrap_or(default[1]);
+    let z = it.next().unwrap_or(default[2]);
+    let w = it.next().unwrap_or(default[3]);
+    [x, y, z, w]
+}
+
+fn deserialize_combos<'de, D>(deserializer: D) -> Result<BTreeMap<String, i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, Value>>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    if let Some(map) = raw {
+        for (k, v) in map {
+            let parsed = match v {
+                Value::Number(n) => n.as_i64().map(|x| x as i32),
+                Value::Bool(b) => Some(i32::from(b)),
+                Value::String(s) => s.trim().parse::<i32>().ok(),
+                _ => None,
+            };
+            if let Some(val) = parsed {
+                out.insert(k, val);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn deserialize_f32_flexible<'de, D>(deserializer: D) -> Result<SceneValue<f32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Value::deserialize(deserializer)?;
+    let extract_f32 = |v: &Value| -> Option<f32> {
+        match v {
+            Value::Number(n) => n.as_f64().map(|f| f as f32),
+            Value::String(s) => s.trim().parse::<f32>().ok(),
+            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            _ => None,
+        }
+    };
+    match raw {
+        Value::Null => Ok(SceneValue::default()),
+        Value::Object(map) => {
+            let user_property = map.get("user").and_then(|u| match u {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(uo) => uo.get("name").and_then(|n| n.as_str()).map(str::to_string),
+                _ => None,
+            });
+            let value = map.get("value").and_then(extract_f32);
+            Ok(SceneValue {
+                value,
+                user_property,
+            })
+        }
+        other => Ok(SceneValue {
+            value: extract_f32(&other),
+            user_property: None,
+        }),
+    }
+}
+
+fn deserialize_null_default_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(0))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OrthoProjection {
+    #[serde(deserialize_with = "deserialize_null_default_u32")]
+    pub width: u32,
+    #[serde(deserialize_with = "deserialize_null_default_u32")]
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SceneGeneral {
+    pub orthogonalprojection: Option<OrthoProjection>,
+    pub clearcolor: SceneValue<String>,
+    pub cameraparallax: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub cameraparallaxamount: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub cameraparallaxdelay: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub cameraparallaxmouseinfluence: SceneValue<f32>,
+    pub camerashake: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub camerashakeamplitude: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub camerashakeroughness: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub camerashakespeed: SceneValue<f32>,
+    pub bloom: SceneValue<bool>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub bloomstrength: SceneValue<f32>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub bloomthreshold: SceneValue<f32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LayerEffectPassOverride {
+    #[serde(deserialize_with = "deserialize_combos", default)]
+    pub combos: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub constantshadervalues: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub textures: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LayerEffectOverride {
+    pub file: String,
+    pub name: Option<String>,
+    pub visible: SceneValue<bool>,
+    #[serde(default)]
+    pub passes: Vec<LayerEffectPassOverride>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SceneObject {
+    pub id: Option<i64>,
+    pub name: Option<String>,
+    pub image: Option<String>,
+    pub particle: Option<String>,
+    pub model: Option<String>,
+    pub sound: Option<Vec<Value>>,
+    pub origin: SceneValue<String>,
+    pub scale: SceneValue<String>,
+    pub angles: SceneValue<String>,
+    pub size: SceneValue<String>,
+    #[serde(rename = "parallaxDepth", default)]
+    pub parallax_depth: SceneValue<String>,
+    #[serde(deserialize_with = "deserialize_f32_flexible", default)]
+    pub alpha: SceneValue<f32>,
+    pub color: SceneValue<String>,
+    #[serde(rename = "colorBlendMode", default)]
+    pub color_blend_mode: i32,
+    pub visible: SceneValue<bool>,
+    pub copybackground: bool,
+    pub alignment: Option<String>,
+    #[serde(default)]
+    pub effects: Vec<LayerEffectOverride>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SceneDocument {
+    pub general: SceneGeneral,
+    #[serde(default)]
+    pub objects: Vec<SceneObject>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelDocument {
+    pub material: String,
+    pub autosize: bool,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub fullscreen: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MaterialPass {
+    pub shader: String,
+    pub blending: Option<String>,
+    pub cullmode: Option<String>,
+    pub depthtest: Option<String>,
+    pub depthwrite: Option<String>,
+    #[serde(deserialize_with = "deserialize_combos", default)]
+    pub combos: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub constantshadervalues: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub textures: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MaterialDocument {
+    #[serde(default)]
+    pub passes: Vec<MaterialPass>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EffectPassRef {
+    pub material: Option<String>,
+    pub target: Option<String>,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub bind: Vec<EffectTextureBind>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EffectTextureBind {
+    pub name: String,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct EffectDocument {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub passes: Vec<EffectPassRef>,
+}
+
+/// Resolves a `constantshadervalues` JSON entry (plain scalar/string OR `{value, user}` object)
+/// into a 1..4 float tuple, applying runtime `project.json` overrides when bound.
+pub fn resolve_shader_constant(
+    raw: &Value,
+    overrides: &BTreeMap<String, ScenePropertyValue>,
+) -> Option<Vec<f32>> {
+    let (inner, user_key) = match raw {
+        Value::Object(map) => {
+            let key = map.get("user").and_then(|u| match u {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(uo) => uo.get("name").and_then(|n| n.as_str()),
+                _ => None,
+            });
+            (map.get("value").unwrap_or(raw), key)
+        }
+        other => (other, None),
+    };
+
+    if let Some(key) = user_key
+        && let Some(ov) = overrides.get(key)
+    {
+        return match ov {
+            ScenePropertyValue::Float(v) => Some(vec![*v]),
+            ScenePropertyValue::Bool(b) => Some(vec![if *b { 1.0 } else { 0.0 }]),
+            ScenePropertyValue::Color(c) => Some(vec![c[0], c[1], c[2]]),
+            ScenePropertyValue::String(s) => {
+                let nums: Vec<f32> = s
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f32>().ok())
+                    .collect();
+                if nums.is_empty() { None } else { Some(nums) }
+            }
+        };
+    }
+
+    match inner {
+        Value::Number(n) => n.as_f64().map(|f| vec![f as f32]),
+        Value::Bool(b) => Some(vec![if *b { 1.0 } else { 0.0 }]),
+        Value::String(s) => {
+            let nums: Vec<f32> = s
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            if nums.is_empty() { None } else { Some(nums) }
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_json_lenient<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T, serde_json::Error> {
+    let clean = raw.trim_start_matches('\u{feff}');
+    serde_json::from_str(clean)
+}
+
+#[allow(dead_code)]
+fn _assert_de_error_used<E: de::Error>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scene_value_plain_and_property_bound() {
+        let json = r#"{
+            "general": {
+                "orthogonalprojection": { "width": 1920, "height": 1080 },
+                "clearcolor": { "value": "0.1 0.2 0.3", "user": "schemecolor" },
+                "cameraparallax": true,
+                "cameraparallaxamount": { "value": 0.65, "user": "parallax_amt" }
+            },
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "BG",
+                    "image": "models/bg.json",
+                    "origin": "960 540 0",
+                    "size": "1920 1080",
+                    "visible": { "value": true, "user": { "name": "show_bg", "condition": "1" } }
+                }
+            ]
+        }"#;
+
+        let doc: SceneDocument = parse_json_lenient(json).expect("scene parse");
+        let mut ov = BTreeMap::new();
+        ov.insert(
+            "schemecolor".to_string(),
+            ScenePropertyValue::Color([0.9, 0.5, 0.1]),
+        );
+        ov.insert("parallax_amt".to_string(), ScenePropertyValue::Float(0.25));
+        ov.insert("show_bg".to_string(), ScenePropertyValue::Bool(false));
+
+        assert_eq!(
+            doc.general.clearcolor.resolve_color([0.0; 3], &ov),
+            [0.9, 0.5, 0.1]
+        );
+        assert!((doc.general.cameraparallaxamount.resolve(0.5, &ov) - 0.25).abs() < 1e-4);
+        assert!(!doc.objects[0].visible.resolve(true, &ov));
+    }
+}

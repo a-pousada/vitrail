@@ -1,0 +1,469 @@
+use crate::preprocess::{PreprocessedSource, UniformMeta};
+use crate::stdlib::GLSL_PREAMBLE;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UniformGlslType {
+    Float,
+    Int,
+    Bool,
+    Vec2,
+    Vec3,
+    Vec4,
+    Mat2,
+    Mat3,
+    Mat4,
+}
+
+impl UniformGlslType {
+    pub fn from_glsl(raw: &str) -> Option<Self> {
+        match raw {
+            "float" | "half" => Some(Self::Float),
+            "int" | "uint" => Some(Self::Int),
+            "bool" => Some(Self::Bool),
+            "vec2" | "float2" | "half2" => Some(Self::Vec2),
+            "vec3" | "float3" | "half3" => Some(Self::Vec3),
+            "vec4" | "float4" | "half4" => Some(Self::Vec4),
+            "mat2" | "float2x2" => Some(Self::Mat2),
+            "mat3" | "float3x3" => Some(Self::Mat3),
+            "mat4" | "float4x4" => Some(Self::Mat4),
+            _ => None,
+        }
+    }
+
+    pub fn glsl_name(self) -> &'static str {
+        match self {
+            Self::Float => "float",
+            Self::Int => "int",
+            Self::Bool => "uint",
+            Self::Vec2 => "vec2",
+            Self::Vec3 => "vec3",
+            Self::Vec4 => "vec4",
+            Self::Mat2 => "mat2",
+            Self::Mat3 => "mat3",
+            Self::Mat4 => "mat4",
+        }
+    }
+
+    /// Returns `(std140_alignment, std140_size)` in bytes.
+    pub fn std140_layout(self) -> (usize, usize) {
+        match self {
+            Self::Float | Self::Int | Self::Bool => (4, 4),
+            Self::Vec2 => (8, 8),
+            Self::Vec3 => (16, 12),
+            Self::Vec4 => (16, 16),
+            Self::Mat2 => (16, 32),
+            Self::Mat3 => (16, 48),
+            Self::Mat4 => (16, 64),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UniformField {
+    pub name: String,
+    pub ty: UniformGlslType,
+    pub array_len: Option<usize>,
+    pub offset: usize,
+    pub size: usize,
+    pub material_key: Option<String>,
+    pub default_value: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextureBinding {
+    pub name: String,
+    pub slot: u32,
+    pub tex_binding: u32,
+    pub sampler_binding: u32,
+    #[serde(default)]
+    pub default_texture: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderReflection {
+    pub uniform_block_size: usize,
+    pub uniforms: Vec<UniformField>,
+    pub textures: Vec<TextureBinding>,
+    pub uses_pointer: bool,
+    pub uses_audio: bool,
+    pub effective_combos: BTreeMap<String, i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RewrittenPair {
+    pub vert_glsl450: String,
+    pub frag_glsl450: String,
+    pub reflection: ShaderReflection,
+}
+
+#[derive(Debug, Clone)]
+struct DeclVar {
+    ty: String,
+    name: String,
+    array_len: Option<usize>,
+}
+
+fn canonical_attr_location(name: &str) -> Option<u32> {
+    match name {
+        "a_Position" => Some(0),
+        "a_TexCoord" | "a_TexCoordVec4" => Some(1),
+        "a_Normal" => Some(2),
+        "a_Color" => Some(3),
+        "a_BlendIndices" => Some(4),
+        "a_BlendWeights" => Some(5),
+        "a_Tangent4" | "a_Tangent" => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_sampler_slot(name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix("g_Texture")?;
+    suffix.parse::<u32>().ok()
+}
+
+fn strip_comment_tail(line: &str) -> &str {
+    line.split("//").next().unwrap_or(line)
+}
+
+fn parse_decl_line(trimmed: &str, keyword: &str) -> Option<DeclVar> {
+    let rest = trimmed.strip_prefix(keyword)?.trim();
+    let before_semi = strip_comment_tail(rest).split(';').next()?.trim();
+    let before_eq = before_semi.split('=').next()?.trim();
+    let mut tokens: Vec<&str> = before_eq
+        .split_whitespace()
+        .filter(|t| {
+            !matches!(
+                *t,
+                "highp" | "mediump" | "lowp" | "flat" | "smooth" | "noperspective"
+            )
+        })
+        .collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let raw_name = tokens.pop()?;
+    let ty = tokens.pop()?.to_string();
+    let (name, array_len) = if let Some((base, bracket)) = raw_name.split_once('[') {
+        let len_str = bracket.trim_end_matches(']').trim();
+        let len = len_str.parse::<usize>().ok().unwrap_or(1);
+        (base.to_string(), Some(len.max(1)))
+    } else {
+        (raw_name.to_string(), None)
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(DeclVar {
+        ty,
+        name,
+        array_len,
+    })
+}
+
+fn align_up(offset: usize, align: usize) -> usize {
+    if align <= 1 {
+        return offset;
+    }
+    let rem = offset % align;
+    if rem == 0 {
+        offset
+    } else {
+        offset + (align - rem)
+    }
+}
+
+fn rename_reserved_identifiers(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Preserve line comments verbatim.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Preserve block comments verbatim.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &src[start..i];
+            let prev_is_dot = start > 0 && bytes[start - 1] == b'.';
+            if !prev_is_dot {
+                match ident {
+                    "sample" => out.push_str("_vitrail_kw_sample"),
+                    "input" => out.push_str("_vitrail_kw_input"),
+                    "output" => out.push_str("_vitrail_kw_output"),
+                    "filter" => out.push_str("_vitrail_kw_filter"),
+                    _ => out.push_str(ident),
+                }
+            } else {
+                out.push_str(ident);
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn rewrite_body_tokens(src: &str, is_frag: bool) -> String {
+    let mut s = rename_reserved_identifiers(src)
+        .replace("texture2DLod(", "textureLod(")
+        .replace("texture2DProj(", "textureProj(")
+        .replace("texture2D(", "texture(")
+        .replace("shadow2D(", "texture(");
+    if is_frag {
+        s = s.replace("gl_FragColor", "_vitrail_frag_color");
+    }
+    s
+}
+
+/// Rewrites preprocessed Wallpaper Engine vertex + fragment shaders into strict Vulkan GLSL 450
+/// ready for `naga::front::glsl::Frontend`, unifying uniform buffers (`set=0, binding=0`) and
+/// separate texture/sampler pairs (`set=0, binding=1+N*2, 2+N*2`) across both stages.
+pub fn rewrite_pair_to_glsl450(
+    vert: &PreprocessedSource,
+    frag: &PreprocessedSource,
+) -> RewrittenPair {
+    let mut varyings: BTreeMap<String, DeclVar> = BTreeMap::new();
+    let mut uniforms: BTreeMap<String, (UniformGlslType, Option<usize>)> = BTreeMap::new();
+    let mut samplers: BTreeMap<String, u32> = BTreeMap::new();
+    let mut used_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut uniform_meta: HashMap<String, UniformMeta> = vert.uniform_meta.clone();
+    for (k, v) in &frag.uniform_meta {
+        uniform_meta.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+
+    let mut scan_stage = |code: &str| {
+        for line in code.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = parse_decl_line(trimmed, "varying ") {
+                varyings.entry(v.name.clone()).or_insert(v);
+            } else if let Some(u) = parse_decl_line(trimmed, "uniform ") {
+                if u.ty == "sampler2D" || u.ty == "sampler2DShadow" {
+                    if let Some(slot) = parse_sampler_slot(&u.name) {
+                        samplers.insert(u.name, slot);
+                        used_slots.insert(slot);
+                    } else {
+                        samplers.entry(u.name).or_insert_with(|| {
+                            let mut next = 0u32;
+                            while used_slots.contains(&next) {
+                                next += 1;
+                            }
+                            used_slots.insert(next);
+                            next
+                        });
+                    }
+                } else if let Some(ty) = UniformGlslType::from_glsl(&u.ty) {
+                    uniforms.entry(u.name).or_insert((ty, u.array_len));
+                }
+            }
+        }
+    };
+
+    scan_stage(&vert.code);
+    scan_stage(&frag.code);
+
+    // Compute exact std140 offsets for the unified uniform block.
+    let mut fields = Vec::with_capacity(uniforms.len());
+    let mut offset = 0usize;
+    for (name, (ty, array_len)) in &uniforms {
+        let (base_align, base_size) = ty.std140_layout();
+        let (align, size) = if let Some(count) = array_len {
+            // In std140, array stride is rounded up to a multiple of 16 bytes.
+            let stride = align_up(base_size, 16);
+            (16, stride * (*count))
+        } else {
+            (base_align, base_size)
+        };
+        offset = align_up(offset, align);
+        let meta = uniform_meta.get(name);
+        fields.push(UniformField {
+            name: name.clone(),
+            ty: *ty,
+            array_len: *array_len,
+            offset,
+            size,
+            material_key: meta.and_then(|m| m.material_key.clone()),
+            default_value: meta.and_then(|m| m.default_value.clone()),
+        });
+        offset += size;
+    }
+    let uniform_block_size = align_up(offset.max(16), 16);
+
+    let mut textures: Vec<TextureBinding> = samplers
+        .iter()
+        .map(|(name, &slot)| TextureBinding {
+            name: name.clone(),
+            slot,
+            tex_binding: 1 + slot * 2,
+            sampler_binding: 2 + slot * 2,
+            default_texture: uniform_meta
+                .get(name)
+                .and_then(|m| m.default_texture.clone()),
+        })
+        .collect();
+    textures.sort_by_key(|t| t.slot);
+
+    let mut varying_locations: HashMap<String, u32> = HashMap::new();
+    let mut next_var_loc = 0u32;
+    for (name, v) in &varyings {
+        varying_locations.insert(name.clone(), next_var_loc);
+        next_var_loc += v.array_len.unwrap_or(1) as u32;
+    }
+
+    let mut effective_combos = vert.effective_combos.clone();
+    for (k, v) in &frag.effective_combos {
+        effective_combos.insert(k.clone(), *v);
+    }
+
+    let build_stage = |raw_code: &str, is_frag: bool| -> String {
+        let mut header = String::from("#version 450\n");
+        header.push_str(GLSL_PREAMBLE);
+        header.push('\n');
+        for (k, v) in &effective_combos {
+            header.push_str(&format!("#ifndef {k}\n#define {k} {v}\n#endif\n"));
+        }
+
+        let mut array_shadows: Vec<(String, &'static str, usize)> = Vec::new();
+        if !fields.is_empty() {
+            header.push_str("layout(std140, set = 0, binding = 0) uniform VitrailUniforms {\n");
+            for f in &fields {
+                if let Some(cnt) = f.array_len {
+                    header.push_str(&format!(
+                        "    {} _vitrail_ubo_{}[{}];\n",
+                        f.ty.glsl_name(),
+                        f.name,
+                        cnt
+                    ));
+                    array_shadows.push((f.name.clone(), f.ty.glsl_name(), cnt));
+                } else {
+                    header.push_str(&format!("    {} {};\n", f.ty.glsl_name(), f.name));
+                }
+            }
+            header.push_str("};\n");
+            for (name, ty, cnt) in &array_shadows {
+                header.push_str(&format!("{ty} {name}[{cnt}];\n"));
+            }
+        }
+
+        for t in &textures {
+            header.push_str(&format!(
+                "layout(set = 0, binding = {}) uniform texture2D _vitrail_tex_{};\n",
+                t.tex_binding, t.slot
+            ));
+            header.push_str(&format!(
+                "layout(set = 0, binding = {}) uniform sampler _vitrail_samp_{};\n",
+                t.sampler_binding, t.slot
+            ));
+            header.push_str(&format!(
+                "#define {} sampler2D(_vitrail_tex_{}, _vitrail_samp_{})\n",
+                t.name, t.slot, t.slot
+            ));
+        }
+
+        if is_frag {
+            header.push_str("layout(location = 0) out vec4 _vitrail_frag_color;\n");
+        }
+
+        let mut next_attr_loc = 8u32;
+        let mut body_lines = Vec::new();
+        for line in raw_code.lines() {
+            let trimmed = line.trim();
+            if !is_frag && let Some(attr) = parse_decl_line(trimmed, "attribute ") {
+                let loc = canonical_attr_location(&attr.name).unwrap_or_else(|| {
+                    let l = next_attr_loc;
+                    next_attr_loc += 1;
+                    l
+                });
+                body_lines.push(format!(
+                    "layout(location = {loc}) in {} {};",
+                    attr.ty, attr.name
+                ));
+                continue;
+            }
+            if let Some(v) = parse_decl_line(trimmed, "varying ") {
+                let loc = *varying_locations.get(&v.name).unwrap_or(&0);
+                let qual = if is_frag { "in" } else { "out" };
+                if let Some(cnt) = v.array_len {
+                    body_lines.push(format!(
+                        "layout(location = {loc}) {qual} {} {}[{cnt}];",
+                        v.ty, v.name
+                    ));
+                } else {
+                    body_lines.push(format!(
+                        "layout(location = {loc}) {qual} {} {};",
+                        v.ty, v.name
+                    ));
+                }
+                continue;
+            }
+            if parse_decl_line(trimmed, "uniform ").is_some() {
+                // Already emitted in the unified std140 block or texture bindings above.
+                continue;
+            }
+            body_lines.push(line.to_string());
+        }
+
+        let mut rewritten_body = rewrite_body_tokens(&body_lines.join("\n"), is_frag);
+        if !array_shadows.is_empty() {
+            let mut copy_stmts = String::new();
+            for (name, _, cnt) in &array_shadows {
+                copy_stmts.push_str(&format!(
+                    "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = _vitrail_ubo_{name}[_vi]; }}\n"
+                ));
+            }
+            if let Some(main_pos) = rewritten_body.find("void main")
+                && let Some(brace_rel) = rewritten_body[main_pos..].find('{')
+            {
+                let insert_at = main_pos + brace_rel + 1;
+                rewritten_body.insert_str(insert_at, &format!("\n{copy_stmts}"));
+            }
+        }
+        header.push_str(&rewritten_body);
+        header
+    };
+
+    let vert_glsl450 = build_stage(&vert.code, false);
+    let frag_glsl450 = build_stage(&frag.code, true);
+
+    let uses_pointer = fields
+        .iter()
+        .any(|f| f.name == "g_PointerPosition" || f.name == "g_PointerPositionLast");
+    let uses_audio = fields.iter().any(|f| f.name.starts_with("g_AudioSpectrum"));
+
+    RewrittenPair {
+        vert_glsl450,
+        frag_glsl450,
+        reflection: ShaderReflection {
+            uniform_block_size,
+            uniforms: fields,
+            textures,
+            uses_pointer,
+            uses_audio,
+            effective_combos,
+        },
+    }
+}

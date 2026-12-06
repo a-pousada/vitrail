@@ -1,0 +1,182 @@
+pub mod cache;
+pub mod preprocess;
+pub mod rewrite;
+pub mod stdlib;
+
+use naga::ShaderStage;
+use naga::back::wgsl::{self, WriterFlags};
+use naga::front::glsl::{Frontend, Options};
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use thiserror::Error;
+
+pub use rewrite::{ShaderReflection, TextureBinding, UniformField, UniformGlslType};
+
+#[derive(Debug, Error)]
+pub enum ShaderCompileError {
+    #[error("GLSL parse error in {stage}: {message}")]
+    GlslParse {
+        stage: &'static str,
+        message: String,
+    },
+    #[error("Naga validation error in {stage}: {message}")]
+    Validation {
+        stage: &'static str,
+        message: String,
+    },
+    #[error("WGSL codegen error in {stage}: {message}")]
+    WgslEmit {
+        stage: &'static str,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledShaderProgram {
+    pub vert_wgsl: String,
+    pub frag_wgsl: String,
+    pub reflection: ShaderReflection,
+}
+
+fn compile_glsl_stage_to_wgsl(
+    glsl: &str,
+    stage: ShaderStage,
+    stage_name: &'static str,
+) -> Result<String, ShaderCompileError> {
+    let mut frontend = Frontend::default();
+    let module = frontend
+        .parse(&Options::from(stage), glsl)
+        .map_err(|errors| {
+            let msg = errors
+                .errors
+                .iter()
+                .take(3)
+                .map(|e| {
+                    let loc = e.meta.to_range().map(|r| {
+                        let start = r.start.min(glsl.len());
+                        let line_start = glsl[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                        let line_end = glsl[start..]
+                            .find('\n')
+                            .map(|i| start + i)
+                            .unwrap_or(glsl.len());
+                        glsl[line_start..line_end].trim()
+                    });
+                    match loc {
+                        Some(snippet) => format!("{:?} near `{snippet}`", e.kind),
+                        None => format!("{:?}", e.kind),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            ShaderCompileError::GlslParse {
+                stage: stage_name,
+                message: msg,
+            }
+        })?;
+
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|err| ShaderCompileError::Validation {
+            stage: stage_name,
+            message: err.emit_to_string(glsl),
+        })?;
+
+    wgsl::write_string(&module, &info, WriterFlags::empty()).map_err(|err| {
+        ShaderCompileError::WgslEmit {
+            stage: stage_name,
+            message: err.to_string(),
+        }
+    })
+}
+
+/// Compiles a Wallpaper Engine `(vert, frag)` shader pair + `[COMBO]` map into validated
+/// WebGPU WGSL modules with unified `std140` reflection metadata, optionally caching by BLAKE3.
+pub fn compile_we_shader_pair<F>(
+    vert_src: &str,
+    frag_src: &str,
+    combos: &BTreeMap<String, i32>,
+    include_loader: &F,
+    cache_dir: Option<&Path>,
+) -> Result<CompiledShaderProgram, ShaderCompileError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let pre_vert = preprocess::preprocess_shader(vert_src, combos, include_loader);
+    let pre_frag = preprocess::preprocess_shader(frag_src, combos, include_loader);
+
+    let key = cache::compute_cache_key(&pre_vert.code, &pre_frag.code, &pre_frag.effective_combos);
+    if let Some(dir) = cache_dir
+        && let Some(cached) = cache::load_cached(dir, &key)
+    {
+        return Ok(cached);
+    }
+
+    let rewritten = rewrite::rewrite_pair_to_glsl450(&pre_vert, &pre_frag);
+    let vert_wgsl =
+        compile_glsl_stage_to_wgsl(&rewritten.vert_glsl450, ShaderStage::Vertex, "vertex")?;
+    let frag_wgsl =
+        compile_glsl_stage_to_wgsl(&rewritten.frag_glsl450, ShaderStage::Fragment, "fragment")?;
+
+    let program = CompiledShaderProgram {
+        vert_wgsl,
+        frag_wgsl,
+        reflection: rewritten.reflection,
+    };
+
+    if let Some(dir) = cache_dir {
+        cache::store_cached(dir, &key, &program);
+    }
+
+    Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiles_synthetic_we_shader_with_combos_includes_and_hlslisms() {
+        let vert = r#"
+#include "common_vertex.h"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let frag = r#"
+// [COMBO] {"material":"Blend","combo":"BLENDMODE","type":"options","default":7}
+#include "common.h"
+#include "common_blending.h"
+uniform sampler2D g_Texture0;
+uniform float g_Time;
+uniform float g_Strength; // {"material":"strength","default":0.5}
+varying vec2 v_TexCoord;
+void main() {
+    vec2 uv = frac(v_TexCoord + vec2(sin(g_Time) * 0.01, 0.0));
+    vec4 tex = texSample2D(g_Texture0, uv);
+    vec3 col = ApplyBlending(BLENDMODE, tex.rgb, CAST3(saturate(g_Strength)), 0.5);
+    gl_FragColor = vec4(col, tex.a);
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile synthetic WE shader to WGSL");
+
+        assert!(compiled.vert_wgsl.contains("@vertex"));
+        assert!(compiled.frag_wgsl.contains("@fragment"));
+        assert_eq!(compiled.reflection.textures.len(), 1);
+        assert_eq!(compiled.reflection.textures[0].slot, 0);
+        assert!(
+            compiled
+                .reflection
+                .uniforms
+                .iter()
+                .any(|u| u.name == "g_Strength")
+        );
+    }
+}
