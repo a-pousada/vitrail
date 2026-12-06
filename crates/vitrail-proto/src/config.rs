@@ -1,0 +1,144 @@
+use crate::{OutputAssignment, PauseRules};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to serialize config: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("failed to persist config {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ActiveConfig {
+    pub rules: PauseRules,
+    pub default_assignment: OutputAssignment,
+    pub per_output: BTreeMap<String, OutputAssignment>,
+}
+
+impl ActiveConfig {
+    pub fn assignment_for(&self, name: &str, description: &str) -> OutputAssignment {
+        if !description.is_empty()
+            && let Some(a) = self.per_output.get(description)
+        {
+            return a.clone().sanitized();
+        }
+        if let Some(a) = self.per_output.get(name) {
+            return a.clone().sanitized();
+        }
+        self.default_assignment.clone().sanitized()
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let content = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut parsed: Self = toml::from_str(&content).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        parsed.default_assignment = parsed.default_assignment.sanitized();
+        for assignment in parsed.per_output.values_mut() {
+            *assignment = assignment.clone().sanitized();
+        }
+        Ok(parsed)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let body = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        {
+            let mut file = fs::File::create(&tmp).map_err(|source| ConfigError::Write {
+                path: tmp.clone(),
+                source,
+            })?;
+            file.write_all(body.as_bytes())
+                .map_err(|source| ConfigError::Write {
+                    path: tmp.clone(),
+                    source,
+                })?;
+            file.sync_all().map_err(|source| ConfigError::Write {
+                path: tmp.clone(),
+                source,
+            })?;
+        }
+        fs::rename(&tmp, path).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(())
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("org", "vitrail", "vitrail") {
+        return dirs.config_dir().join("active.toml");
+    }
+    PathBuf::from("/tmp/vitrail-active.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProceduralPreset, WallpaperSpec};
+
+    #[test]
+    fn atomic_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("vitrail-cfg-test-{}", std::process::id()));
+        let path = dir.join("active.toml");
+        let mut cfg = ActiveConfig::default();
+        cfg.rules.throttle_occupied_fps = 15;
+        cfg.per_output.insert(
+            "DP-1".to_string(),
+            OutputAssignment {
+                wallpaper: WallpaperSpec::Procedural {
+                    preset: ProceduralPreset::FluidAurora,
+                    speed: 1.5,
+                    parallax: false,
+                    intensity: 1.2,
+                    primary_color: [0.1, 0.5, 0.9],
+                    accent_color: [0.9, 0.2, 0.5],
+                },
+                render_scale: 0.75,
+                fps_limit: 60,
+            },
+        );
+        cfg.save_atomic(&path).expect("save");
+        let loaded = ActiveConfig::load_or_default(&path).expect("reload");
+        assert_eq!(cfg, loaded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

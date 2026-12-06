@@ -1,0 +1,27 @@
+[package]
+name = "vitrail-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+parking_lot.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+smithay-client-toolkit.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vitrail-proto.workspace = true
+wayland-backend.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+zbus.workspace = true

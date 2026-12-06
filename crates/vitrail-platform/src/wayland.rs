@@ -1,0 +1,640 @@
+use crate::OutputMetrics;
+use anyhow::{Context, Result};
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::client::backend::ObjectId;
+use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_output, wl_pointer, wl_seat, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, Proxy, QueueHandle};
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use tracing::{debug, info, warn};
+
+/// Events emitted by the Wayland Layer-Shell backend to the daemon coordinator.
+#[derive(Debug, Clone)]
+pub enum WaylandEvent {
+    OutputConfigured {
+        output_id: ObjectId,
+        metrics: OutputMetrics,
+    },
+    OutputRemoved {
+        output_id: ObjectId,
+    },
+    FrameReady {
+        output_id: ObjectId,
+        time_ms: u32,
+    },
+    PointerActivity {
+        output_id: ObjectId,
+        inside: bool,
+        normalized: [f32; 2],
+    },
+}
+
+pub struct LayerOutputHandle {
+    pub output: wl_output::WlOutput,
+    pub output_id: ObjectId,
+    pub surface_id: ObjectId,
+    pub metrics: OutputMetrics,
+    pub configured: bool,
+    pub direct_pointer_inside: bool,
+    pub direct_pointer_norm: [f32; 2],
+    pub viewport: Option<WpViewport>,
+    pub fractional_scale: Option<WpFractionalScaleV1>,
+    /// Kept last so Wayland protocol helpers are destroyed before the LayerSurface itself.
+    pub layer_surface: LayerSurface,
+}
+
+impl LayerOutputHandle {
+    pub fn raw_handles(&self, conn: &Connection) -> Option<(RawDisplayHandle, RawWindowHandle)> {
+        let display_ptr = NonNull::new(conn.backend().display_ptr() as *mut _)?;
+        let surface_ptr = NonNull::new(self.layer_surface.wl_surface().id().as_ptr() as *mut _)?;
+        Some((
+            RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_ptr)),
+            RawWindowHandle::Wayland(WaylandWindowHandle::new(surface_ptr)),
+        ))
+    }
+
+    /// Updates pending `wp_viewport` destination and opaque region before a Vulkan/wgpu present.
+    /// Never sets `wl_surface.set_buffer_scale != 1` when `wp_viewporter` is active.
+    pub fn prepare_present(
+        &self,
+        compositor: &CompositorState,
+        qh: &QueueHandle<WaylandAppState>,
+        request_frame_callback: bool,
+    ) {
+        let [w, h] = self.metrics.logical_size;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let wl_surface = self.layer_surface.wl_surface();
+        if let Some(viewport) = &self.viewport {
+            viewport.set_destination(w as i32, h as i32);
+        }
+        if let Ok(region) = smithay_client_toolkit::compositor::Region::new(compositor) {
+            region.add(0, 0, w as i32, h as i32);
+            wl_surface.set_opaque_region(Some(region.wl_region()));
+        }
+        if request_frame_callback {
+            wl_surface.frame(qh, FrameCallbackData(wl_surface.clone()));
+        }
+    }
+}
+
+pub struct WaylandAppState {
+    pub conn: Connection,
+    pub qh: QueueHandle<Self>,
+    pub registry_state: RegistryState,
+    pub output_state: OutputState,
+    pub compositor_state: CompositorState,
+    pub layer_shell: LayerShell,
+    pub seat_state: SeatState,
+    pub viewporter: Option<WpViewporter>,
+    pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    pub pointers: Vec<wl_pointer::WlPointer>,
+    pub outputs: HashMap<ObjectId, LayerOutputHandle>,
+    pub surface_to_output: HashMap<ObjectId, ObjectId>,
+    pub pending_events: Vec<WaylandEvent>,
+}
+
+impl WaylandAppState {
+    pub fn connect() -> Result<(
+        Self,
+        smithay_client_toolkit::reexports::client::EventQueue<Self>,
+    )> {
+        let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
+        let (globals, event_queue) =
+            registry_queue_init::<Self>(&conn).context("initializing Wayland registry")?;
+        let qh = event_queue.handle();
+
+        let registry_state = RegistryState::new(&globals);
+        let output_state = OutputState::new(&globals, &qh);
+        let compositor_state =
+            CompositorState::bind(&globals, &qh).context("binding wl_compositor")?;
+        let layer_shell = LayerShell::bind(&globals, &qh)
+            .context("binding zwlr_layer_shell_v1 (required for background surfaces)")?;
+        let seat_state = SeatState::new(&globals, &qh);
+
+        let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+        let fractional_scale_manager = globals
+            .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+
+        info!(
+            has_viewporter = viewporter.is_some(),
+            has_fractional_scale = fractional_scale_manager.is_some(),
+            "connected to Wayland compositor"
+        );
+
+        let mut state = Self {
+            conn,
+            qh,
+            registry_state,
+            output_state,
+            compositor_state,
+            layer_shell,
+            seat_state,
+            viewporter,
+            fractional_scale_manager,
+            pointers: Vec::new(),
+            outputs: HashMap::new(),
+            surface_to_output: HashMap::new(),
+            pending_events: Vec::new(),
+        };
+
+        // Complete one roundtrip so SCTK receives `wl_output::done` + `zxdg_output_v1`
+        // (real output names like DP-1/DP-3, EDID descriptions, and refresh rates).
+        let mut event_queue = event_queue;
+        event_queue
+            .roundtrip(&mut state)
+            .context("initial Wayland roundtrip for output metadata")?;
+
+        Ok((state, event_queue))
+    }
+
+    pub fn drain_events(&mut self) -> Vec<WaylandEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    pub fn bind_output_surface(&mut self, output: wl_output::WlOutput) {
+        let output_id = output.id();
+        if let Some(existing) = self.outputs.get_mut(&output_id) {
+            if let Some(info) = self.output_state.info(&output) {
+                if let Some(name) = info.name {
+                    existing.metrics.name = name;
+                }
+                if let Some(desc) = info.description {
+                    existing.metrics.description = desc;
+                }
+                if let Some(mode) = info.modes.iter().find(|m| m.current) {
+                    existing.metrics.refresh_millihz = mode.refresh_rate.max(0) as u32;
+                }
+            }
+            return;
+        }
+
+        let info = self.output_state.info(&output);
+        let (name, description, logical_size, scale_120, refresh_millihz) = if let Some(i) = info {
+            let name = i
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("output-{}", output_id.protocol_id()));
+            let description = i.description.clone().unwrap_or_default();
+            let logical = i
+                .logical_size
+                .map(|(w, h)| [w.max(0) as u32, h.max(0) as u32])
+                .or_else(|| {
+                    i.modes
+                        .iter()
+                        .find(|m| m.current)
+                        .map(|m| [m.dimensions.0.max(0) as u32, m.dimensions.1.max(0) as u32])
+                })
+                .unwrap_or([0, 0]);
+            let refresh = i
+                .modes
+                .iter()
+                .find(|m| m.current)
+                .map(|m| m.refresh_rate.max(0) as u32)
+                .unwrap_or(60_000);
+            let scale_120 = (i.scale_factor.max(1) as u32) * 120;
+            (name, description, logical, scale_120, refresh)
+        } else {
+            (
+                format!("output-{}", output_id.protocol_id()),
+                String::new(),
+                [0, 0],
+                120,
+                60_000,
+            )
+        };
+
+        let wl_surface = self.compositor_state.create_surface(&self.qh);
+        let surface_id = wl_surface.id();
+
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+        let fractional_scale = self
+            .fractional_scale_manager
+            .as_ref()
+            .map(|fs| fs.get_fractional_scale(&wl_surface, &self.qh, output_id.clone()));
+
+        let layer_surface = self.layer_shell.create_layer_surface(
+            &self.qh,
+            wl_surface,
+            Layer::Background,
+            Some("vitrail"),
+            Some(&output),
+        );
+        layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer_surface.set_exclusive_zone(-1);
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer_surface.set_size(0, 0);
+        layer_surface.commit();
+
+        info!(%name, %description, "created zwlr_layer_shell_v1 background surface");
+
+        self.surface_to_output
+            .insert(surface_id.clone(), output_id.clone());
+        self.outputs.insert(
+            output_id.clone(),
+            LayerOutputHandle {
+                output,
+                output_id,
+                surface_id,
+                metrics: OutputMetrics {
+                    name,
+                    description,
+                    logical_size,
+                    scale_120,
+                    refresh_millihz,
+                },
+                configured: false,
+                direct_pointer_inside: false,
+                direct_pointer_norm: [0.5, 0.5],
+                viewport,
+                fractional_scale,
+                layer_surface,
+            },
+        );
+    }
+
+    pub fn remove_output_surface(&mut self, output_id: &ObjectId) {
+        if let Some(handle) = self.outputs.remove(output_id) {
+            self.surface_to_output.remove(&handle.surface_id);
+            if let Some(vp) = handle.viewport {
+                vp.destroy();
+            }
+            if let Some(fs) = handle.fractional_scale {
+                fs.destroy();
+            }
+            drop(handle.layer_surface);
+            self.pending_events.push(WaylandEvent::OutputRemoved {
+                output_id: output_id.clone(),
+            });
+        }
+    }
+
+    pub fn recreate_all_surfaces(&mut self) {
+        let outputs: Vec<wl_output::WlOutput> = self.output_state.outputs().collect();
+        let existing_ids: Vec<ObjectId> = self.outputs.keys().cloned().collect();
+        for id in existing_ids {
+            self.remove_output_surface(&id);
+        }
+        for output in outputs {
+            self.bind_output_surface(output);
+        }
+        let _ = self.conn.flush();
+    }
+}
+
+impl CompositorHandler for WaylandAppState {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        if self.fractional_scale_manager.is_some() {
+            return;
+        }
+        if let Some(output_id) = self.surface_to_output.get(&surface.id()).cloned()
+            && let Some(handle) = self.outputs.get_mut(&output_id)
+        {
+            handle.metrics.scale_120 = (new_factor.max(1) as u32) * 120;
+            if handle.configured {
+                self.pending_events.push(WaylandEvent::OutputConfigured {
+                    output_id,
+                    metrics: handle.metrics.clone(),
+                });
+            }
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        time: u32,
+    ) {
+        if let Some(output_id) = self.surface_to_output.get(&surface.id()).cloned() {
+            self.pending_events.push(WaylandEvent::FrameReady {
+                output_id,
+                time_ms: time,
+            });
+        }
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for WaylandAppState {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        self.bind_output_surface(output);
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        let output_id = output.id();
+        let Some(info) = self.output_state.info(&output) else {
+            return;
+        };
+        if let Some(handle) = self.outputs.get_mut(&output_id) {
+            if let Some(name) = info.name {
+                handle.metrics.name = name;
+            }
+            if let Some(desc) = info.description {
+                handle.metrics.description = desc;
+            }
+            if let Some(mode) = info.modes.iter().find(|m| m.current) {
+                handle.metrics.refresh_millihz = mode.refresh_rate.max(0) as u32;
+            }
+            if handle.configured {
+                self.pending_events.push(WaylandEvent::OutputConfigured {
+                    output_id,
+                    metrics: handle.metrics.clone(),
+                });
+            }
+        }
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        let output_id = output.id();
+        info!(?output_id, "Wayland output removed");
+        self.remove_output_surface(&output_id);
+    }
+}
+
+impl LayerShellHandler for WaylandAppState {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        let surface_id = layer.wl_surface().id();
+        if let Some(output_id) = self.surface_to_output.get(&surface_id).cloned() {
+            warn!(?output_id, "compositor closed layer surface");
+            self.remove_output_surface(&output_id);
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        let surface_id = layer.wl_surface().id();
+        let Some(output_id) = self.surface_to_output.get(&surface_id).cloned() else {
+            return;
+        };
+        if let Some(handle) = self.outputs.get_mut(&output_id) {
+            let (w, h) = configure.new_size;
+            if w > 0 && h > 0 {
+                handle.metrics.logical_size = [w, h];
+            }
+            if handle.metrics.logical_size[0] == 0 || handle.metrics.logical_size[1] == 0 {
+                return;
+            }
+            handle.configured = true;
+            debug!(
+                output = %handle.metrics.name,
+                logical = ?handle.metrics.logical_size,
+                scale_120 = handle.metrics.scale_120,
+                "layer surface configured"
+            );
+            self.pending_events.push(WaylandEvent::OutputConfigured {
+                output_id,
+                metrics: handle.metrics.clone(),
+            });
+        }
+    }
+}
+
+impl SeatHandler for WaylandAppState {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && let Ok(pointer) = self.seat_state.get_pointer(qh, &seat)
+        {
+            self.pointers.push(pointer);
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            for ptr in self.pointers.drain(..) {
+                ptr.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl PointerHandler for WaylandAppState {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            let Some(output_id) = self.surface_to_output.get(&event.surface.id()).cloned() else {
+                continue;
+            };
+            let Some(handle) = self.outputs.get_mut(&output_id) else {
+                continue;
+            };
+            let [lw, lh] = handle.metrics.logical_size;
+            if lw == 0 || lh == 0 {
+                continue;
+            }
+            let norm = [
+                (event.position.0 as f32 / lw as f32).clamp(0.0, 1.0),
+                (event.position.1 as f32 / lh as f32).clamp(0.0, 1.0),
+            ];
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    handle.direct_pointer_inside = true;
+                    handle.direct_pointer_norm = norm;
+                    self.pending_events.push(WaylandEvent::PointerActivity {
+                        output_id,
+                        inside: true,
+                        normalized: norm,
+                    });
+                }
+                PointerEventKind::Leave { .. } => {
+                    handle.direct_pointer_inside = false;
+                    self.pending_events.push(WaylandEvent::PointerActivity {
+                        output_id,
+                        inside: false,
+                        normalized: handle.direct_pointer_norm,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ProvidesRegistryState for WaylandAppState {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+impl Dispatch<WpViewporter, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewporter,
+        _event: <WpViewporter as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewport,
+        _event: <WpViewport as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ObjectId> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        output_id: &ObjectId,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && let Some(handle) = state.outputs.get_mut(output_id)
+        {
+            let new_scale = scale.max(1);
+            if handle.metrics.scale_120 != new_scale {
+                handle.metrics.scale_120 = new_scale;
+                debug!(
+                    output = %handle.metrics.name,
+                    scale_120 = new_scale,
+                    "wp_fractional_scale_v1 updated"
+                );
+                if handle.configured {
+                    state.pending_events.push(WaylandEvent::OutputConfigured {
+                        output_id: output_id.clone(),
+                        metrics: handle.metrics.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+delegate_registry!(WaylandAppState);
+delegate_dispatch2!(WaylandAppState);

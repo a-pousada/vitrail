@@ -1,0 +1,394 @@
+pub mod config;
+pub mod ipc;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+pub use config::{ActiveConfig, default_config_path};
+pub use ipc::{
+    DaemonEvent, MAX_FRAME_BYTES, Request, Response, default_socket_path, read_frame, send_request,
+    write_frame,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum OutputPowerPolicy {
+    Active,
+    Throttled { fps: u16 },
+    Paused,
+    Suspended,
+}
+
+impl OutputPowerPolicy {
+    pub fn label(self) -> String {
+        match self {
+            Self::Active => "Active".to_string(),
+            Self::Throttled { fps } => format!("Throttled ({fps} FPS)"),
+            Self::Paused => "Paused".to_string(),
+            Self::Suspended => "Suspended".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorTrackingMode {
+    Disabled,
+    DirectWayland,
+    HyprlandDemandSocket,
+}
+
+impl CursorTrackingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Off",
+            Self::DirectWayland => "Wayland Direct",
+            Self::HyprlandDemandSocket => "Hyprland Socket",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PauseRules {
+    pub pause_on_fullscreen: bool,
+    pub pause_on_maximize: bool,
+    /// 0 disables throttling when non-fullscreen windows occupy the active workspace.
+    pub throttle_occupied_fps: u16,
+    /// Enables demand-driven Hyprland `j/cursorpos` queries ONLY when active wallpaper
+    /// requires pointer coordinates and the Wayland surface does not hold direct pointer focus.
+    pub hyprland_background_parallax: bool,
+}
+
+impl Default for PauseRules {
+    fn default() -> Self {
+        Self {
+            pause_on_fullscreen: true,
+            pause_on_maximize: true,
+            throttle_occupied_fps: 0,
+            hyprland_background_parallax: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProceduralPreset {
+    StainedGlass,
+    FluidAurora,
+    MinimalGradient,
+}
+
+impl ProceduralPreset {
+    pub const ALL: [Self; 3] = [Self::StainedGlass, Self::FluidAurora, Self::MinimalGradient];
+
+    pub fn shader_id(self) -> u32 {
+        match self {
+            Self::StainedGlass => 0,
+            Self::FluidAurora => 1,
+            Self::MinimalGradient => 2,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::StainedGlass => "Vitrail Stained Glass",
+            Self::FluidAurora => "Fluid Aurora",
+            Self::MinimalGradient => "Minimal Gradient",
+        }
+    }
+}
+
+impl fmt::Display for ProceduralPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StainedGlass => f.write_str("stained-glass"),
+            Self::FluidAurora => f.write_str("fluid-aurora"),
+            Self::MinimalGradient => f.write_str("minimal-gradient"),
+        }
+    }
+}
+
+impl FromStr for ProceduralPreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stained-glass" | "stained_glass" | "vitrail" => Ok(Self::StainedGlass),
+            "fluid-aurora" | "fluid_aurora" | "aurora" => Ok(Self::FluidAurora),
+            "minimal-gradient" | "minimal_gradient" | "gradient" | "solid" => {
+                Ok(Self::MinimalGradient)
+            }
+            other => Err(format!(
+                "unknown preset '{other}' (expected: stained-glass, fluid-aurora, minimal-gradient)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoFitMode {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+}
+
+impl VideoFitMode {
+    pub const ALL: [Self; 3] = [Self::Cover, Self::Contain, Self::Stretch];
+
+    pub fn shader_id(self) -> u32 {
+        match self {
+            Self::Cover => 0,
+            Self::Contain => 1,
+            Self::Stretch => 2,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cover => "Cover",
+            Self::Contain => "Contain",
+            Self::Stretch => "Stretch",
+        }
+    }
+}
+
+impl fmt::Display for VideoFitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cover => f.write_str("cover"),
+            Self::Contain => f.write_str("contain"),
+            Self::Stretch => f.write_str("stretch"),
+        }
+    }
+}
+
+impl FromStr for VideoFitMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cover" | "fill" | "crop" => Ok(Self::Cover),
+            "contain" | "fit" | "letterbox" => Ok(Self::Contain),
+            "stretch" => Ok(Self::Stretch),
+            other => Err(format!(
+                "unknown fit mode '{other}' (expected: cover, contain, stretch)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "kebab-case")]
+pub enum ScenePropertyValue {
+    Float(f32),
+    Bool(bool),
+    Color([f32; 3]),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum WallpaperSpec {
+    Procedural {
+        preset: ProceduralPreset,
+        #[serde(default = "default_speed")]
+        speed: f32,
+        #[serde(default = "default_true")]
+        parallax: bool,
+        #[serde(default = "default_intensity")]
+        intensity: f32,
+        #[serde(default = "default_primary_color")]
+        primary_color: [f32; 3],
+        #[serde(default = "default_accent_color")]
+        accent_color: [f32; 3],
+    },
+    Video {
+        path: PathBuf,
+        #[serde(default)]
+        fit: VideoFitMode,
+        #[serde(default = "default_speed")]
+        speed: f32,
+        #[serde(default = "default_true")]
+        muted: bool,
+        #[serde(default = "default_volume")]
+        volume: f32,
+    },
+    Scene {
+        path: PathBuf,
+        #[serde(default)]
+        properties: BTreeMap<String, ScenePropertyValue>,
+    },
+}
+
+fn default_speed() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_intensity() -> f32 {
+    1.0
+}
+
+fn default_volume() -> f32 {
+    0.7
+}
+
+fn default_primary_color() -> [f32; 3] {
+    [0.14, 0.36, 0.78]
+}
+
+fn default_accent_color() -> [f32; 3] {
+    [0.95, 0.62, 0.18]
+}
+
+impl Default for WallpaperSpec {
+    fn default() -> Self {
+        Self::Procedural {
+            preset: ProceduralPreset::StainedGlass,
+            speed: default_speed(),
+            parallax: true,
+            intensity: default_intensity(),
+            primary_color: default_primary_color(),
+            accent_color: default_accent_color(),
+        }
+    }
+}
+
+impl WallpaperSpec {
+    pub fn needs_pointer(&self) -> bool {
+        match self {
+            Self::Procedural { parallax, .. } => *parallax,
+            Self::Video { .. } => false,
+            Self::Scene { .. } => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputAssignment {
+    pub wallpaper: WallpaperSpec,
+    /// Internal GPU render scale in 0.25..=1.0, upscaled to native logical size via wp_viewporter.
+    pub render_scale: f32,
+    /// 0 = native VSync pacing via wl_surface.frame.
+    pub fps_limit: u16,
+}
+
+impl Default for OutputAssignment {
+    fn default() -> Self {
+        Self {
+            wallpaper: WallpaperSpec::default(),
+            render_scale: 1.0,
+            fps_limit: 0,
+        }
+    }
+}
+
+impl OutputAssignment {
+    pub fn sanitized(mut self) -> Self {
+        self.render_scale = self.render_scale.clamp(0.25, 1.0);
+        match &mut self.wallpaper {
+            WallpaperSpec::Procedural {
+                speed, intensity, ..
+            } => {
+                *speed = speed.clamp(0.0, 5.0);
+                *intensity = intensity.clamp(0.1, 3.0);
+            }
+            WallpaperSpec::Video { speed, volume, .. } => {
+                *speed = speed.clamp(0.1, 4.0);
+                *volume = volume.clamp(0.0, 1.0);
+            }
+            WallpaperSpec::Scene { .. } => {}
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target", content = "name", rename_all = "kebab-case")]
+pub enum OutputTarget {
+    All,
+    Output(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputStatus {
+    pub name: String,
+    pub description: String,
+    pub logical_size: [u32; 2],
+    pub physical_size: [u32; 2],
+    pub scale_factor: f64,
+    pub refresh_hz: f32,
+    pub policy: OutputPowerPolicy,
+    pub assignment: OutputAssignment,
+    pub cursor_tracking_mode: CursorTrackingMode,
+    pub estimated_fps: f32,
+    #[serde(default)]
+    pub video_backend: Option<String>,
+    #[serde(default)]
+    pub presentation_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub compositor: String,
+    pub session_locked: bool,
+    pub system_suspending: bool,
+    pub global_paused_override: Option<bool>,
+    pub rules: PauseRules,
+    pub outputs: Vec<OutputStatus>,
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex string into normalized `[0.0..=1.0; 3]` RGB.
+pub fn parse_hex_rgb(input: &str) -> Result<[f32; 3], String> {
+    let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
+    if hex.len() != 6 {
+        return Err(format!(
+            "expected 6-digit hex color (#RRGGBB), got '{input}'"
+        ));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).map_err(|e| e.to_string())?;
+    let g = u8::from_str_radix(&hex[2..4], 16).map_err(|e| e.to_string())?;
+    let b = u8::from_str_radix(&hex[4..6], 16).map_err(|e| e.to_string())?;
+    Ok([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_rgb_roundtrip() {
+        let rgb = parse_hex_rgb("#ff8000").expect("valid hex");
+        assert!((rgb[0] - 1.0).abs() < 1e-4);
+        assert!((rgb[1] - 128.0 / 255.0).abs() < 1e-4);
+        assert!((rgb[2] - 0.0).abs() < 1e-4);
+        assert!(parse_hex_rgb("zzz").is_err());
+    }
+
+    #[test]
+    fn preset_from_str() {
+        assert_eq!(
+            "stained-glass".parse::<ProceduralPreset>().unwrap(),
+            ProceduralPreset::StainedGlass
+        );
+        assert_eq!(
+            "aurora".parse::<ProceduralPreset>().unwrap(),
+            ProceduralPreset::FluidAurora
+        );
+        assert_eq!(
+            "minimal-gradient".parse::<ProceduralPreset>().unwrap(),
+            ProceduralPreset::MinimalGradient
+        );
+    }
+}
