@@ -45,87 +45,91 @@ impl HyprlandEndpoints {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct HyprWorkspaceRef {
-    pub id: i32,
-    #[serde(default)]
+    pub id: i64,
     pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct HyprMonitor {
     pub id: i64,
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(rename = "refreshRate", default)]
+    pub width: i32,
+    pub height: i32,
+    #[serde(rename = "refreshRate")]
     pub refresh_rate: f32,
     pub x: i32,
     pub y: i32,
-    #[serde(default = "default_scale")]
     pub scale: f32,
-    #[serde(default)]
-    pub transform: u8,
-    #[serde(rename = "dpmsStatus", default = "default_true")]
+    pub transform: i32,
+    #[serde(rename = "dpmsStatus")]
     pub dpms_status: bool,
-    #[serde(default)]
     pub disabled: bool,
     #[serde(rename = "activeWorkspace")]
-    pub active_workspace: HyprWorkspaceRef,
+    pub active_workspace: Option<HyprWorkspaceRef>,
     #[serde(rename = "specialWorkspace")]
     pub special_workspace: Option<HyprWorkspaceRef>,
 }
 
-fn default_scale() -> f32 {
-    1.0
-}
-
-fn default_true() -> bool {
-    true
+impl Default for HyprMonitor {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            description: String::new(),
+            width: 0,
+            height: 0,
+            refresh_rate: 60.0,
+            x: 0,
+            y: 0,
+            scale: 1.0,
+            transform: 0,
+            dpms_status: true,
+            disabled: false,
+            active_workspace: None,
+            special_workspace: None,
+        }
+    }
 }
 
 impl HyprMonitor {
     pub fn logical_dimensions(&self) -> (f32, f32) {
         let scale = if self.scale > 0.01 { self.scale } else { 1.0 };
-        let (w, h) = match self.transform % 4 {
-            1 | 3 => (self.height as f32, self.width as f32),
-            _ => (self.width as f32, self.height as f32),
+        let w_raw = self.width.max(1) as f32;
+        let h_raw = self.height.max(1) as f32;
+        let (w, h) = match self.transform.rem_euclid(4) {
+            1 | 3 => (h_raw, w_raw),
+            _ => (w_raw, h_raw),
         };
         ((w / scale).max(1.0), (h / scale).max(1.0))
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct HyprWorkspace {
-    pub id: i32,
-    #[serde(default)]
+    pub id: i64,
     pub name: String,
-    #[serde(default)]
     pub monitor: String,
-    #[serde(rename = "monitorID", default)]
+    #[serde(rename = "monitorID")]
     pub monitor_id: Option<i64>,
-    #[serde(default)]
-    pub windows: u32,
-    #[serde(default)]
+    pub windows: i32,
     pub hasfullscreen: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct HyprClient {
-    #[serde(default)]
     pub mapped: bool,
-    #[serde(default)]
     pub hidden: bool,
-    #[serde(default)]
     pub floating: bool,
-    #[serde(default)]
     pub pinned: bool,
     /// Hyprland 0.42+ / 0.56+: 0 = none, 1 = maximize, 2 = fullscreen, 3 = maximize+fullscreen
-    #[serde(default)]
-    pub fullscreen: u8,
-    #[serde(default)]
+    pub fullscreen: i32,
     pub monitor: Option<i64>,
     pub workspace: HyprWorkspaceRef,
 }
@@ -139,7 +143,7 @@ pub struct HyprCursorPos {
 #[derive(Debug, Clone, Default)]
 pub struct HyprlandSnapshot {
     pub monitors: HashMap<String, HyprMonitor>,
-    pub workspaces: HashMap<i32, HyprWorkspace>,
+    pub workspaces: HashMap<i64, HyprWorkspace>,
     pub clients: Vec<HyprClient>,
 }
 
@@ -162,11 +166,12 @@ impl HyprlandSnapshot {
             .as_ref()
             .filter(|ws| ws.id != 0)
             .map(|ws| ws.id)
-            .unwrap_or(mon.active_workspace.id);
+            .or_else(|| mon.active_workspace.as_ref().map(|ws| ws.id))
+            .unwrap_or(0);
 
         let mut has_fullscreen = false;
         let mut has_maximize = false;
-        let mut visible_windows = 0u32;
+        let mut visible_windows = 0i32;
 
         for client in &self.clients {
             if !client.mapped || client.hidden {
@@ -377,7 +382,10 @@ pub fn spawn_hyprland_observer(
                                                 }
                                             }
                                             Err(err) => {
-                                                warn!(%err, "failed to refresh Hyprland snapshot");
+                                                warn!(
+                                                    err = format!("{err:#}"),
+                                                    "failed to refresh Hyprland snapshot"
+                                                );
                                             }
                                         }
                                     }
@@ -513,5 +521,35 @@ mod tests {
             .unwrap();
         assert!((norm_dp3[0] - 0.5).abs() < 1e-3);
         assert!((norm_dp3[1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tolerates_null_workspaces_and_negative_ids_in_hyprland_057() {
+        let monitors_json = r#"[
+            {
+                "id": -1,
+                "name": "DP-1",
+                "description": "Vertical",
+                "width": 1920,
+                "height": 1080,
+                "scale": 1.0,
+                "transform": 1,
+                "dpmsStatus": true,
+                "disabled": false,
+                "activeWorkspace": null,
+                "specialWorkspace": null
+            }
+        ]"#;
+        let mons: Vec<HyprMonitor> = serde_json::from_str(monitors_json).expect("parse 0.57");
+        assert_eq!(mons.len(), 1);
+        assert_eq!(mons[0].logical_dimensions(), (1080.0, 1920.0));
+        let snap = HyprlandSnapshot {
+            monitors: mons.into_iter().map(|m| (m.name.clone(), m)).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            snap.evaluate_output_policy("DP-1", &PauseRules::default()),
+            OutputPowerPolicy::Active
+        );
     }
 }
