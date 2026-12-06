@@ -2,6 +2,7 @@ use crate::image_caches::{BoundedLruImageCache, SingleHoverGifCache};
 use crate::ipc_client::{
     DaemonFeedMessage, send_command_async, spawn_daemon_process, start_event_stream,
 };
+use crate::workshop_view::WorkshopState;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
@@ -24,11 +25,12 @@ use vitrail_proto::{
 };
 use vitrail_steam::WorkshopWallpaperType;
 
-const GRID_COLUMNS: usize = 3;
+pub(crate) const GRID_COLUMNS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Library,
+    Workshop,
     Studio,
 }
 
@@ -84,11 +86,11 @@ pub struct VitrailApp {
     // Local Steam Library + 3-Tier Preview state
     search_input: Entity<InputState>,
     type_filter: Option<WorkshopWallpaperType>,
-    catalog_entries: Vec<CatalogEntry>,
+    pub(crate) catalog_entries: Vec<CatalogEntry>,
     sync_summary: Option<SyncSummary>,
     scanning_catalog: bool,
-    info_notice: Option<String>,
-    thumb_cache: Entity<BoundedLruImageCache>,
+    pub(crate) info_notice: Option<String>,
+    pub(crate) thumb_cache: Entity<BoundedLruImageCache>,
     hover_gif_cache: Entity<SingleHoverGifCache>,
     hovered_card_id: Option<String>,
     active_hover_gif: Option<(String, PathBuf)>,
@@ -97,6 +99,7 @@ pub struct VitrailApp {
     library_scroll: UniformListScrollHandle,
     active_scene_props_path: Option<PathBuf>,
     active_scene_prop_defs: Vec<ProjectPropertyDef>,
+    pub(crate) workshop: WorkshopState,
 
     _subscriptions: Vec<Subscription>,
     _ipc_task: Task<()>,
@@ -227,6 +230,8 @@ impl VitrailApp {
             }
         });
 
+        let workshop = WorkshopState::new(window, cx, &mut subscriptions);
+
         let mut app = Self {
             socket_path,
             active_tab: ActiveTab::Library,
@@ -252,12 +257,14 @@ impl VitrailApp {
             library_scroll: UniformListScrollHandle::new(),
             active_scene_props_path: None,
             active_scene_prop_defs: Vec::new(),
+            workshop,
             _subscriptions: subscriptions,
             _ipc_task: ipc_task,
             _scan_task: None,
         };
 
         app.trigger_steam_scan(cx);
+        app.refresh_steam_status(cx);
         app
     }
 
@@ -300,7 +307,7 @@ impl VitrailApp {
         cx.notify();
     }
 
-    fn reload_catalog_view(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_catalog_view(&mut self, cx: &mut Context<Self>) {
         let search = self.search_input.read(cx).value().to_string();
         let wp_type = self.type_filter;
         self._scan_task = Some(cx.spawn(async move |this, cx| {
@@ -399,7 +406,7 @@ impl VitrailApp {
         }
     }
 
-    fn apply_catalog_item(
+    pub(crate) fn apply_catalog_item(
         &mut self,
         entry: &CatalogEntry,
         as_live_preview: bool,
@@ -655,7 +662,7 @@ impl VitrailApp {
         let filter_pills = [
             (None, "All"),
             (Some(WorkshopWallpaperType::Video), "Videos"),
-            (Some(WorkshopWallpaperType::Scene), "Scenes (M3)"),
+            (Some(WorkshopWallpaperType::Scene), "Scenes"),
             (Some(WorkshopWallpaperType::Web), "Web (M6)"),
         ]
         .into_iter()
@@ -1658,6 +1665,25 @@ impl Render for VitrailApp {
                                     })),
                             )
                             .child(
+                                Button::new("tab-workshop")
+                                    .small()
+                                    .with_variant(if self.active_tab == ActiveTab::Workshop {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Steam Workshop")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab = ActiveTab::Workshop;
+                                        if this.workshop.active_account.is_none()
+                                            || this.workshop.items.is_empty()
+                                        {
+                                            this.refresh_steam_status(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("tab-studio")
                                     .small()
                                     .with_variant(if self.active_tab == ActiveTab::Studio {
@@ -1805,6 +1831,7 @@ impl Render for VitrailApp {
 
         let body: AnyElement = match self.active_tab {
             ActiveTab::Library => self.render_library_tab(cx).into_any_element(),
+            ActiveTab::Workshop => self.render_workshop_tab(cx).into_any_element(),
             ActiveTab::Studio => self.render_studio_tab(rules, cx).into_any_element(),
         };
 

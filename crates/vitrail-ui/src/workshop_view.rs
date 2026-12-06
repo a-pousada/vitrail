@@ -1,0 +1,1440 @@
+use crate::app::{GRID_COLUMNS, VitrailApp};
+use directories::ProjectDirs;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use vitrail_catalog::{Catalog, CatalogEntry};
+use vitrail_steam::WorkshopWallpaperType;
+use vitrail_steam::auth::{
+    CredentialsStep, PendingGuardChallenge, SteamGuardChallengeKind, begin_credentials_login,
+    begin_qr_login, connect_with_saved_token, import_local_steam_login,
+};
+use vitrail_steam::keyring_store::{
+    KeyringStatus, KeyringStore, LocalSteamUser, SavedSteamAccount,
+};
+use vitrail_steam::runtime::{SteamAbortHandle, spawn as spawn_steam};
+use vitrail_steam::workshop::{
+    RemoteWorkshopItem, WorkshopDownloadProgress, WorkshopQuery, WorkshopSortOrder,
+    cache_remote_preview_thumbs_batch,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadProgressUi {
+    pub status: String,
+    pub percent: Option<u8>,
+}
+
+enum AuthUiEvent {
+    QrReady {
+        png_path: PathBuf,
+        url: String,
+    },
+    NeedsGuardCode {
+        kind: SteamGuardChallengeKind,
+        challenge: Arc<Mutex<Option<PendingGuardChallenge>>>,
+        message: Option<String>,
+    },
+    NeedsMobileConfirm,
+    SignedIn(SavedSteamAccount),
+    Error(String),
+}
+
+enum DownloadUiEvent {
+    Progress(DownloadProgressUi),
+    Downloaded {
+        title: String,
+        install_dir: PathBuf,
+        auto_apply: bool,
+    },
+    Error(String),
+}
+
+pub(crate) struct WorkshopState {
+    pub keyring_status: KeyringStatus,
+    pub active_account: Option<SavedSteamAccount>,
+    pub local_users: Vec<LocalSteamUser>,
+    pub auth_busy: bool,
+    pub auth_notice: Option<String>,
+    pub qr_png_path: Option<PathBuf>,
+    pub qr_challenge_url: Option<String>,
+    pub qr_abort: Option<SteamAbortHandle>,
+    pub guard_kind: Option<SteamGuardChallengeKind>,
+    pub pending_guard: Option<Arc<Mutex<Option<PendingGuardChallenge>>>>,
+    pub waiting_mobile_confirm: bool,
+
+    pub steam_user_input: Entity<InputState>,
+    pub steam_pass_input: Entity<InputState>,
+    pub steam_guard_input: Entity<InputState>,
+    pub workshop_search_input: Entity<InputState>,
+
+    pub sort: WorkshopSortOrder,
+    pub type_tag: Option<&'static str>,
+    pub subscribed_only: bool,
+    pub show_mature: bool,
+    pub page: u32,
+    pub total: u32,
+    pub items: Vec<RemoteWorkshopItem>,
+    pub loading_items: bool,
+    pub query_error: Option<String>,
+    pub preview_paths: HashMap<u64, PathBuf>,
+    pub active_downloads: HashMap<u64, DownloadProgressUi>,
+    pub workshop_scroll: UniformListScrollHandle,
+
+    pub _status_task: Option<Task<()>>,
+    pub _auth_task: Option<Task<()>>,
+    pub _query_task: Option<Task<()>>,
+    pub _preview_task: Option<Task<()>>,
+    pub download_tasks: HashMap<u64, Task<()>>,
+}
+
+impl WorkshopState {
+    pub(crate) fn new(
+        window: &mut Window,
+        cx: &mut Context<VitrailApp>,
+        subscriptions: &mut Vec<Subscription>,
+    ) -> Self {
+        let steam_user_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Steam account username"));
+        let steam_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Steam password")
+        });
+        let steam_guard_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("5-character Steam Guard code"));
+        let workshop_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search Steam Workshop 431960 (Enter)...")
+        });
+
+        subscriptions.push(cx.subscribe_in(
+            &workshop_search_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.workshop.page = 1;
+                    this.trigger_workshop_query(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &steam_guard_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_steam_guard_code(cx);
+                }
+            },
+        ));
+
+        Self {
+            keyring_status: KeyringStatus::Available,
+            active_account: None,
+            local_users: Vec::new(),
+            auth_busy: false,
+            auth_notice: None,
+            qr_png_path: None,
+            qr_challenge_url: None,
+            qr_abort: None,
+            guard_kind: None,
+            pending_guard: None,
+            waiting_mobile_confirm: false,
+            steam_user_input,
+            steam_pass_input,
+            steam_guard_input,
+            workshop_search_input,
+            sort: WorkshopSortOrder::PopularTrend,
+            type_tag: None,
+            subscribed_only: false,
+            show_mature: false,
+            page: 1,
+            total: 0,
+            items: Vec::new(),
+            loading_items: false,
+            query_error: None,
+            preview_paths: HashMap::new(),
+            active_downloads: HashMap::new(),
+            workshop_scroll: UniformListScrollHandle::new(),
+            _status_task: None,
+            _auth_task: None,
+            _query_task: None,
+            _preview_task: None,
+            download_tasks: HashMap::new(),
+        }
+    }
+}
+
+fn vitrail_cache_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("org", "vitrail", "vitrail") {
+        return dirs.cache_dir().to_path_buf();
+    }
+    PathBuf::from("/tmp/vitrail-cache")
+}
+
+impl VitrailApp {
+    pub(crate) fn refresh_steam_status(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = smol::channel::bounded(1);
+        spawn_steam(async move {
+            let store = KeyringStore::default();
+            let report = store.status_report().await;
+            let _ = tx.send(report).await;
+        });
+
+        self.workshop._status_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(report) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    let was_logged_in = app.workshop.active_account.is_some();
+                    app.workshop.keyring_status = report.keyring;
+                    app.workshop.active_account = report.active_account;
+                    app.workshop.local_users = report.local_steam_users;
+                    if app.workshop.active_account.is_some()
+                        && (!was_logged_in || app.workshop.items.is_empty())
+                    {
+                        app.trigger_workshop_query(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    pub(crate) fn start_qr_login(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending_auth(cx);
+        self.workshop.auth_busy = true;
+        self.workshop.auth_notice = Some("Requesting Steam QR session...".to_string());
+        let (tx, rx) = smol::channel::bounded(4);
+        let qr_dir = vitrail_cache_dir().join("qr");
+
+        let handle = spawn_steam(async move {
+            match begin_qr_login(Some(&qr_dir)).await {
+                Ok(pending) => {
+                    if let Some(png) = pending.qr_png_path().map(ToOwned::to_owned) {
+                        let _ = tx
+                            .send(AuthUiEvent::QrReady {
+                                png_path: png,
+                                url: pending.challenge_url().to_string(),
+                            })
+                            .await;
+                    }
+                    let store = KeyringStore::default();
+                    match pending.wait_and_save(&store).await {
+                        Ok((_, saved)) => {
+                            let _ = tx.send(AuthUiEvent::SignedIn(saved)).await;
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AuthUiEvent::Error(err.to_string())).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(AuthUiEvent::Error(err.to_string())).await;
+                }
+            }
+        });
+        self.workshop.qr_abort = Some(handle.abort_handle());
+        self.watch_auth_events(rx, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_local_steam_import(
+        &mut self,
+        account_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_pending_auth(cx);
+        self.workshop.auth_busy = true;
+        self.workshop.auth_notice = Some("Importing local Steam session into keyring...".into());
+        let (tx, rx) = smol::channel::bounded(2);
+
+        let handle = spawn_steam(async move {
+            let store = KeyringStore::default();
+            match import_local_steam_login(&store, account_name.as_deref()).await {
+                Ok((_, saved)) => {
+                    let _ = tx.send(AuthUiEvent::SignedIn(saved)).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(AuthUiEvent::Error(err.to_string())).await;
+                }
+            }
+        });
+        self.workshop.qr_abort = Some(handle.abort_handle());
+        self.watch_auth_events(rx, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_credentials_login(&mut self, cx: &mut Context<Self>) {
+        let account = self.workshop.steam_user_input.read(cx).value().to_string();
+        let password = self.workshop.steam_pass_input.read(cx).value().to_string();
+        if account.trim().is_empty() || password.is_empty() {
+            self.workshop.auth_notice =
+                Some("Enter both Steam account username and password.".into());
+            cx.notify();
+            return;
+        }
+
+        self.cancel_pending_auth(cx);
+        self.workshop.auth_busy = true;
+        self.workshop.auth_notice = Some("Connecting to Steam CM...".into());
+        let (tx, rx) = smol::channel::bounded(4);
+
+        let handle = spawn_steam(async move {
+            let store = KeyringStore::default();
+            match begin_credentials_login(&account, &password, &store).await {
+                Ok(CredentialsStep::LoggedIn(_, saved)) => {
+                    let _ = tx.send(AuthUiEvent::SignedIn(saved)).await;
+                }
+                Ok(CredentialsStep::NeedsGuardCode { kind, challenge }) => {
+                    let _ = tx
+                        .send(AuthUiEvent::NeedsGuardCode {
+                            kind,
+                            challenge: Arc::new(Mutex::new(Some(challenge))),
+                            message: None,
+                        })
+                        .await;
+                }
+                Ok(CredentialsStep::NeedsMobileConfirmation(mobile)) => {
+                    let _ = tx.send(AuthUiEvent::NeedsMobileConfirm).await;
+                    match mobile.wait_and_save(&store).await {
+                        Ok((_, saved)) => {
+                            let _ = tx.send(AuthUiEvent::SignedIn(saved)).await;
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AuthUiEvent::Error(err.to_string())).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(AuthUiEvent::Error(err.to_string())).await;
+                }
+            }
+        });
+        self.workshop.qr_abort = Some(handle.abort_handle());
+        self.watch_auth_events(rx, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_steam_guard_code(&mut self, cx: &mut Context<Self>) {
+        let code = self.workshop.steam_guard_input.read(cx).value().to_string();
+        let Some(holder) = self.workshop.pending_guard.take() else {
+            return;
+        };
+        let challenge = holder.lock().ok().and_then(|mut g| g.take());
+        let Some(challenge) = challenge else {
+            return;
+        };
+        let kind = challenge.kind();
+
+        self.workshop.auth_busy = true;
+        self.workshop.auth_notice = Some("Verifying Steam Guard code...".into());
+        let (tx, rx) = smol::channel::bounded(2);
+
+        let handle = spawn_steam(async move {
+            let store = KeyringStore::default();
+            match challenge.submit_code(&code, &store).await {
+                Ok((_, saved)) => {
+                    let _ = tx.send(AuthUiEvent::SignedIn(saved)).await;
+                }
+                Err(err_box) => match *err_box {
+                    (Some(retry_ch), err) => {
+                        let _ = tx
+                            .send(AuthUiEvent::NeedsGuardCode {
+                                kind,
+                                challenge: Arc::new(Mutex::new(Some(retry_ch))),
+                                message: Some(err.to_string()),
+                            })
+                            .await;
+                    }
+                    (None, err) => {
+                        let _ = tx.send(AuthUiEvent::Error(err.to_string())).await;
+                    }
+                },
+            }
+        });
+        self.workshop.qr_abort = Some(handle.abort_handle());
+        self.watch_auth_events(rx, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_pending_auth(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.workshop.qr_abort.take() {
+            abort.abort();
+        }
+        self.workshop.auth_busy = false;
+        self.workshop.qr_png_path = None;
+        self.workshop.qr_challenge_url = None;
+        self.workshop.guard_kind = None;
+        self.workshop.pending_guard = None;
+        self.workshop.waiting_mobile_confirm = false;
+        self.workshop._auth_task = None;
+        cx.notify();
+    }
+
+    pub(crate) fn logout_steam(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pending_auth(cx);
+        let (tx, rx) = smol::channel::bounded(1);
+        spawn_steam(async move {
+            let store = KeyringStore::default();
+            let res = store.logout(None).await.map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+
+        self.workshop._auth_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.workshop.active_account = None;
+                    app.workshop.items.clear();
+                    app.workshop.total = 0;
+                    app.workshop.query_error = None;
+                    app.workshop.auth_notice = match res {
+                        Ok(()) => Some("Signed out and cleared Steam token from keyring.".into()),
+                        Err(e) => Some(format!("Logout warning: {e}")),
+                    };
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn watch_auth_events(
+        &mut self,
+        rx: smol::channel::Receiver<AuthUiEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workshop._auth_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let updated = this.update(cx, |app, cx| match ev {
+                    AuthUiEvent::QrReady { png_path, url } => {
+                        app.workshop.qr_png_path = Some(png_path);
+                        app.workshop.qr_challenge_url = Some(url);
+                        app.workshop.auth_notice =
+                            Some("Scan QR with Steam Mobile App to sign in.".into());
+                        cx.notify();
+                    }
+                    AuthUiEvent::NeedsGuardCode {
+                        kind,
+                        challenge,
+                        message,
+                    } => {
+                        app.workshop.auth_busy = false;
+                        app.workshop.guard_kind = Some(kind);
+                        app.workshop.pending_guard = Some(challenge);
+                        app.workshop.auth_notice =
+                            message.or_else(|| Some(format!("Enter your {}.", kind.label())));
+                        cx.notify();
+                    }
+                    AuthUiEvent::NeedsMobileConfirm => {
+                        app.workshop.waiting_mobile_confirm = true;
+                        app.workshop.auth_notice =
+                            Some("Approve sign-in on your Steam Mobile App...".into());
+                        cx.notify();
+                    }
+                    AuthUiEvent::SignedIn(saved) => {
+                        app.workshop.auth_busy = false;
+                        app.workshop.qr_png_path = None;
+                        app.workshop.qr_challenge_url = None;
+                        app.workshop.qr_abort = None;
+                        app.workshop.guard_kind = None;
+                        app.workshop.pending_guard = None;
+                        app.workshop.waiting_mobile_confirm = false;
+                        app.workshop.auth_notice = Some(format!(
+                            "Signed in as @{} (token stored in Secret Service).",
+                            saved.account_name
+                        ));
+                        app.workshop.active_account = Some(saved);
+                        app.workshop.page = 1;
+                        app.trigger_workshop_query(cx);
+                        cx.notify();
+                    }
+                    AuthUiEvent::Error(err) => {
+                        app.workshop.auth_busy = false;
+                        app.workshop.qr_abort = None;
+                        app.workshop.waiting_mobile_confirm = false;
+                        app.workshop.auth_notice = Some(format!("Sign-in failed: {err}"));
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn trigger_workshop_query(&mut self, cx: &mut Context<Self>) {
+        if self.workshop.active_account.is_none() {
+            return;
+        }
+        self.workshop.loading_items = true;
+        self.workshop.query_error = None;
+
+        let search_text = self
+            .workshop
+            .workshop_search_input
+            .read(cx)
+            .value()
+            .to_string();
+        let required_tags = self
+            .workshop
+            .type_tag
+            .map(|t| vec![t.to_string()])
+            .unwrap_or_default();
+        let excluded_tags = if self.workshop.show_mature {
+            Vec::new()
+        } else {
+            vec!["Mature".to_string()]
+        };
+        let query = WorkshopQuery {
+            search_text,
+            sort: self.workshop.sort,
+            required_tags,
+            excluded_tags,
+            page: self.workshop.page.max(1),
+            per_page: 24,
+            subscribed_only: self.workshop.subscribed_only,
+        };
+
+        let (tx, rx) = smol::channel::bounded(1);
+        spawn_steam(async move {
+            let store = KeyringStore::default();
+            let res = async {
+                let session = connect_with_saved_token(&store).await?;
+                session.query_workshop(&query).await
+            }
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        });
+
+        self.workshop._query_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.workshop.loading_items = false;
+                    match res {
+                        Ok(page_data) => {
+                            app.workshop.total = page_data.total;
+                            app.workshop.page = page_data.page;
+                            app.workshop.items = page_data.items;
+                            app.workshop.query_error = None;
+                            app.prefetch_workshop_previews(cx);
+                        }
+                        Err(err) => {
+                            app.workshop.query_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        }));
+        cx.notify();
+    }
+
+    fn prefetch_workshop_previews(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<(u64, String)> = self
+            .workshop
+            .items
+            .iter()
+            .filter(|it| {
+                !self
+                    .workshop
+                    .preview_paths
+                    .contains_key(&it.published_file_id)
+            })
+            .filter_map(|it| {
+                it.preview_url
+                    .as_ref()
+                    .map(|u| (it.published_file_id, u.clone()))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        let cache_dir = vitrail_cache_dir();
+        let (tx, rx) = smol::channel::bounded(32);
+        spawn_steam(async move {
+            cache_remote_preview_thumbs_batch(targets, cache_dir, |item_id, path| {
+                let _ = tx.try_send((item_id, path));
+            })
+            .await;
+        });
+
+        self.workshop._preview_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok((item_id, path)) = rx.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        app.workshop.preview_paths.insert(item_id, path);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn start_workshop_download(
+        &mut self,
+        item: RemoteWorkshopItem,
+        auto_apply: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let item_id = item.published_file_id;
+        if self.workshop.active_downloads.contains_key(&item_id) {
+            return;
+        }
+        self.workshop.active_downloads.insert(
+            item_id,
+            DownloadProgressUi {
+                status: "Starting...".into(),
+                percent: Some(0),
+            },
+        );
+
+        let (tx, rx) = smol::channel::bounded(32);
+        let title_for_err = item.title.clone();
+        spawn_steam(async move {
+            let store = KeyringStore::default();
+            let res = async {
+                let session = connect_with_saved_token(&store).await?;
+                session
+                    .download_workshop_item(item_id, None, |prog| {
+                        let ui_prog = match prog {
+                            WorkshopDownloadProgress::FetchingMetadata => DownloadProgressUi {
+                                status: "Metadata...".into(),
+                                percent: None,
+                            },
+                            WorkshopDownloadProgress::ConnectingCdn => DownloadProgressUi {
+                                status: "CDN...".into(),
+                                percent: None,
+                            },
+                            WorkshopDownloadProgress::Downloading {
+                                bytes_done,
+                                bytes_total,
+                                ..
+                            } => {
+                                let pct = bytes_done
+                                    .saturating_mul(100)
+                                    .checked_div(bytes_total)
+                                    .map(|v| v.min(100) as u8);
+                                DownloadProgressUi {
+                                    status: format!(
+                                        "{:.1}/{:.1} MB",
+                                        bytes_done as f64 / (1024.0 * 1024.0),
+                                        bytes_total as f64 / (1024.0 * 1024.0)
+                                    ),
+                                    percent: pct,
+                                }
+                            }
+                            WorkshopDownloadProgress::Extracting => DownloadProgressUi {
+                                status: "Extracting...".into(),
+                                percent: Some(95),
+                            },
+                            WorkshopDownloadProgress::Indexing
+                            | WorkshopDownloadProgress::Completed { .. } => DownloadProgressUi {
+                                status: "Indexing...".into(),
+                                percent: Some(99),
+                            },
+                        };
+                        let _ = tx.try_send(DownloadUiEvent::Progress(ui_prog));
+                    })
+                    .await
+            }
+            .await;
+
+            match res {
+                Ok(outcome) => {
+                    let _ = tx
+                        .send(DownloadUiEvent::Downloaded {
+                            title: outcome.item.title,
+                            install_dir: outcome.install_dir,
+                            auto_apply,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(DownloadUiEvent::Error(format!(
+                            "Failed to download '{title_for_err}': {err}"
+                        )))
+                        .await;
+                }
+            }
+        });
+
+        let window_handle = window.window_handle();
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    DownloadUiEvent::Progress(p) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.workshop.active_downloads.insert(item_id, p);
+                            cx.notify();
+                        });
+                    }
+                    DownloadUiEvent::Downloaded {
+                        title,
+                        install_dir,
+                        auto_apply,
+                    } => {
+                        let entry = smol::unblock(move || {
+                            let mut cat = Catalog::open_default()?;
+                            cat.upsert_workshop_dir(&install_dir)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        let _ = this.update(cx, |app, cx| {
+                            app.workshop.active_downloads.remove(&item_id);
+                            app.workshop.download_tasks.remove(&item_id);
+                            app.info_notice =
+                                Some(format!("Downloaded '{title}' — ready to apply."));
+                            app.reload_catalog_view(cx);
+                            cx.notify();
+                        });
+
+                        if auto_apply && let Some(entry) = entry {
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |app, cx| {
+                                    app.apply_catalog_item(&entry, false, window, cx);
+                                });
+                            });
+                        }
+                        break;
+                    }
+                    DownloadUiEvent::Error(msg) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.workshop.active_downloads.remove(&item_id);
+                            app.workshop.download_tasks.remove(&item_id);
+                            app.info_notice = Some(msg);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+        self.workshop.download_tasks.insert(item_id, task);
+        cx.notify();
+    }
+
+    pub(crate) fn render_workshop_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        if self.workshop.active_account.is_none() {
+            return self.render_steam_auth_panel(&theme, cx).into_any_element();
+        }
+        self.render_workshop_browser(&theme, cx).into_any_element()
+    }
+
+    fn render_steam_auth_panel(
+        &mut self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let keyring_tag = match &self.workshop.keyring_status {
+            KeyringStatus::Available => Tag::success().child("Secret Service Keyring Ready"),
+            KeyringStatus::Locked => Tag::warning().child("Secret Service Keyring Locked"),
+            KeyringStatus::Unavailable(_) => Tag::danger().child("No Secret Service Keyring"),
+        };
+
+        let qr_section = {
+            let mut box_div = div()
+                .v_flex()
+                .flex_1()
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .child(div().text_sm().font_semibold().child("QR Code Sign-In (Recommended)"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Scan with the Steam Mobile App. Your refresh token is stored securely in Linux Secret Service (oo7) — zero plaintext credentials."),
+                );
+
+            if let Some(png_path) = &self.workshop.qr_png_path {
+                box_div = box_div
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .p_2()
+                            .rounded_md()
+                            .bg(gpui_kit::white())
+                            .child(
+                                img(png_path.clone())
+                                    .id("steam-qr-image")
+                                    .w(px(220.0))
+                                    .h(px(220.0))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("refresh-qr")
+                                    .small()
+                                    .label("Refresh QR")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_qr_login(cx);
+                                    })),
+                            )
+                            .child(Button::new("cancel-qr").small().label("Cancel").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_pending_auth(cx);
+                                }),
+                            )),
+                    );
+            } else {
+                box_div = box_div.child(
+                    Button::new("start-qr-login")
+                        .primary()
+                        .label(if self.workshop.auth_busy {
+                            "Connecting..."
+                        } else {
+                            "Sign in with QR Code"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_qr_login(cx);
+                        })),
+                );
+            }
+
+            if let Some(first_local) = self.workshop.local_users.first().cloned() {
+                let acc_name = first_local.account_name.clone();
+                box_div = box_div.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "Local Linux Steam detected (@{})",
+                                    first_local.account_name
+                                )),
+                        )
+                        .child(
+                            Button::new("import-local-steam")
+                                .small()
+                                .label(format!("Import @{} from Steam", first_local.account_name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_local_steam_import(Some(acc_name.clone()), cx);
+                                })),
+                        ),
+                );
+            }
+
+            box_div
+        };
+
+        let creds_section = {
+            let mut box_div = div()
+                .v_flex()
+                .flex_1()
+                .gap_3()
+                .p_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child("Account + Password & Steam Guard"),
+                )
+                .child(Input::new(&self.workshop.steam_user_input))
+                .child(Input::new(&self.workshop.steam_pass_input).mask_toggle());
+
+            if let Some(kind) = self.workshop.guard_kind {
+                box_div = box_div
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(format!("2FA Required: {}", kind.label())),
+                    )
+                    .child(Input::new(&self.workshop.steam_guard_input))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("submit-guard-code")
+                                    .primary()
+                                    .small()
+                                    .label("Verify Steam Guard Code")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_steam_guard_code(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cancel-guard")
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_pending_auth(cx);
+                                    })),
+                            ),
+                    );
+            } else if self.workshop.waiting_mobile_confirm {
+                box_div = box_div.child(
+                    div()
+                        .h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .child("Approve the sign-in request in your Steam Mobile App..."),
+                        )
+                        .child(
+                            Button::new("cancel-mobile-confirm")
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_pending_auth(cx);
+                                })),
+                        ),
+                );
+            } else {
+                box_div = box_div.child(
+                    Button::new("submit-creds-login")
+                        .primary()
+                        .label(if self.workshop.auth_busy {
+                            "Signing in..."
+                        } else {
+                            "Sign in with Password"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_credentials_login(cx);
+                        })),
+                );
+            }
+
+            box_div
+        };
+
+        div()
+            .v_flex()
+            .flex_1()
+            .gap_3()
+            .child(
+                div()
+                    .h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child("Connect Steam Workshop (AppID 431960)"),
+                    )
+                    .child(keyring_tag),
+            )
+            .when_some(self.workshop.auth_notice.clone(), |d, note| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .child(note),
+                )
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .gap_4()
+                    .child(qr_section)
+                    .child(creds_section),
+            )
+    }
+
+    fn render_workshop_browser(
+        &mut self,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let account_name = self
+            .workshop
+            .active_account
+            .as_ref()
+            .map(|a| a.account_name.clone())
+            .unwrap_or_else(|| "Steam".into());
+
+        let account_bar = div()
+            .h_flex()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Tag::success().child(format!("Steam: @{account_name}")))
+                    .child(Tag::secondary().child("Secret Service Keyring"))
+                    .child(
+                        Button::new("ws-toggle-subs")
+                            .xsmall()
+                            .with_variant(if self.workshop.subscribed_only {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label("My Subscriptions")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workshop.subscribed_only = !this.workshop.subscribed_only;
+                                this.workshop.page = 1;
+                                this.trigger_workshop_query(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("ws-refresh")
+                            .xsmall()
+                            .label(if self.workshop.loading_items {
+                                "Loading..."
+                            } else {
+                                "Refresh"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_workshop_query(cx);
+                            })),
+                    )
+                    .child(Button::new("ws-logout").xsmall().label("Logout").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.logout_steam(cx);
+                        }),
+                    )),
+            );
+
+        let sort_pills = [
+            WorkshopSortOrder::PopularTrend,
+            WorkshopSortOrder::TopRated,
+            WorkshopSortOrder::MostRecent,
+            WorkshopSortOrder::MostSubscribed,
+        ]
+        .into_iter()
+        .fold(div().h_flex().gap_1(), |row, sort_kind| {
+            let active = !self.workshop.subscribed_only && self.workshop.sort == sort_kind;
+            row.child(
+                Button::new(SharedString::from(format!(
+                    "ws-sort-{}",
+                    sort_kind.display_name()
+                )))
+                .xsmall()
+                .with_variant(if active {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .label(sort_kind.display_name())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workshop.subscribed_only = false;
+                    this.workshop.sort = sort_kind;
+                    this.workshop.page = 1;
+                    this.trigger_workshop_query(cx);
+                })),
+            )
+        });
+
+        let type_pills = [
+            (None, "All"),
+            (Some("Video"), "Videos"),
+            (Some("Scene"), "Scenes"),
+        ]
+        .into_iter()
+        .fold(div().h_flex().gap_1(), |row, (tag_opt, label)| {
+            let active = self.workshop.type_tag == tag_opt;
+            row.child(
+                Button::new(SharedString::from(format!("ws-type-{label}")))
+                    .xsmall()
+                    .with_variant(if active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.workshop.type_tag = tag_opt;
+                        this.workshop.page = 1;
+                        this.trigger_workshop_query(cx);
+                    })),
+            )
+        });
+
+        let toolbar = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .child(Input::new(&self.workshop.workshop_search_input)),
+            )
+            .child(
+                Button::new("ws-search-go")
+                    .small()
+                    .primary()
+                    .label("Search")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workshop.page = 1;
+                        this.trigger_workshop_query(cx);
+                    })),
+            )
+            .child(sort_pills)
+            .child(type_pills)
+            .child(
+                Switch::new("ws-mature")
+                    .checked(self.workshop.show_mature)
+                    .label("Mature")
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.workshop.show_mature = *checked;
+                        this.workshop.page = 1;
+                        this.trigger_workshop_query(cx);
+                    })),
+            );
+
+        let row_count = self.workshop.items.len().div_ceil(GRID_COLUMNS);
+        let view_entity = cx.entity().clone();
+
+        let grid: AnyElement = if self.workshop.loading_items && self.workshop.items.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Querying Steam Workshop 431960...")
+                .into_any_element()
+        } else if row_count == 0 {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("No Workshop items matched this query.")
+                .into_any_element()
+        } else {
+            uniform_list("workshop-grid", row_count, move |range, _window, cx| {
+                let app = view_entity.read(cx);
+                let theme = cx.theme().clone();
+                let thumb_cache = app.thumb_cache.clone();
+                let items_snapshot = app.workshop.items.clone();
+                let preview_paths = app.workshop.preview_paths.clone();
+                let active_downloads = app.workshop.active_downloads.clone();
+                let installed_by_wid: HashMap<String, CatalogEntry> = app
+                    .catalog_entries
+                    .iter()
+                    .filter_map(|e| e.workshop_id.clone().map(|wid| (wid, e.clone())))
+                    .collect();
+
+                range
+                    .map(|row_idx| {
+                        let start = row_idx * GRID_COLUMNS;
+                        let end = (start + GRID_COLUMNS).min(items_snapshot.len());
+                        let mut row_div = div().h_flex().w_full().gap_3().pb_3();
+
+                        for item in &items_snapshot[start..end] {
+                            let wid_str = item.published_file_id.to_string();
+                            let installed_entry = installed_by_wid.get(&wid_str).cloned();
+                            let dl_progress =
+                                active_downloads.get(&item.published_file_id).cloned();
+
+                            let preview_el: AnyElement =
+                                if let Some(path) = preview_paths.get(&item.published_file_id) {
+                                    img(path.clone())
+                                        .image_cache(&thumb_cache)
+                                        .id(SharedString::from(format!("ws-thumb-{wid_str}")))
+                                        .w_full()
+                                        .h(px(138.0))
+                                        .object_fit(ObjectFit::Cover)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w_full()
+                                        .h(px(138.0))
+                                        .bg(theme.background)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Loading preview...")
+                                        .into_any_element()
+                                };
+
+                            let type_tag = match item.inferred_type {
+                                WorkshopWallpaperType::Video => Tag::success().child("Video"),
+                                WorkshopWallpaperType::Scene => Tag::info().child("Scene"),
+                                WorkshopWallpaperType::Web => Tag::secondary().child("Web"),
+                                _ => Tag::secondary().child(item.inferred_type.as_str()),
+                            };
+                            let size_mb = item.file_size_bytes as f64 / (1024.0 * 1024.0);
+
+                            let actions: AnyElement =
+                                if let Some(prog) = dl_progress {
+                                    let pct_txt = prog
+                                        .percent
+                                        .map(|p| format!("{p}% · "))
+                                        .unwrap_or_default();
+                                    Tag::warning()
+                                        .child(format!("{pct_txt}{}", prog.status))
+                                        .into_any_element()
+                                } else if let Some(entry) = installed_entry {
+                                    let view_apply = view_entity.clone();
+                                    let view_update = view_entity.clone();
+                                    let item_update = item.clone();
+                                    div()
+                                        .h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ws-apply-{wid_str}"
+                                            )))
+                                            .xsmall()
+                                            .primary()
+                                            .label("Apply")
+                                            .on_click(move |_, window, cx| {
+                                                view_apply.update(cx, |this, cx| {
+                                                    this.apply_catalog_item(
+                                                        &entry, false, window, cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ws-update-{wid_str}"
+                                            )))
+                                            .xsmall()
+                                            .label("Update")
+                                            .on_click(move |_, window, cx| {
+                                                view_update.update(cx, |this, cx| {
+                                                    this.start_workshop_download(
+                                                        item_update.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let view_dl = view_entity.clone();
+                                    let view_dl_apply = view_entity.clone();
+                                    let item_dl = item.clone();
+                                    let item_dl_apply = item.clone();
+                                    div()
+                                        .h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ws-dl-{wid_str}"
+                                            )))
+                                            .xsmall()
+                                            .label("Download")
+                                            .on_click(move |_, window, cx| {
+                                                view_dl.update(cx, |this, cx| {
+                                                    this.start_workshop_download(
+                                                        item_dl.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ws-dl-apply-{wid_str}"
+                                            )))
+                                            .xsmall()
+                                            .primary()
+                                            .label("Get & Apply")
+                                            .on_click(move |_, window, cx| {
+                                                view_dl_apply.update(cx, |this, cx| {
+                                                    this.start_workshop_download(
+                                                        item_dl_apply.clone(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .into_any_element()
+                                };
+
+                            let card = div()
+                                .id(SharedString::from(format!("ws-card-{wid_str}")))
+                                .v_flex()
+                                .flex_1()
+                                .h(px(236.0))
+                                .rounded_lg()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.secondary)
+                                .child(preview_el)
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .gap_1()
+                                        .p_2()
+                                        .flex_1()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .truncate()
+                                                        .flex_1()
+                                                        .child(item.title.clone()),
+                                                )
+                                                .child(type_tag),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{size_mb:.1} MB · {}",
+                                                            item.delivery.short_label()
+                                                        )),
+                                                )
+                                                .child(actions),
+                                        ),
+                                );
+
+                            row_div = row_div.child(card);
+                        }
+
+                        for _ in (end - start)..GRID_COLUMNS {
+                            row_div = row_div.child(div().flex_1());
+                        }
+                        row_div
+                    })
+                    .collect()
+            })
+            .track_scroll(&self.workshop.workshop_scroll)
+            .flex_1()
+            .into_any_element()
+        };
+
+        let cur_page = self.workshop.page.max(1);
+        let total = self.workshop.total;
+        let has_next = (cur_page * 24) < total || self.workshop.items.len() >= 24;
+
+        let pagination = div()
+            .h_flex()
+            .justify_between()
+            .items_center()
+            .pt_1()
+            .child(
+                Button::new("ws-prev-page")
+                    .xsmall()
+                    .label("Prev Page")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.workshop.page > 1 {
+                            this.workshop.page -= 1;
+                            this.trigger_workshop_query(cx);
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Page {cur_page} · {total} Workshop items")),
+            )
+            .child(
+                Button::new("ws-next-page")
+                    .xsmall()
+                    .label("Next Page")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if has_next {
+                            this.workshop.page += 1;
+                            this.trigger_workshop_query(cx);
+                        }
+                    })),
+            );
+
+        div()
+            .v_flex()
+            .flex_1()
+            .gap_2()
+            .child(account_bar)
+            .child(toolbar)
+            .when_some(self.workshop.query_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .child(format!("Workshop query error: {err}")),
+                )
+            })
+            .when_some(self.info_notice.clone(), |d, note| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .child(note),
+                )
+            })
+            .child(grid)
+            .child(pagination)
+    }
+}

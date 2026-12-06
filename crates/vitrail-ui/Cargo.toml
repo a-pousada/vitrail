@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+directories.workspace = true
 gpui-kit.workspace = true
 smol.workspace = true
 tracing.workspace = true
@@ -20,4 +21,4 @@ tracing-subscriber.workspace = true
 vitrail-catalog.workspace = true
 vitrail-format.workspace = true
 vitrail-proto.workspace = true
-vitrail-steam.workspace = true
+vitrail-steam = { workspace = true, features = ["network"] }

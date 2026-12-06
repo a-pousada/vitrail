@@ -1,6 +1,7 @@
 mod app;
 mod image_caches;
 mod ipc_client;
+mod workshop_view;
 
 use app::VitrailApp;
 use gpui_kit::component::{Theme, ThemeMode};
