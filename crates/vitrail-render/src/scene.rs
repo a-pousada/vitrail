@@ -73,6 +73,9 @@ struct QuadUniforms {
     mvp: [[f32; 4]; 4],
     uv_rect: [f32; 4],
     color_alpha: [f32; 4],
+    /// 0 = RGBA, 1 = RG88 (Luminance+Alpha -> rrrg), 2 = R8 (Alpha -> 1,1,1,r)
+    tex_format: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -267,6 +270,9 @@ struct GpuTexEntry {
     tex_height: u32,
     img_width: u32,
     img_height: u32,
+    /// `ConvertTexture0Format` selector for base sprites/particles:
+    /// 0 = RGBA, 1 = RG88 (`rrrg`), 2 = R8 (`1,1,1,r`).
+    tex0_format: u32,
     clamp_uvs: bool,
     nearest: bool,
     video_driver: Option<VideoWallpaper>,
@@ -291,6 +297,9 @@ struct SceneGpuState {
     quad_ib: wgpu::Buffer,
     quad_bgl: wgpu::BindGroupLayout,
     quad_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
+    /// Straight-alpha blending pipeline used when seeding multi-part puppet meshes into `ping_a`
+    /// so overlapping transparent sub-mesh margins do not overwrite underlying puppet parts.
+    puppet_seed_pipeline: wgpu::RenderPipeline,
     quad_uniform_buf: wgpu::Buffer,
     particle_u_bgl: wgpu::BindGroupLayout,
     particle_t_bgl: wgpu::BindGroupLayout,
@@ -471,6 +480,7 @@ fn upload_tex_image(
                 tex_height: h,
                 img_width: w,
                 img_height: h,
+                tex0_format: 0,
                 clamp_uvs,
                 nearest,
                 video_driver,
@@ -488,6 +498,7 @@ fn upload_tex_image(
                 tex_height: h,
                 img_width: tex.image_width.min(w).max(1),
                 img_height: tex.image_height.min(h).max(1),
+                tex0_format: 0,
                 clamp_uvs,
                 nearest,
                 video_driver: None,
@@ -562,6 +573,7 @@ fn upload_tex_image(
                         tex_height: aligned_h,
                         img_width: tex.image_width.min(aligned_w).max(1),
                         img_height: tex.image_height.min(aligned_h).max(1),
+                        tex0_format: 0,
                         clamp_uvs,
                         nearest,
                         video_driver: None,
@@ -577,6 +589,7 @@ fn upload_tex_image(
                         tex_height: h,
                         img_width: tex.image_width.min(w).max(1),
                         img_height: tex.image_height.min(h).max(1),
+                        tex0_format: 0,
                         clamp_uvs,
                         nearest,
                         video_driver: None,
@@ -584,34 +597,37 @@ fn upload_tex_image(
                 }
             }
 
-            // Wallpaper Engine uses `Rg88` as Luminance+Alpha `(L, A)` -> `(L, L, L, A)`
-            // and `R8` as single-channel Mask/Alpha `(R)` -> `(R, R, R, R)` (preserving `.r`
-            // for masks while making grayscale/alpha particle textures render cleanly in RGBA).
+            // Upload raw `(R, G, 0, 255)` for `Rg88` and `(R, 0, 0, 255)` for `R8` so effect
+            // shaders (flowmasks like `shake`/`waterflow`, normal maps, and opacity masks) read
+            // exact hardware `.rg` / `.r` channels. Base sprites and particles apply Wallpaper
+            // Engine's `ConvertTexture0Format` swizzle (`rrrg` / `1,1,1,r`) via `tex0_format`.
             if matches!(format, TexFormat::Rg88 | TexFormat::R8) {
                 let px_count = (w as usize) * (h as usize);
                 let mut rgba = vec![0u8; px_count * 4];
-                match format {
+                let tex0_format = match format {
                     TexFormat::Rg88 => {
                         for i in 0..px_count {
-                            let l = mip.data.get(i * 2).copied().unwrap_or(0);
-                            let a = mip.data.get(i * 2 + 1).copied().unwrap_or(0);
-                            rgba[i * 4] = l;
-                            rgba[i * 4 + 1] = l;
-                            rgba[i * 4 + 2] = l;
-                            rgba[i * 4 + 3] = a;
+                            let r = mip.data.get(i * 2).copied().unwrap_or(0);
+                            let g = mip.data.get(i * 2 + 1).copied().unwrap_or(0);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = 0;
+                            rgba[i * 4 + 3] = 255;
                         }
+                        1
                     }
                     TexFormat::R8 => {
                         for i in 0..px_count {
                             let r = mip.data.get(i).copied().unwrap_or(0);
                             rgba[i * 4] = r;
-                            rgba[i * 4 + 1] = r;
-                            rgba[i * 4 + 2] = r;
-                            rgba[i * 4 + 3] = r;
+                            rgba[i * 4 + 1] = 0;
+                            rgba[i * 4 + 2] = 0;
+                            rgba[i * 4 + 3] = 255;
                         }
+                        2
                     }
                     _ => unreachable!(),
-                }
+                };
                 let texture = upload_rgba8_texture(gpu, label, w, h, &rgba);
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                 return Ok(GpuTexEntry {
@@ -621,6 +637,7 @@ fn upload_tex_image(
                     tex_height: h,
                     img_width: tex.image_width.min(w).max(1),
                     img_height: tex.image_height.min(h).max(1),
+                    tex0_format,
                     clamp_uvs,
                     nearest,
                     video_driver: None,
@@ -683,6 +700,7 @@ fn upload_tex_image(
                 tex_height: h,
                 img_width: tex.image_width.min(w).max(1),
                 img_height: tex.image_height.min(h).max(1),
+                tex0_format: 0,
                 clamp_uvs,
                 nearest,
                 video_driver: None,
@@ -2047,6 +2065,33 @@ impl SceneWallpaper {
                 create_quad_pipeline(gpu, &shader, &quad_layout, blend),
             );
         }
+        let puppet_seed_pipeline =
+            gpu.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("vitrail-scene-puppet-seed"),
+                    layout: Some(&quad_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_quad"),
+                        buffers: &[Some(SceneVertex::LAYOUT)],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_quad"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
 
         let quad_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vitrail-scene-quad-ubo"),
@@ -2159,6 +2204,7 @@ impl SceneWallpaper {
                     tex_height: 1,
                     img_width: 1,
                     img_height: 1,
+                    tex0_format: 0,
                     clamp_uvs: true,
                     nearest: false,
                     video_driver: None,
@@ -2178,6 +2224,7 @@ impl SceneWallpaper {
                     tex_height: 64,
                     img_width: 64,
                     img_height: 64,
+                    tex0_format: 0,
                     clamp_uvs: true,
                     nearest: false,
                     video_driver: None,
@@ -2346,6 +2393,7 @@ impl SceneWallpaper {
             quad_ib,
             quad_bgl,
             quad_pipelines,
+            puppet_seed_pipeline,
             quad_uniform_buf,
             particle_u_bgl,
             particle_t_bgl,
@@ -2936,6 +2984,7 @@ impl WallpaperInstance for SceneWallpaper {
                         anim_id: al.animation,
                         rate: al.rate.resolve(1.0, &self.properties),
                         blend: al.blend.resolve(1.0, &self.properties),
+                        additive: al.additive,
                     })
                     .collect();
                 let positions = puppet
@@ -3074,6 +3123,8 @@ impl WallpaperInstance for SceneWallpaper {
                             py_off + shake_y,
                         ),
                         color_tint: [color[0], color[1], color[2], alpha],
+                        tex_format: tex_entry.tex0_format,
+                        _pad: [0; 3],
                     };
                     gpu.queue.write_buffer(
                         &state.particle_uniform_buf,
@@ -3251,10 +3302,11 @@ impl WallpaperInstance for SceneWallpaper {
                     let puppet_buf = state.puppet_buffers.get(&li);
                     let mut drew_puppet_into_ping = false;
 
-                    let (final_view, final_uv_rect, final_sampler): (
+                    let (final_view, final_uv_rect, final_sampler, final_tex_format): (
                         &wgpu::TextureView,
                         [f32; 4],
                         &wgpu::Sampler,
+                        u32,
                     ) = if !active_effect_indices.is_empty() && quad_draw_slot + 1 < MAX_QUAD_DRAWS
                     {
                         let seed_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
@@ -3273,11 +3325,12 @@ impl WallpaperInstance for SceneWallpaper {
                         } else {
                             base_uv_rect
                         };
-                        let seed_view = if layer.is_fullscreen_post || layer.is_compose_copy_bg {
-                            &state.scene_fbo.view
-                        } else {
-                            &base_tex.view
-                        };
+                        let (seed_view, seed_tex_format) =
+                            if layer.is_fullscreen_post || layer.is_compose_copy_bg {
+                                (&state.scene_fbo.view, 0u32)
+                            } else {
+                                (&base_tex.view, base_tex.tex0_format)
+                            };
                         let seed_u = QuadUniforms {
                             mvp: [
                                 [2.0, 0.0, 0.0, 0.0],
@@ -3287,6 +3340,8 @@ impl WallpaperInstance for SceneWallpaper {
                             ],
                             uv_rect: seed_uv,
                             color_alpha: [1.0, 1.0, 1.0, 1.0],
+                            tex_format: seed_tex_format,
+                            _pad: [0; 3],
                         };
                         gpu.queue.write_buffer(
                             &state.quad_uniform_buf,
@@ -3344,14 +3399,16 @@ impl WallpaperInstance for SceneWallpaper {
                                 timestamp_writes: None,
                                 multiview_mask: None,
                             });
-                            rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
-                            rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
                             if let Some(pb) = puppet_buf {
                                 drew_puppet_into_ping = true;
+                                rp.set_pipeline(&state.puppet_seed_pipeline);
+                                rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
                                 rp.set_vertex_buffer(0, pb.vb.slice(..));
                                 rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
                                 rp.draw_indexed(0..pb.index_count, 0, 0..1);
                             } else {
+                                rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
+                                rp.set_bind_group(0, &seed_bg, &[seed_offset as u32]);
                                 rp.set_vertex_buffer(0, state.quad_vb.slice(..));
                                 rp.set_index_buffer(
                                     state.quad_ib.slice(..),
@@ -3536,6 +3593,7 @@ impl WallpaperInstance for SceneWallpaper {
                             &out_rt.view,
                             [0.0, 0.0, 1.0, 1.0],
                             &state.sampler_linear_clamp,
+                            0u32,
                         )
                     } else {
                         let samp = if base_tex.nearest {
@@ -3545,7 +3603,7 @@ impl WallpaperInstance for SceneWallpaper {
                         } else {
                             &state.sampler_linear_repeat
                         };
-                        (&base_tex.view, base_uv_rect, samp)
+                        (&base_tex.view, base_uv_rect, samp, base_tex.tex0_format)
                     };
 
                     let mvp = ortho_quad_mvp(
@@ -3567,6 +3625,8 @@ impl WallpaperInstance for SceneWallpaper {
                         mvp,
                         uv_rect: final_uv_rect,
                         color_alpha: [color[0], color[1], color[2], alpha],
+                        tex_format: final_tex_format,
+                        _pad: [0; 3],
                     };
                     gpu.queue.write_buffer(
                         &state.quad_uniform_buf,

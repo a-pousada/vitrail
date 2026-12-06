@@ -346,6 +346,7 @@ pub struct AnimationLayerDef {
     #[serde(deserialize_with = "deserialize_f32_flexible", default)]
     pub blend: SceneValue<f32>,
     pub visible: SceneValue<bool>,
+    pub additive: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

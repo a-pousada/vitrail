@@ -36,6 +36,9 @@ impl ParticleVertex {
 pub struct ParticleUniforms {
     pub mvp: [[f32; 4]; 4],
     pub color_tint: [f32; 4],
+    /// 0 = RGBA, 1 = RG88 (Luminance+Alpha -> rrra), 2 = R8 (Alpha -> 1,1,1,r)
+    pub tex_format: u32,
+    pub _pad: [u32; 3],
 }
 
 #[derive(Debug, Clone, Copy)]

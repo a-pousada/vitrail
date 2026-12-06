@@ -65,6 +65,7 @@ pub struct MdlAnimPlayback {
     pub anim_id: u32,
     pub rate: f32,
     pub blend: f32,
+    pub additive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -383,19 +384,19 @@ impl MdlMesh {
         }
 
         let num_bones = self.bones.len();
-        let mut active: Vec<(&MdlAnimation, f32, f32)> = Vec::new();
+        let mut active: Vec<(&MdlAnimation, f32, f32, bool)> = Vec::new();
         for layer in layers {
             if layer.blend <= 0.0001 {
                 continue;
             }
             if let Some(anim) = self.animations.iter().find(|a| a.id == layer.anim_id) {
-                active.push((anim, layer.rate, layer.blend));
+                active.push((anim, layer.rate, layer.blend, layer.additive));
             } else if self.animations.len() == 1 {
-                active.push((&self.animations[0], layer.rate, layer.blend));
+                active.push((&self.animations[0], layer.rate, layer.blend, layer.additive));
             }
         }
         if active.is_empty() && layers.is_empty() {
-            active.push((&self.animations[0], 1.0, 1.0));
+            active.push((&self.animations[0], 1.0, 1.0, false));
         }
 
         if active.is_empty() {
@@ -404,12 +405,43 @@ impl MdlMesh {
 
         let mut local_mats = Vec::with_capacity(num_bones);
         for (bone_idx, bone) in self.bones.iter().enumerate() {
+            let bind_pos = [
+                bone.bind_local[12],
+                bone.bind_local[13],
+                bone.bind_local[14],
+            ];
+            let bind_sx = (bone.bind_local[0] * bone.bind_local[0]
+                + bone.bind_local[1] * bone.bind_local[1]
+                + bone.bind_local[2] * bone.bind_local[2])
+                .sqrt()
+                .max(1e-5);
+            let bind_sy = (bone.bind_local[4] * bone.bind_local[4]
+                + bone.bind_local[5] * bone.bind_local[5]
+                + bone.bind_local[6] * bone.bind_local[6])
+                .sqrt()
+                .max(1e-5);
+            let bind_sz = (bone.bind_local[8] * bone.bind_local[8]
+                + bone.bind_local[9] * bone.bind_local[9]
+                + bone.bind_local[10] * bone.bind_local[10])
+                .sqrt()
+                .max(1e-5);
+            let bind_ang = [
+                0.0,
+                0.0,
+                (bone.bind_local[1] / bind_sx).atan2(bone.bind_local[0] / bind_sx),
+            ];
+            let bind_scl = [bind_sx, bind_sy, bind_sz];
+
             let mut pos_acc = [0.0f32; 3];
             let mut ang_acc = [0.0f32; 3];
             let mut scl_acc = [0.0f32; 3];
             let mut weight_sum = 0.0f32;
+            let mut has_additive = false;
 
-            for &(anim, rate, blend) in &active {
+            for &(anim, rate, blend, additive) in &active {
+                if additive {
+                    continue;
+                }
                 let Some(track) = anim.tracks.get(bone_idx) else {
                     continue;
                 };
@@ -431,11 +463,43 @@ impl MdlMesh {
                 weight_sum += blend;
             }
 
-            if weight_sum > 1e-5 {
+            let (mut pos, mut ang, mut scl) = if weight_sum > 1e-5 {
                 let inv_w = 1.0 / weight_sum;
-                let pos = [pos_acc[0] * inv_w, pos_acc[1] * inv_w, pos_acc[2] * inv_w];
-                let ang = [ang_acc[0] * inv_w, ang_acc[1] * inv_w, ang_acc[2] * inv_w];
-                let scl = [scl_acc[0] * inv_w, scl_acc[1] * inv_w, scl_acc[2] * inv_w];
+                (
+                    [pos_acc[0] * inv_w, pos_acc[1] * inv_w, pos_acc[2] * inv_w],
+                    [ang_acc[0] * inv_w, ang_acc[1] * inv_w, ang_acc[2] * inv_w],
+                    [scl_acc[0] * inv_w, scl_acc[1] * inv_w, scl_acc[2] * inv_w],
+                )
+            } else {
+                (bind_pos, bind_ang, bind_scl)
+            };
+
+            for &(anim, rate, blend, additive) in &active {
+                if !additive {
+                    continue;
+                }
+                let Some(track) = anim.tracks.get(bone_idx) else {
+                    continue;
+                };
+                if track.frames.is_empty() {
+                    continue;
+                }
+                has_additive = true;
+                let kf = sample_track(
+                    track,
+                    anim.mode,
+                    anim.fps,
+                    anim.frame_count,
+                    time_sec * rate,
+                );
+                for c in 0..3 {
+                    pos[c] += (kf.pos[c] - bind_pos[c]) * blend;
+                    ang[c] += (kf.angles[c] - bind_ang[c]) * blend;
+                    scl[c] *= 1.0 + (kf.scale[c] / bind_scl[c].max(1e-5) - 1.0) * blend;
+                }
+            }
+
+            if weight_sum > 1e-5 || has_additive {
                 local_mats.push(mat4_from_trs(pos, ang, scl));
             } else {
                 local_mats.push(bone.bind_local);
@@ -897,6 +961,7 @@ mod tests {
             anim_id: 42,
             rate: 1.0,
             blend: 1.0,
+            additive: false,
         }];
 
         // Frame 0: bind pose unchanged
@@ -921,6 +986,7 @@ mod tests {
             anim_id: 42,
             rate: 1.0,
             blend: 1.0,
+            additive: false,
         }];
         let p2 = mdl.evaluate_skinned_positions(&playback, 2.0);
         assert!((p2[2][0] - 20.0).abs() < 1e-3);
