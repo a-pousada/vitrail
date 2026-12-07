@@ -1,4 +1,4 @@
-use crate::{OutputAssignment, PauseRules};
+use crate::{OutputAssignment, PauseRules, PlaylistConfig};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -37,6 +37,7 @@ pub struct ActiveConfig {
     pub rules: PauseRules,
     pub default_assignment: OutputAssignment,
     pub per_output: BTreeMap<String, OutputAssignment>,
+    pub playlists: PlaylistConfig,
 }
 
 impl ActiveConfig {
@@ -68,6 +69,7 @@ impl ActiveConfig {
         for assignment in parsed.per_output.values_mut() {
             *assignment = assignment.clone().sanitized();
         }
+        parsed.playlists = parsed.playlists.sanitized();
         Ok(parsed)
     }
 
