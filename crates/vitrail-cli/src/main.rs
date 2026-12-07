@@ -1,4 +1,5 @@
 mod compat;
+mod playlist_cmd;
 mod steam_cmd;
 
 use anyhow::{Result, bail};
@@ -122,6 +123,11 @@ enum Command {
     Steam {
         #[command(subcommand)]
         action: steam_cmd::SteamCommand,
+    },
+    /// Manage per-monitor tag-filtered playlists and synchronized switching.
+    Playlist {
+        #[command(subcommand)]
+        action: playlist_cmd::PlaylistCommand,
     },
     /// Run offline clean-room compatibility scorecard across local Workshop 431960 scenes.
     CompatScan {
@@ -718,6 +724,9 @@ fn main() -> Result<()> {
         }
         Command::Steam { action } => {
             steam_cmd::handle_steam_command(action, &socket)?;
+        }
+        Command::Playlist { action } => {
+            playlist_cmd::handle_playlist_command(&socket, action)?;
         }
         Command::CompatScan { dir, json } => {
             let report = compat::run_compat_scan(dir)?;

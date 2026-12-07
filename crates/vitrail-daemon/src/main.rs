@@ -1,4 +1,7 @@
+mod playlist_scheduler;
 mod web_host;
+
+use playlist_scheduler::PlaylistScheduler;
 
 use anyhow::{Context, Result};
 use calloop::generic::Generic;
@@ -203,6 +206,7 @@ struct DaemonState {
     system_suspending: bool,
     global_paused_override: Option<bool>,
     subscribers: Vec<UnixStream>,
+    playlists: PlaylistScheduler,
     running: bool,
     loop_handle: LoopHandle<'static, Self>,
 }
@@ -365,6 +369,9 @@ impl DaemonState {
             global_paused_override: self.global_paused_override,
             rules: self.config.rules.clone(),
             outputs,
+            playlists: self
+                .playlists
+                .build_runtime_status(&self.config.playlists, Instant::now()),
         }
     }
 
@@ -1204,9 +1211,63 @@ impl DaemonState {
                 self.refresh_all_policies();
                 Response::Ack
             }
+            Request::SetPlaylists { playlists } => {
+                self.config.playlists = playlists.sanitized();
+                let updates = self
+                    .playlists
+                    .sync_with_config(&self.config.playlists, Instant::now());
+                self.apply_playlist_updates(updates);
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.broadcast_status();
+                Response::Ack
+            }
+            Request::PlaylistNext { target } => {
+                let updates =
+                    self.playlists
+                        .advance(&self.config.playlists, &target, true, Instant::now());
+                self.apply_playlist_updates(updates);
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.broadcast_status();
+                Response::Ack
+            }
+            Request::PlaylistPrev { target } => {
+                let updates =
+                    self.playlists
+                        .advance(&self.config.playlists, &target, false, Instant::now());
+                self.apply_playlist_updates(updates);
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.broadcast_status();
+                Response::Ack
+            }
+            Request::PlaylistSetPaused { target, paused } => {
+                for (name, pl) in &mut self.config.playlists.per_output {
+                    let matches = match &target {
+                        OutputTarget::All => true,
+                        OutputTarget::Output(out) => out == name,
+                    };
+                    if matches {
+                        pl.paused = paused;
+                    }
+                }
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.broadcast_status();
+                Response::Ack
+            }
             Request::ReloadConfig => match ActiveConfig::load_or_default(&self.config_path) {
                 Ok(cfg) => {
                     self.config = cfg;
+                    let updates = self
+                        .playlists
+                        .sync_with_config(&self.config.playlists, Instant::now());
+                    self.apply_playlist_updates(updates);
                     self.apply_config_to_outputs();
                     Response::Ack
                 }
@@ -1221,6 +1282,24 @@ impl DaemonState {
             }
             Request::SubscribeEvents => Response::Ack,
         }
+    }
+
+    fn apply_playlist_updates(&mut self, updates: Vec<(String, OutputAssignment)>) {
+        if updates.is_empty() {
+            return;
+        }
+        for (output_name, assignment) in updates {
+            let sanitized = assignment.sanitized();
+            self.config
+                .per_output
+                .insert(output_name.clone(), sanitized);
+            if self.on_demand
+                && let DisplayBackend::Wayland(wl) = &mut self.display
+            {
+                wl.bind_outputs_by_target(Some(output_name.as_str()));
+            }
+        }
+        self.apply_config_to_outputs();
     }
 
     fn shutdown_cleanly(&mut self) {
@@ -1414,12 +1493,25 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("registering signal source: {e}"))?;
 
-    // Lightweight 1 Hz telemetry push ONLY when UI subscribers are connected.
+    // Lightweight 1 Hz telemetry + playlist scheduler tick.
     loop_handle
         .insert_source(
             Timer::from_duration(Duration::from_secs(1)),
             |_, _, state: &mut DaemonState| {
-                if !state.subscribers.is_empty() {
+                let global_paused = state.session_locked
+                    || state.system_suspending
+                    || state.global_paused_override == Some(true);
+                let updates =
+                    state
+                        .playlists
+                        .tick(&state.config.playlists, Instant::now(), global_paused);
+                if !updates.is_empty() {
+                    state.apply_playlist_updates(updates);
+                    if let Err(err) = state.config.save_atomic(&state.config_path) {
+                        warn!(%err, "failed to persist active.toml after playlist tick");
+                    }
+                    state.broadcast_status();
+                } else if !state.subscribers.is_empty() {
                     state.broadcast_status();
                 }
                 TimeoutAction::ToDuration(Duration::from_secs(1))
@@ -1462,9 +1554,15 @@ fn main() -> Result<()> {
         system_suspending: false,
         global_paused_override: None,
         subscribers: Vec::new(),
+        playlists: PlaylistScheduler::new(),
         running: true,
         loop_handle: loop_handle.clone(),
     };
+
+    let initial_playlist_updates = state
+        .playlists
+        .sync_with_config(&state.config.playlists, Instant::now());
+    state.apply_playlist_updates(initial_playlist_updates);
 
     info!(
         socket = %socket_path.display(),
