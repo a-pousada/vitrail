@@ -891,6 +891,9 @@ fn extract_zip_confined_with_limits(
         .with_context(|| format!("opening ZIP archive {}", zip_path.display()))?;
     let mut archive =
         zip::ZipArchive::new(reader).context("reading legacy Workshop ZIP archive")?;
+    archive
+        .validate_header_consistency()
+        .context("validating Workshop ZIP header consistency")?;
     if archive.len() > max_entries {
         anyhow::bail!(
             "Workshop ZIP entry count {} exceeds safety limit {max_entries}",
@@ -903,7 +906,7 @@ fn extract_zip_confined_with_limits(
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("reading ZIP entry")?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry.name().context("reading ZIP entry name")?.into_owned();
         if entry.is_symlink() {
             warn!(entry = %raw_name, "rejecting symlink entry inside Workshop ZIP");
             continue;

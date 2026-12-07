@@ -81,4 +81,4 @@ wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["allow-unsafe-code", "randr"] }
 zbus = "5.5"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
