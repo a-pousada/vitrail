@@ -20,7 +20,24 @@ This repository uses a strict separation between background rendering, platform 
 | `vitrail-cli` | `vitrailctl` — CLI controller, Steam Workshop commands, offline `compat-scan`. |
 | `vitrail-ui` | `vitrail` — native GPUI desktop interface (`gpui-kit 0.12.0`). |
 
-**Boundary Rule:** Never leak rendering, FFmpeg, or Wayland protocol details into `vitrail-ui`. The UI communicates with `vitraild` exclusively via `vitrail-proto` over the Unix socket (`ipc_client.rs`).
+**Boundary Rules:**
+- **UI Isolation (`vitrail-ui`):** Never leak rendering, FFmpeg, or Wayland protocol details into `vitrail-ui`. The UI communicates with `vitraild` exclusively via `vitrail-proto` over the Unix socket (`ipc_client.rs`).
+- **Renderer Isolation (`vitrail-render`):** Keep `vitrail-render` free of D-Bus (`zbus`) and compositor IPC; `vitrail-platform` / `vitrail-daemon` inject external events into `SceneWallpaper` / `SceneScriptEngine`.
+- **Zero Idle WebKit (`vitrail-daemon`):** Never link WebKitGTK/GTK4 into `vitraild`; delegate web outputs to `vitrail-web-helper` via `web_host.rs`.
+- **Shader Cache Invariant (`vitrail-shader`):** Bump `COMPILER_CACHE_VERSION` in `crates/vitrail-shader/src/cache.rs` whenever preprocessing, stdlib, rewrite rules, or Naga fixups alter emitted WGSL.
+- **Clean-Room & License Gate:** Implement `vitrail-format` and `vitrail-shader` strictly from `specs/` (`AGPL-3.0-or-later`); never copy `GPL-2.0-only` code and validate with `cargo deny check`.
+
+### Fast Codebase Navigation Map
+
+| Subsystem | Key Files |
+| :--- | :--- |
+| IPC & config | `crates/vitrail-proto/src/{lib,ipc,config}.rs` |
+| Display & compositors | `crates/vitrail-platform/src/{wayland,compositor,hyprland,sway,niri,x11,logind}.rs` |
+| Format parsers & VFS | `crates/vitrail-format/src/{pkg,tex,mdl,scene,particle,properties,vfs}.rs` |
+| Shader compiler & cache | `crates/vitrail-shader/src/{preprocess,stdlib,rewrite,naga_fixup,cache,lib}.rs` |
+| Scene, text & SceneScript | `crates/vitrail-render/src/{scene,gpu,text,particles,scenescript,video}.rs` |
+| Daemon & web host | `crates/vitrail-daemon/src/{main,web_host}.rs` |
+| UI tokens & primitives | `crates/vitrail-ui/src/{theme,app,ipc_client,workshop_view,rules_view}.rs`, `components/` |
 
 ---
 
@@ -72,14 +89,18 @@ Always compose UI from `crates/vitrail-ui/src/components/primitives/` instead of
 Before finishing any UI or documentation change, run:
 
 ```bash
-# 1. Compile and test workspace
-cargo check --workspace
-cargo test -p vitrail-ui
-cargo clippy -p vitrail-ui --all-targets
+# 1. Compile and test workspace (inside nix develop)
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 1b. Non-Nix Linux hosts without gtk4-layer-shell-0 / webkitgtk-6.0
+cargo clippy --workspace --exclude vitrail-web-helper --all-targets -- -D warnings
+cargo test --workspace --exclude vitrail-web-helper
 
 # 2. Zero-Emoji check (must return 0 matches)
 grep -rnP '[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}\x{2B00}-\x{2BFF}\x{1F000}-\x{1F2FF}]' \
-  README.md AGENTS.md docs/ crates/vitrail-ui/
+  README.md AGENTS.md CONTRIBUTING.md SECURITY.md docs/ specs/ crates/vitrail-ui/
 
 # 3. Zero-hardcoded-colors check outside theme.rs (must return 0 matches)
 grep -rnE '\b(rgb|rgba|hsla)\s*\(' crates/vitrail-ui/src/ | grep -v 'theme.rs'
@@ -89,6 +110,9 @@ grep -rnE '\b(rgb|rgba|hsla)\s*\(' crates/vitrail-ui/src/ | grep -v 'theme.rs'
 
 ## 4. Reference Documents
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Process topology, crate layering, runtime pipelines, and navigation map.
+- [`docs/adr/`](docs/adr/README.md) — Architecture Decision Records.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) — Contribution workflow, `compat-scan`, and security boundaries.
 - [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) — Complete Design System specification, token tables, contrast matrix, and component catalog.
 - [`docs/BRAND.md`](docs/BRAND.md) — Cathedral Glass visual identity, logo anatomy, clear-space rules, and SVG assets.
 - [`specs/`](specs/README.md) — Clean-room format, shader, Workshop, and compositor specifications.

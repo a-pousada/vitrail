@@ -181,7 +181,7 @@ Every interactive element must explicitly handle:
 
 ---
 
-## 7. Interactive Navigation & Display Surfaces
+## 8. Interactive Navigation & Display Surfaces
 
 - **Full-Color Brand Mark:** `theme::brand_logo_color` embeds the 128px rasterized Cathedral Glass mark (`assets/brand/vitrail-mark-128.png`) so the four stained-glass gradients remain intact in GPUI.
 - **Collapsible Sidebar (`220px` <-> `64px`):** Toggled via `PanelLeftClose` / `PanelLeftOpen` or `[` / `B`; collapsed mode centers icons with tooltips and stacks footer controls vertically.
