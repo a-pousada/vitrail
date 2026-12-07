@@ -248,6 +248,8 @@ struct PreparedLayer {
     base_tex_path: String,
     is_fullscreen_post: bool,
     is_compose_copy_bg: bool,
+    compose_source_rt: Option<String>,
+    target_compose_rt: Option<String>,
     /// `_rt_imageLayerComposite_<id>_*` targets that must capture this layer's rendered output.
     capture_composite_rts: Vec<String>,
     origin: [f32; 3],
@@ -278,6 +280,7 @@ struct PreparedParticleLayer {
     visible_prop: vitrail_format::SceneValue<bool>,
     instance_override: Option<ParticleInstanceOverride>,
     tex_path: String,
+    target_compose_rt: Option<String>,
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
     blend: BlendKind,
@@ -452,6 +455,7 @@ pub struct SceneWallpaper {
     raw_textures: HashMap<String, TexImage>,
     effect_fbo_specs: BTreeMap<String, f32>,
     composite_rt_dims: BTreeMap<String, (u32, u32)>,
+    isolated_compose_rts: Vec<String>,
     any_shader_uses_pointer: bool,
     any_shader_uses_audio: bool,
     any_particle_uses_pointer: bool,
@@ -544,6 +548,41 @@ fn scaled_fbo_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
         ((w as f32 * scale).round() as u32).clamp(1, max_dim),
         ((h as f32 * scale).round() as u32).clamp(1, max_dim),
     )
+}
+
+fn find_ancestor_compose_rt(
+    start_idx: usize,
+    hierarchy: &[ObjectHierarchyNode],
+    compose_map: &HashMap<usize, String>,
+) -> Option<String> {
+    let mut cur = hierarchy.get(start_idx).and_then(|n| n.parent_idx);
+    for _ in 0..64 {
+        let Some(p) = cur else {
+            break;
+        };
+        if let Some(rt) = compose_map.get(&p) {
+            return Some(rt.clone());
+        }
+        cur = hierarchy.get(p).and_then(|n| n.parent_idx);
+    }
+    None
+}
+
+fn is_descendant_of(
+    mut idx: usize,
+    ancestor_idx: usize,
+    hierarchy: &[ObjectHierarchyNode],
+) -> bool {
+    for _ in 0..64 {
+        let Some(p) = hierarchy.get(idx).and_then(|n| n.parent_idx) else {
+            return false;
+        };
+        if p == ancestor_idx {
+            return true;
+        }
+        idx = p;
+    }
+    false
 }
 
 fn screen_uv_to_scene_uv(
@@ -1632,9 +1671,12 @@ impl SceneWallpaper {
         let mut text_layers = Vec::new();
         let mut text_rasterizer: Option<TextRasterizer> = None;
         let mut particles = Vec::new();
-        let mut draw_order = Vec::new();
+        let mut draw_items_with_obj: Vec<(usize, DrawItem)> = Vec::new();
+        let mut deferred_compose_layers: Vec<(usize, usize)> = Vec::new();
         let mut effect_fbo_specs: BTreeMap<String, f32> = BTreeMap::new();
         let mut composite_rt_dims: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        let mut isolated_compose_rts: Vec<String> = Vec::new();
+        let mut compose_obj_rt: HashMap<usize, String> = HashMap::new();
         let mut composite_rt_by_obj_id: HashMap<i64, Vec<String>> = HashMap::new();
         for o in &scene.objects {
             for eff in &o.effects {
@@ -1920,12 +1962,27 @@ impl SceneWallpaper {
                 let is_compose_layer = !is_fullscreen_post
                     && (base_pass.shader.eq_ignore_ascii_case("composelayer")
                         || base_tex_ref == Some("_rt_FullFrameBuffer"));
-                if is_compose_layer && obj.copybackground == Some(false) {
-                    continue;
+                let is_isolated_compose = is_compose_layer && obj.copybackground == Some(false);
+                let mut compose_source_rt: Option<String> = None;
+                if is_isolated_compose {
+                    let has_children = hierarchy
+                        .iter()
+                        .enumerate()
+                        .any(|(ci, n)| ci != idx && n.parent_idx == Some(idx));
+                    if !has_children && obj.effects.is_empty() {
+                        continue;
+                    }
+                    let rt_name = format!("__vitrail_compose_{idx}");
+                    composite_rt_dims.entry(rt_name.clone()).or_insert_with(|| {
+                        scaled_fbo_dims(ortho_width, ortho_height, MAX_EFFECT_FBO_DIM)
+                    });
+                    isolated_compose_rts.push(rt_name.clone());
+                    compose_obj_rt.insert(idx, rt_name.clone());
+                    compose_source_rt = Some(rt_name);
                 }
-                let is_compose_copy_bg = is_compose_layer;
+                let is_compose_copy_bg = is_compose_layer && !is_isolated_compose;
                 let is_solid = !is_fullscreen_post
-                    && !is_compose_copy_bg
+                    && !is_compose_layer
                     && (model.solidlayer
                         || base_pass.shader.eq_ignore_ascii_case("flat")
                         || base_tex_ref.is_none());
@@ -1937,11 +1994,19 @@ impl SceneWallpaper {
                         ortho_height,
                         Vec::new(),
                     )
-                } else if is_compose_copy_bg {
+                } else if is_compose_layer {
                     (
                         SOLID_WHITE_TEX_KEY.to_string(),
-                        model.width.unwrap_or(512.0).max(1.0) as u32,
-                        model.height.unwrap_or(512.0).max(1.0) as u32,
+                        if is_isolated_compose {
+                            ortho_width
+                        } else {
+                            model.width.unwrap_or(512.0).max(1.0) as u32
+                        },
+                        if is_isolated_compose {
+                            ortho_height
+                        } else {
+                            model.height.unwrap_or(512.0).max(1.0) as u32
+                        },
                         Vec::new(),
                     )
                 } else if is_solid {
@@ -2145,6 +2210,14 @@ impl SceneWallpaper {
                                     }
                                 }
                                 compiled_effects_count += 1;
+                                let pass_blend = match mat_pass.blending.as_deref().map(str::trim) {
+                                    Some(b)
+                                        if !b.is_empty() && !b.eq_ignore_ascii_case("normal") =>
+                                    {
+                                        BlendKind::from_we_str(Some(b))
+                                    }
+                                    _ => BlendKind::Opaque,
+                                };
                                 prepared_effects.push(PreparedEffectPass {
                                     effect_idx: ei,
                                     pass_idx: pass_i,
@@ -2155,7 +2228,7 @@ impl SceneWallpaper {
                                     target: pass_ref.target.clone(),
                                     bind: pass_binds,
                                     visible_prop: eff_ov.visible.clone(),
-                                    blend: BlendKind::Opaque,
+                                    blend: pass_blend,
                                 });
                             }
                             Err(err) => {
@@ -2182,6 +2255,7 @@ impl SceneWallpaper {
                         .or_insert_with(|| scaled_fbo_dims(rw, rh, MAX_EFFECT_FBO_DIM));
                 }
 
+                let target_compose_rt = find_ancestor_compose_rt(idx, &hierarchy, &compose_obj_rt);
                 let layer_idx = layers.len();
                 layers.push(PreparedLayer {
                     obj_idx: idx,
@@ -2189,6 +2263,8 @@ impl SceneWallpaper {
                     base_tex_path,
                     is_fullscreen_post,
                     is_compose_copy_bg,
+                    compose_source_rt: compose_source_rt.clone(),
+                    target_compose_rt,
                     capture_composite_rts,
                     origin: if is_fullscreen_post {
                         [ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0]
@@ -2221,7 +2297,11 @@ impl SceneWallpaper {
                     sprite_idx: 0,
                     puppet,
                 });
-                draw_order.push(DrawItem::ImageLayer(layer_idx));
+                if compose_source_rt.is_some() {
+                    deferred_compose_layers.push((idx, layer_idx));
+                } else {
+                    draw_items_with_obj.push((idx, DrawItem::ImageLayer(layer_idx)));
+                }
                 continue;
             }
 
@@ -2286,6 +2366,8 @@ impl SceneWallpaper {
                     base_tex_path: tex_key.clone(),
                     is_fullscreen_post: false,
                     is_compose_copy_bg: false,
+                    compose_source_rt: None,
+                    target_compose_rt: find_ancestor_compose_rt(idx, &hierarchy, &compose_obj_rt),
                     capture_composite_rts: Vec::new(),
                     origin,
                     size: layer_size,
@@ -2302,7 +2384,7 @@ impl SceneWallpaper {
                     sprite_idx: 0,
                     puppet: None,
                 });
-                draw_order.push(DrawItem::ImageLayer(layer_idx));
+                draw_items_with_obj.push((idx, DrawItem::ImageLayer(layer_idx)));
                 text_layers.push(PreparedTextLayer {
                     obj_idx: idx,
                     layer_idx,
@@ -2410,15 +2492,39 @@ impl SceneWallpaper {
                         visible_prop: obj.visible.clone(),
                         instance_override: obj.instanceoverride.clone(),
                         tex_path,
+                        target_compose_rt: find_ancestor_compose_rt(
+                            idx,
+                            &hierarchy,
+                            &compose_obj_rt,
+                        ),
                         sprite_frames,
                         atlas_size,
                         blend,
                         system: sys,
                     });
-                    draw_order.push(DrawItem::ParticleLayer(p_idx));
+                    draw_items_with_obj.push((idx, DrawItem::ParticleLayer(p_idx)));
                 }
             }
         }
+
+        // Insert isolated `composelayer` (`copybackground: false`) items immediately after their
+        // last descendant in draw order so child layers render into the isolated FBO first.
+        for (compose_obj_idx, layer_idx) in deferred_compose_layers {
+            let last_desc_pos = draw_items_with_obj.iter().rposition(|(child_obj_idx, _)| {
+                is_descendant_of(*child_obj_idx, compose_obj_idx, &hierarchy)
+            });
+            let insert_at = last_desc_pos
+                .map(|p| p + 1)
+                .unwrap_or(draw_items_with_obj.len());
+            draw_items_with_obj.insert(
+                insert_at,
+                (compose_obj_idx, DrawItem::ImageLayer(layer_idx)),
+            );
+        }
+        let draw_order: Vec<DrawItem> = draw_items_with_obj
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect();
 
         let script_engine = if !script_specs.is_empty() {
             match SceneScriptEngine::new(
@@ -2516,6 +2622,7 @@ impl SceneWallpaper {
             raw_textures,
             effect_fbo_specs,
             composite_rt_dims,
+            isolated_compose_rts,
             any_shader_uses_pointer,
             any_shader_uses_audio,
             any_particle_uses_pointer,
@@ -4020,7 +4127,7 @@ impl WallpaperInstance for SceneWallpaper {
 
         let state = self.gpu.as_ref().expect("scene GPU state initialized");
 
-        // Step 2: Clear scene_fbo.
+        // Step 2: Clear scene_fbo and any isolated composelayer render targets.
         {
             let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vitrail-scene-clear"),
@@ -4043,6 +4150,26 @@ impl WallpaperInstance for SceneWallpaper {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
+        }
+        for rt_name in &self.isolated_compose_rts {
+            if let Some(rt) = state.named_effect_fbos.get(rt_name) {
+                let _clear_compose = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vitrail-compose-rt-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &rt.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+            }
         }
 
         // Step 3: Draw visible image, solid, puppet, and particle layers back-to-front in unified draw_order.
@@ -4179,10 +4306,16 @@ impl WallpaperInstance for SceneWallpaper {
                         ],
                     });
 
+                    let particle_target_view = part
+                        .target_compose_rt
+                        .as_deref()
+                        .and_then(|rt| state.named_effect_fbos.get(rt))
+                        .map(|t| &t.view)
+                        .unwrap_or(&state.scene_fbo.view);
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some(&format!("vitrail-scene-particle-{}", part.name)),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &state.scene_fbo.view,
+                            view: particle_target_view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -4272,29 +4405,40 @@ impl WallpaperInstance for SceneWallpaper {
                     } else {
                         raw_h
                     };
+                    let compose_src_rt = layer
+                        .compose_source_rt
+                        .as_deref()
+                        .and_then(|rt| state.named_effect_fbos.get(rt));
+                    let (layer_cx, layer_cy, layer_w, layer_h, angles_z_rad) =
+                        if compose_src_rt.is_some() {
+                            (ortho_w * 0.5, ortho_h * 0.5, ortho_w, ortho_h, 0.0)
+                        } else {
+                            (layer_cx, layer_cy, layer_w, layer_h, angles_z_rad)
+                        };
                     let layer_pointer_uv = [
                         (pointer_world_x - layer_cx) / layer_w.abs().max(1.0) + 0.5,
                         0.5 - (pointer_world_y - layer_cy) / layer_h.abs().max(1.0),
                     ];
 
-                    let base_uv_rect =
-                        if let Some(frame) = layer.sprite_frames.get(layer.sprite_idx) {
-                            let tw = base_tex.tex_width.max(1) as f32;
-                            let th = base_tex.tex_height.max(1) as f32;
-                            [
-                                frame.x / tw,
-                                frame.y / th,
-                                (frame.width.abs().max(1.0)) / tw,
-                                (frame.height.abs().max(1.0)) / th,
-                            ]
-                        } else {
-                            [
-                                0.0,
-                                0.0,
-                                base_tex.img_width as f32 / base_tex.tex_width.max(1) as f32,
-                                base_tex.img_height as f32 / base_tex.tex_height.max(1) as f32,
-                            ]
-                        };
+                    let base_uv_rect = if compose_src_rt.is_some() {
+                        [0.0, 0.0, 1.0, 1.0]
+                    } else if let Some(frame) = layer.sprite_frames.get(layer.sprite_idx) {
+                        let tw = base_tex.tex_width.max(1) as f32;
+                        let th = base_tex.tex_height.max(1) as f32;
+                        [
+                            frame.x / tw,
+                            frame.y / th,
+                            (frame.width.abs().max(1.0)) / tw,
+                            (frame.height.abs().max(1.0)) / th,
+                        ]
+                    } else {
+                        [
+                            0.0,
+                            0.0,
+                            base_tex.img_width as f32 / base_tex.tex_width.max(1) as f32,
+                            base_tex.img_height as f32 / base_tex.tex_height.max(1) as f32,
+                        ]
+                    };
 
                     let script_eff_vis = self
                         .script_engine
@@ -4449,12 +4593,13 @@ impl WallpaperInstance for SceneWallpaper {
                         } else {
                             base_uv_rect
                         };
-                        let (seed_view, seed_tex_format) =
-                            if layer.is_fullscreen_post || layer.is_compose_copy_bg {
-                                (&state.scene_fbo.view, 0u32)
-                            } else {
-                                (&base_tex.view, base_tex.tex0_format)
-                            };
+                        let (seed_view, seed_tex_format) = if let Some(rt) = compose_src_rt {
+                            (&rt.view, 0u32)
+                        } else if layer.is_fullscreen_post || layer.is_compose_copy_bg {
+                            (&state.scene_fbo.view, 0u32)
+                        } else {
+                            (&base_tex.view, base_tex.tex0_format)
+                        };
                         let seed_u = QuadUniforms {
                             mvp: [
                                 [2.0, 0.0, 0.0, 0.0],
@@ -4736,7 +4881,11 @@ impl WallpaperInstance for SceneWallpaper {
                         } else {
                             &state.sampler_linear_repeat
                         };
-                        (&base_tex.view, base_uv_rect, samp, base_tex.tex0_format)
+                        if let Some(rt) = compose_src_rt {
+                            (&rt.view, base_uv_rect, &state.sampler_linear_clamp, 0)
+                        } else {
+                            (&base_tex.view, base_uv_rect, samp, base_tex.tex0_format)
+                        }
                     };
 
                     if !layer.capture_composite_rts.is_empty() && quad_draw_slot < MAX_QUAD_DRAWS {
@@ -4874,10 +5023,16 @@ impl WallpaperInstance for SceneWallpaper {
                     });
 
                     {
+                        let layer_target_view = layer
+                            .target_compose_rt
+                            .as_deref()
+                            .and_then(|rt| state.named_effect_fbos.get(rt))
+                            .map(|t| &t.view)
+                            .unwrap_or(&state.scene_fbo.view);
                         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some(&format!("vitrail-scene-layer-{}", layer.name)),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &state.scene_fbo.view,
+                                view: layer_target_view,
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
