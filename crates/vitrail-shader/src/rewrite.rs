@@ -277,6 +277,7 @@ pub fn rewrite_pair_to_glsl450(
 ) -> RewrittenPair {
     let mut varyings: BTreeMap<String, DeclVar> = BTreeMap::new();
     let mut vert_varyings: BTreeSet<String> = BTreeSet::new();
+    let mut vert_varying_lens: HashMap<String, Option<usize>> = HashMap::new();
     let mut uniforms: BTreeMap<String, (UniformGlslType, Option<usize>)> = BTreeMap::new();
     let mut samplers: BTreeMap<String, u32> = BTreeMap::new();
     let mut used_slots: BTreeSet<u32> = BTreeSet::new();
@@ -291,6 +292,7 @@ pub fn rewrite_pair_to_glsl450(
             if let Some(v) = parse_decl_line(trimmed, "varying ") {
                 if is_vert {
                     vert_varyings.insert(v.name.clone());
+                    vert_varying_lens.insert(v.name.clone(), v.array_len);
                 }
                 varyings
                     .entry(v.name.clone())
@@ -298,6 +300,10 @@ pub fn rewrite_pair_to_glsl450(
                         if vec_width(&v.ty) > vec_width(&existing.ty) {
                             existing.ty = v.ty.clone();
                         }
+                        existing.array_len = match (existing.array_len, v.array_len) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
                     })
                     .or_insert(v);
             } else if let Some(u) = parse_decl_line(trimmed, "uniform ") {
@@ -446,6 +452,8 @@ pub fn rewrite_pair_to_glsl450(
         let mut body_lines = Vec::new();
         let mut frag_varying_copies: Vec<(String, String, String)> = Vec::new();
         let mut vert_varying_exports: Vec<(String, String, String)> = Vec::new();
+        let mut vert_array_inits: Vec<(String, String, usize)> = Vec::new();
+        let mut frag_array_copies: Vec<(String, String, String, usize, usize)> = Vec::new();
         for line in raw_code.lines() {
             let trimmed = line.trim();
             if !is_frag && let Some(attr) = parse_decl_line(trimmed, "attribute ") {
@@ -466,12 +474,44 @@ pub fn rewrite_pair_to_glsl450(
                     .get(&v.name)
                     .map(|g| g.ty.as_str())
                     .unwrap_or(v.ty.as_str());
-                let qual = if is_frag { "in" } else { "out" };
                 if let Some(cnt) = v.array_len {
-                    body_lines.push(format!(
-                        "layout(location = {loc}) {qual} {} {}[{cnt}];",
-                        v.ty, v.name
-                    ));
+                    if is_frag {
+                        if vert_varyings.contains(&v.name) {
+                            let vert_cnt = vert_varying_lens
+                                .get(&v.name)
+                                .copied()
+                                .flatten()
+                                .unwrap_or(cnt)
+                                .min(cnt);
+                            body_lines.push(format!(
+                                "layout(location = {loc}) in {wire_ty} _vitrail_in_{}[{vert_cnt}];",
+                                v.name
+                            ));
+                            body_lines.push(format!("{} {}[{cnt}];", v.ty, v.name));
+                            frag_array_copies.push((
+                                v.name.clone(),
+                                wire_ty.to_string(),
+                                v.ty.clone(),
+                                vert_cnt,
+                                cnt,
+                            ));
+                        } else {
+                            body_lines.push(format!("{} {}[{cnt}];", v.ty, v.name));
+                            frag_array_copies.push((
+                                v.name.clone(),
+                                v.ty.clone(),
+                                v.ty.clone(),
+                                0,
+                                cnt,
+                            ));
+                        }
+                    } else {
+                        body_lines.push(format!(
+                            "layout(location = {loc}) out {wire_ty} {}[{cnt}];",
+                            v.name
+                        ));
+                        vert_array_inits.push((v.name.clone(), wire_ty.to_string(), cnt));
+                    }
                 } else if is_frag {
                     if vert_varyings.contains(&v.name) {
                         // Shadow fragment varyings into mutable globals so legacy shaders that
@@ -533,6 +573,24 @@ pub fn rewrite_pair_to_glsl450(
         for (name, src_ty, dst_ty) in &frag_varying_copies {
             let expr = convert_vec_expr(&format!("_vitrail_in_{name}"), src_ty, dst_ty);
             prologue.push_str(&format!("    {name} = {expr};\n"));
+        }
+        for (name, ty, cnt) in &vert_array_inits {
+            prologue.push_str(&format!(
+                "    for (int _vi = 0; _vi < {cnt}; ++_vi) {{ {name}[_vi] = {ty}(0.0); }}\n"
+            ));
+        }
+        for (name, src_ty, dst_ty, vert_cnt, frag_cnt) in &frag_array_copies {
+            if *vert_cnt > 0 {
+                let expr = convert_vec_expr(&format!("_vitrail_in_{name}[_vi]"), src_ty, dst_ty);
+                prologue.push_str(&format!(
+                    "    for (int _vi = 0; _vi < {vert_cnt}; ++_vi) {{ {name}[_vi] = {expr}; }}\n"
+                ));
+            }
+            if *frag_cnt > *vert_cnt {
+                prologue.push_str(&format!(
+                    "    for (int _vi = {vert_cnt}; _vi < {frag_cnt}; ++_vi) {{ {name}[_vi] = {dst_ty}(0.0); }}\n"
+                ));
+            }
         }
         if !prologue.is_empty()
             && let Some(main_pos) = rewritten_body.find("void main")

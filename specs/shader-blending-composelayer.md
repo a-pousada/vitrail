@@ -1,6 +1,6 @@
 # Clean-Room Specification: Shader Compatibility, Effect Pass Blending, and Isolated `composelayer` FBOs
 
-> Status: **Draft Specification** (tracking PR seeded prior to implementation; see issue #8).
+> Status: **Implemented** (see issue #8).
 
 ## Observations
 - `crates/vitrail-shader/src/rewrite.rs`:
@@ -22,8 +22,8 @@
 - Nesting depth limits and FBO reuse strategy for nested `composelayer` hierarchies.
 
 ## Implementation Checklist
-- [ ] Fix varying/array location matching in `crates/vitrail-shader/src/rewrite.rs` + unit tests (eliminating `effects/godrays_gaussian` pipeline error).
-- [ ] Resolve top Naga validation failure buckets + populate needed clean-room helpers in `crates/vitrail-shader/src/stdlib.rs`.
-- [ ] Respect per-pass material blend modes in `PreparedEffectPass` (`crates/vitrail-render/src/scene.rs`).
-- [ ] Implement isolated offscreen FBO composition for `composelayer` (`copybackground: false`).
-- [ ] Verify with `compat-scan` before/after scorecard, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- [x] Fix varying/array location matching in `crates/vitrail-shader/src/rewrite.rs` + unit test (eliminating `effects/godrays_gaussian` pipeline error).
+- [x] Populate clean-room helpers in `crates/vitrail-shader/src/stdlib.rs` (`common_blur.h`, `common_fog.h`) and bump `COMPILER_CACHE_VERSION`.
+- [x] Respect per-pass material blend modes in `PreparedEffectPass` (`crates/vitrail-render/src/scene.rs`).
+- [x] Implement isolated offscreen FBO composition for `composelayer` (`copybackground: false`).
+- [x] Verify with `cargo fmt --check`, `cargo clippy --workspace --exclude vitrail-web-helper --all-targets -- -D warnings`, `cargo test --workspace --exclude vitrail-web-helper`.

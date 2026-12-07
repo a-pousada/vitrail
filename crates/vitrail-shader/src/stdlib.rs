@@ -267,9 +267,9 @@ pub fn clean_room_include(name: &str) -> Option<&'static str> {
         "common_fragment.h" => Some(CLEAN_FRAGMENT_H),
         "common_vertex.h" => Some(CLEAN_VERTEX_H),
         "common_foliage.h" => Some(CLEAN_FOLIAGE_H),
-        "common_blur.h"
-        | "common_composite.h"
-        | "common_fog.h"
+        "common_blur.h" => Some(CLEAN_BLUR_H),
+        "common_fog.h" => Some(CLEAN_FOG_H),
+        "common_composite.h"
         | "common_perspective.h"
         | "common_pbr.h"
         | "common_pbr_2.h"
@@ -277,3 +277,19 @@ pub fn clean_room_include(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+const CLEAN_BLUR_H: &str = r#"
+float GaussianWeight(float x, float sigma) {
+    float s = max(sigma, 0.0001);
+    return exp(-0.5 * (x * x) / (s * s));
+}
+"#;
+
+const CLEAN_FOG_H: &str = r#"
+float ComputeFogFactor(float dist, float startDist, float endDist) {
+    return clamp((dist - startDist) / max(endDist - startDist, 0.0001), 0.0, 1.0);
+}
+vec3 ApplyFog(vec3 baseColor, vec3 fogColor, float factor) {
+    return mix(baseColor, fogColor, clamp(factor, 0.0, 1.0));
+}
+"#;

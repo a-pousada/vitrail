@@ -293,4 +293,38 @@ void main() {
         assert!(compiled.vert_wgsl.contains("@vertex"));
         assert!(compiled.frag_wgsl.contains("@fragment"));
     }
+
+    #[test]
+    fn compiles_varying_array_with_matched_locations_for_godrays() {
+        let vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+varying vec2 v_BlurTexCoords[7];
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+    v_BlurTexCoords[0] = a_TexCoord;
+}
+"#;
+        let frag = r#"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+varying vec2 v_BlurTexCoords[7];
+void main() {
+    vec4 c = texSample2D(g_Texture0, v_TexCoord) * 0.5;
+    for (int i = 0; i < 7; ++i) {
+        c += texSample2D(g_Texture0, v_BlurTexCoords[i]) * 0.07;
+    }
+    gl_FragColor = c;
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile godrays-style varying array shader");
+        assert!(compiled.vert_wgsl.contains("@location(0)"));
+        assert!(compiled.vert_wgsl.contains("@location(6)"));
+        assert!(compiled.frag_wgsl.contains("@location(0)"));
+        assert!(compiled.frag_wgsl.contains("@location(6)"));
+    }
 }
