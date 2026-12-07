@@ -373,6 +373,8 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                     WorkshopWallpaperType::Video => WallpaperSpec::Video {
                         path: entry.entry_path,
                         fit,
+                        align_x: 0.5,
+                        align_y: 0.5,
                         speed: 1.0,
                         muted: true,
                         volume: 0.7,
@@ -380,6 +382,8 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                     WorkshopWallpaperType::Scene => WallpaperSpec::Scene {
                         path: entry.root_dir,
                         fit,
+                        align_x: 0.5,
+                        align_y: 0.5,
                         properties: BTreeMap::new(),
                         muted: false,
                         volume: 1.0,

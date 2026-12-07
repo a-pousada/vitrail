@@ -216,6 +216,10 @@ pub enum WallpaperSpec {
         path: PathBuf,
         #[serde(default)]
         fit: VideoFitMode,
+        #[serde(default = "default_align")]
+        align_x: f32,
+        #[serde(default = "default_align")]
+        align_y: f32,
         #[serde(default = "default_speed")]
         speed: f32,
         #[serde(default = "default_true")]
@@ -227,6 +231,10 @@ pub enum WallpaperSpec {
         path: PathBuf,
         #[serde(default)]
         fit: VideoFitMode,
+        #[serde(default = "default_align")]
+        align_x: f32,
+        #[serde(default = "default_align")]
+        align_y: f32,
         #[serde(default)]
         properties: BTreeMap<String, ScenePropertyValue>,
         #[serde(default)]
@@ -253,6 +261,10 @@ pub enum WallpaperSpec {
 
 fn default_speed() -> f32 {
     1.0
+}
+
+fn default_align() -> f32 {
+    0.5
 }
 
 fn default_true() -> bool {
@@ -337,11 +349,42 @@ impl OutputAssignment {
                 *speed = speed.clamp(0.0, 5.0);
                 *intensity = intensity.clamp(0.1, 3.0);
             }
-            WallpaperSpec::Video { speed, volume, .. } => {
+            WallpaperSpec::Video {
+                align_x,
+                align_y,
+                speed,
+                volume,
+                ..
+            } => {
+                *align_x = if align_x.is_finite() {
+                    align_x.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                *align_y = if align_y.is_finite() {
+                    align_y.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 *speed = speed.clamp(0.1, 4.0);
                 *volume = volume.clamp(0.0, 1.0);
             }
-            WallpaperSpec::Scene { volume, .. } => {
+            WallpaperSpec::Scene {
+                align_x,
+                align_y,
+                volume,
+                ..
+            } => {
+                *align_x = if align_x.is_finite() {
+                    align_x.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                *align_y = if align_y.is_finite() {
+                    align_y.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
                 *volume = volume.clamp(0.0, 1.0);
             }
             WallpaperSpec::Web {
@@ -482,6 +525,46 @@ mod tests {
                 assert!((volume - 1.0).abs() < 1e-5);
             }
             other => panic!("expected Web spec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_and_scene_align_defaults_and_clamps() {
+        let legacy_scene: WallpaperSpec =
+            serde_json::from_str(r#"{"kind":"scene","path":"/tmp/scene"}"#)
+                .expect("legacy scene spec without align should deserialize");
+        match legacy_scene {
+            WallpaperSpec::Scene {
+                align_x, align_y, ..
+            } => {
+                assert!((align_x - 0.5).abs() < 1e-5);
+                assert!((align_y - 0.5).abs() < 1e-5);
+            }
+            other => panic!("expected Scene spec, got {other:?}"),
+        }
+
+        let clamped = OutputAssignment {
+            wallpaper: WallpaperSpec::Video {
+                path: PathBuf::from("/tmp/v.mp4"),
+                fit: VideoFitMode::Cover,
+                align_x: f32::NAN,
+                align_y: 2.5,
+                speed: 1.0,
+                muted: true,
+                volume: 0.7,
+            },
+            render_scale: 1.0,
+            fps_limit: 0,
+        }
+        .sanitized();
+        match clamped.wallpaper {
+            WallpaperSpec::Video {
+                align_x, align_y, ..
+            } => {
+                assert!((align_x - 0.5).abs() < 1e-5);
+                assert!((align_y - 1.0).abs() < 1e-5);
+            }
+            other => panic!("expected Video spec, got {other:?}"),
         }
     }
 }
