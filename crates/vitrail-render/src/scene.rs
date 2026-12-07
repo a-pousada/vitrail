@@ -1,4 +1,5 @@
 use crate::audio_fft::{AudioSpectrumFrame, DemandAudioMonitor};
+use crate::gpu::SharedGpuTexture;
 use crate::particles::{
     PARTICLE_WGSL, ParticleRuntimeOverrides, ParticleSystemInstance, ParticleUniforms,
     ParticleVertex, generate_soft_radial_glow_rgba,
@@ -17,6 +18,7 @@ use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 use vitrail_format::mdl::{MdlAnimPlayback, MdlMesh};
@@ -39,6 +41,12 @@ pub const SCENE_BLIT_WGSL: &str = include_str!("shaders/scene_blit.wgsl");
 
 const MAX_SCENE_FBO_DIM: u32 = 3840;
 const MAX_EFFECT_FBO_DIM: u32 = 2048;
+/// Cap uncompressed RGBA8 texture uploads (e.g. 8000x7800 spritesheets = 238 MiB each)
+/// at 4096px while preserving original logical `tex_width`/`tex_height` for normalized UVs.
+const MAX_UPLOAD_RGBA8_DIM: u32 = 4096;
+/// Submit and drain `wgpu` texture staging buffers after uploading this many bytes so
+/// large 4K scenes do not pile up gigabytes of transient staging memory at once.
+const TEXTURE_UPLOAD_FLUSH_BYTES: usize = 64 * 1024 * 1024;
 const QUAD_UBO_STRIDE: u64 = 256;
 const MAX_QUAD_DRAWS: usize = 2048;
 const MAX_PARTICLE_DRAWS: usize = 256;
@@ -273,6 +281,7 @@ struct ObjectHierarchyNode {
     origin: [f32; 3],
     scale: [f32; 3],
     angles: [f32; 3],
+    parallax_depth: [f32; 2],
     origin_prop: vitrail_format::SceneValue<String>,
     scale_prop: vitrail_format::SceneValue<String>,
     angles_prop: vitrail_format::SceneValue<String>,
@@ -287,7 +296,7 @@ struct GpuPuppetBuffers {
 }
 
 struct GpuTexEntry {
-    _texture: wgpu::Texture,
+    shared: Arc<SharedGpuTexture>,
     view: wgpu::TextureView,
     tex_width: u32,
     tex_height: u32,
@@ -299,6 +308,51 @@ struct GpuTexEntry {
     clamp_uvs: bool,
     nearest: bool,
     video_driver: Option<VideoWallpaper>,
+}
+
+impl GpuTexEntry {
+    fn from_shared(shared: Arc<SharedGpuTexture>, video_driver: Option<VideoWallpaper>) -> Self {
+        let view = shared.view.clone();
+        Self {
+            tex_width: shared.tex_width,
+            tex_height: shared.tex_height,
+            img_width: shared.img_width,
+            img_height: shared.img_height,
+            tex0_format: shared.tex0_format,
+            clamp_uvs: shared.clamp_uvs,
+            nearest: shared.nearest,
+            shared,
+            view,
+            video_driver,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        texture: wgpu::Texture,
+        tex_width: u32,
+        tex_height: u32,
+        img_width: u32,
+        img_height: u32,
+        tex0_format: u32,
+        clamp_uvs: bool,
+        nearest: bool,
+        video_driver: Option<VideoWallpaper>,
+    ) -> Self {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shared = Arc::new(SharedGpuTexture {
+            texture,
+            view,
+            tex_width,
+            tex_height,
+            img_width,
+            img_height,
+            tex0_format,
+            clamp_uvs,
+            nearest,
+        });
+        Self::from_shared(shared, video_driver)
+    }
 }
 
 struct GpuEffectPass {
@@ -522,14 +576,64 @@ fn create_render_target(gpu: &GpuContext, label: &str, width: u32, height: u32) 
     }
 }
 
+fn downscale_rgba8_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+    if src.len() < sw * sh * 4 {
+        return out;
+    }
+
+    let x_scale = sw as f32 / dw as f32;
+    let y_scale = sh as f32 / dh as f32;
+    let max_x = sw - 1;
+    let max_y = sh - 1;
+
+    for dy in 0..dh {
+        let fy = ((dy as f32 + 0.5) * y_scale - 0.5).clamp(0.0, max_y as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = fy - y0 as f32;
+        let wy0 = 1.0 - wy;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let dst_row = dy * dw * 4;
+
+        for dx in 0..dw {
+            let fx = ((dx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, max_x as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let wx = fx - x0 as f32;
+            let wx0 = 1.0 - wx;
+
+            let i00 = row0 + x0 * 4;
+            let i10 = row0 + x1 * 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let di = dst_row + dx * 4;
+
+            for c in 0..4 {
+                let top = src[i00 + c] as f32 * wx0 + src[i10 + c] as f32 * wx;
+                let bot = src[i01 + c] as f32 * wx0 + src[i11 + c] as f32 * wx;
+                out[di + c] = (top * wy0 + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn upload_tex_image(
     gpu: &GpuContext,
     label: &str,
     tex: &TexImage,
     video_pool: &SharedVideoPool,
-) -> Result<GpuTexEntry> {
+) -> Result<(GpuTexEntry, usize)> {
     let clamp_uvs = tex.flags.clamp_uvs();
     let nearest = tex.flags.no_interpolation();
+    let gpu_max_dim = gpu.device.limits().max_texture_dimension_2d;
+    let max_rgba_dim = gpu_max_dim.min(MAX_UPLOAD_RGBA8_DIM);
 
     match &tex.payload {
         TexPayload::EmbeddedMp4(mp4_bytes) => {
@@ -560,36 +664,55 @@ fn upload_tex_image(
             };
             let video_driver = VideoWallpaper::from_spec(&video_spec, video_pool).ok();
             let rt = create_render_target(gpu, label, w, h);
-            Ok(GpuTexEntry {
-                _texture: rt._texture,
-                view: rt.view,
-                tex_width: w,
-                tex_height: h,
-                img_width: w,
-                img_height: h,
-                tex0_format: 0,
-                clamp_uvs,
-                nearest,
-                video_driver,
-            })
+            Ok((
+                GpuTexEntry::from_parts(
+                    rt._texture,
+                    w,
+                    h,
+                    w,
+                    h,
+                    0,
+                    clamp_uvs,
+                    nearest,
+                    video_driver,
+                ),
+                0,
+            ))
         }
         TexPayload::EmbeddedImage(bytes) => {
-            let (w, h, rgba) = TexImage::decode_embedded_rgba8(bytes)
+            let (orig_w, orig_h, rgba) = TexImage::decode_embedded_rgba8(bytes)
                 .with_context(|| format!("decoding embedded raster texture {label}"))?;
-            let texture = upload_rgba8_texture(gpu, label, w, h, &rgba);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            Ok(GpuTexEntry {
-                _texture: texture,
-                view,
-                tex_width: w,
-                tex_height: h,
-                img_width: tex.image_width.min(w).max(1),
-                img_height: tex.image_height.min(h).max(1),
-                tex0_format: 0,
-                clamp_uvs,
-                nearest,
-                video_driver: None,
-            })
+            let (up_w, up_h, up_rgba) = if orig_w > max_rgba_dim || orig_h > max_rgba_dim {
+                let (dw, dh) = scaled_fbo_dims(orig_w, orig_h, max_rgba_dim);
+                debug!(
+                    texture = %label,
+                    orig_w,
+                    orig_h,
+                    dw,
+                    dh,
+                    "downscaling oversized embedded RGBA8 texture to save VRAM"
+                );
+                let scaled = downscale_rgba8_bilinear(&rgba, orig_w, orig_h, dw, dh);
+                (dw, dh, std::borrow::Cow::Owned(scaled))
+            } else {
+                (orig_w, orig_h, std::borrow::Cow::Borrowed(rgba.as_slice()))
+            };
+            let texture = try_upload_rgba8_texture(gpu, label, up_w, up_h, &up_rgba)?;
+            let uploaded_bytes = up_rgba.len();
+            Ok((
+                GpuTexEntry::from_parts(
+                    texture,
+                    orig_w,
+                    orig_h,
+                    tex.image_width.min(orig_w).max(1),
+                    tex.image_height.min(orig_h).max(1),
+                    0,
+                    clamp_uvs,
+                    nearest,
+                    None,
+                ),
+                uploaded_bytes,
+            ))
         }
         TexPayload::GpuMipmaps { format, mipmaps } => {
             let mip = mipmaps.first().context("TEX GpuMipmaps missing level 0")?;
@@ -597,18 +720,21 @@ fn upload_tex_image(
             let h = mip.height.max(1);
 
             if format.is_block_compressed() {
-                if gpu.supports_bc_compression {
+                let block_bytes = format.block_size_bytes().unwrap_or(16);
+                let blocks_x = w.div_ceil(4).max(1);
+                let blocks_y = h.div_ceil(4).max(1);
+                let aligned_w = blocks_x * 4;
+                let aligned_h = blocks_y * 4;
+                if gpu.supports_bc_compression
+                    && aligned_w <= gpu_max_dim
+                    && aligned_h <= gpu_max_dim
+                {
                     let wgpu_fmt = match format {
                         TexFormat::Dxt1 => wgpu::TextureFormat::Bc1RgbaUnorm,
                         TexFormat::Dxt3 => wgpu::TextureFormat::Bc2RgbaUnorm,
                         TexFormat::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
                         _ => unreachable!(),
                     };
-                    let block_bytes = format.block_size_bytes().unwrap_or(16);
-                    let blocks_x = w.div_ceil(4).max(1);
-                    let blocks_y = h.div_ceil(4).max(1);
-                    let aligned_w = blocks_x * 4;
-                    let aligned_h = blocks_y * 4;
                     let needed = (blocks_x as usize) * (blocks_y as usize) * block_bytes;
                     let data_cow: std::borrow::Cow<'_, [u8]> = if mip.data.len() >= needed {
                         std::borrow::Cow::Borrowed(&mip.data[..needed])
@@ -619,6 +745,7 @@ fn upload_tex_image(
                         std::borrow::Cow::Owned(padded)
                     };
 
+                    let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
                         size: wgpu::Extent3d {
@@ -633,6 +760,11 @@ fn upload_tex_image(
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
                     });
+                    if let Some(err) = pollster::block_on(oom_scope.pop()) {
+                        anyhow::bail!(
+                            "GPU out of memory creating BC texture {label} ({aligned_w}x{aligned_h}): {err}"
+                        );
+                    }
                     gpu.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &texture,
@@ -652,35 +784,49 @@ fn upload_tex_image(
                             depth_or_array_layers: 1,
                         },
                     );
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    return Ok(GpuTexEntry {
-                        _texture: texture,
-                        view,
-                        tex_width: aligned_w,
-                        tex_height: aligned_h,
-                        img_width: tex.image_width.min(aligned_w).max(1),
-                        img_height: tex.image_height.min(aligned_h).max(1),
-                        tex0_format: 0,
-                        clamp_uvs,
-                        nearest,
-                        video_driver: None,
-                    });
+                    let uploaded_bytes = data_cow.len();
+                    return Ok((
+                        GpuTexEntry::from_parts(
+                            texture,
+                            aligned_w,
+                            aligned_h,
+                            tex.image_width.min(aligned_w).max(1),
+                            tex.image_height.min(aligned_h).max(1),
+                            0,
+                            clamp_uvs,
+                            nearest,
+                            None,
+                        ),
+                        uploaded_bytes,
+                    ));
                 } else {
                     let rgba = decode_bc_to_rgba8(*format, w, h, &mip.data);
-                    let texture = upload_rgba8_texture(gpu, label, w, h, &rgba);
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    return Ok(GpuTexEntry {
-                        _texture: texture,
-                        view,
-                        tex_width: w,
-                        tex_height: h,
-                        img_width: tex.image_width.min(w).max(1),
-                        img_height: tex.image_height.min(h).max(1),
-                        tex0_format: 0,
-                        clamp_uvs,
-                        nearest,
-                        video_driver: None,
-                    });
+                    let (up_w, up_h, up_rgba) = if w > max_rgba_dim || h > max_rgba_dim {
+                        let (dw, dh) = scaled_fbo_dims(w, h, max_rgba_dim);
+                        (
+                            dw,
+                            dh,
+                            std::borrow::Cow::Owned(downscale_rgba8_bilinear(&rgba, w, h, dw, dh)),
+                        )
+                    } else {
+                        (w, h, std::borrow::Cow::Borrowed(rgba.as_slice()))
+                    };
+                    let texture = try_upload_rgba8_texture(gpu, label, up_w, up_h, &up_rgba)?;
+                    let uploaded_bytes = up_rgba.len();
+                    return Ok((
+                        GpuTexEntry::from_parts(
+                            texture,
+                            w,
+                            h,
+                            tex.image_width.min(w).max(1),
+                            tex.image_height.min(h).max(1),
+                            0,
+                            clamp_uvs,
+                            nearest,
+                            None,
+                        ),
+                        uploaded_bytes,
+                    ));
                 }
             }
 
@@ -715,20 +861,32 @@ fn upload_tex_image(
                     }
                     _ => unreachable!(),
                 };
-                let texture = upload_rgba8_texture(gpu, label, w, h, &rgba);
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                return Ok(GpuTexEntry {
-                    _texture: texture,
-                    view,
-                    tex_width: w,
-                    tex_height: h,
-                    img_width: tex.image_width.min(w).max(1),
-                    img_height: tex.image_height.min(h).max(1),
-                    tex0_format,
-                    clamp_uvs,
-                    nearest,
-                    video_driver: None,
-                });
+                let (up_w, up_h, up_rgba) = if w > max_rgba_dim || h > max_rgba_dim {
+                    let (dw, dh) = scaled_fbo_dims(w, h, max_rgba_dim);
+                    (
+                        dw,
+                        dh,
+                        std::borrow::Cow::Owned(downscale_rgba8_bilinear(&rgba, w, h, dw, dh)),
+                    )
+                } else {
+                    (w, h, std::borrow::Cow::Borrowed(rgba.as_slice()))
+                };
+                let texture = try_upload_rgba8_texture(gpu, label, up_w, up_h, &up_rgba)?;
+                let uploaded_bytes = up_rgba.len();
+                return Ok((
+                    GpuTexEntry::from_parts(
+                        texture,
+                        w,
+                        h,
+                        tex.image_width.min(w).max(1),
+                        tex.image_height.min(h).max(1),
+                        tex0_format,
+                        clamp_uvs,
+                        nearest,
+                        None,
+                    ),
+                    uploaded_bytes,
+                ));
             }
 
             let (wgpu_fmt, bpp): (wgpu::TextureFormat, usize) = match format {
@@ -746,6 +904,37 @@ fn upload_tex_image(
                 std::borrow::Cow::Owned(padded)
             };
 
+            if wgpu_fmt == wgpu::TextureFormat::Rgba8Unorm && (w > max_rgba_dim || h > max_rgba_dim)
+            {
+                let (dw, dh) = scaled_fbo_dims(w, h, max_rgba_dim);
+                debug!(
+                    texture = %label,
+                    orig_w = w,
+                    orig_h = h,
+                    dw,
+                    dh,
+                    "downscaling oversized raw RGBA8 texture to save VRAM"
+                );
+                let scaled = downscale_rgba8_bilinear(&data_cow, w, h, dw, dh);
+                let texture = try_upload_rgba8_texture(gpu, label, dw, dh, &scaled)?;
+                let uploaded_bytes = scaled.len();
+                return Ok((
+                    GpuTexEntry::from_parts(
+                        texture,
+                        w,
+                        h,
+                        tex.image_width.min(w).max(1),
+                        tex.image_height.min(h).max(1),
+                        0,
+                        clamp_uvs,
+                        nearest,
+                        None,
+                    ),
+                    uploaded_bytes,
+                ));
+            }
+
+            let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -760,6 +949,9 @@ fn upload_tex_image(
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
+            if let Some(err) = pollster::block_on(oom_scope.pop()) {
+                anyhow::bail!("GPU out of memory creating raw texture {label} ({w}x{h}): {err}");
+            }
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -779,21 +971,72 @@ fn upload_tex_image(
                     depth_or_array_layers: 1,
                 },
             );
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            Ok(GpuTexEntry {
-                _texture: texture,
-                view,
-                tex_width: w,
-                tex_height: h,
-                img_width: tex.image_width.min(w).max(1),
-                img_height: tex.image_height.min(h).max(1),
-                tex0_format: 0,
-                clamp_uvs,
-                nearest,
-                video_driver: None,
-            })
+            let uploaded_bytes = data_cow.len();
+            Ok((
+                GpuTexEntry::from_parts(
+                    texture,
+                    w,
+                    h,
+                    tex.image_width.min(w).max(1),
+                    tex.image_height.min(h).max(1),
+                    0,
+                    clamp_uvs,
+                    nearest,
+                    None,
+                ),
+                uploaded_bytes,
+            ))
         }
     }
+}
+
+fn try_upload_rgba8_texture(
+    gpu: &GpuContext,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<wgpu::Texture> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    if let Some(err) = pollster::block_on(oom_scope.pop()) {
+        anyhow::bail!("GPU out of memory creating RGBA8 texture {label} ({w}x{h}): {err}");
+    }
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(texture)
 }
 
 fn upload_rgba8_texture(
@@ -1384,6 +1627,7 @@ impl SceneWallpaper {
                 origin,
                 scale,
                 angles,
+                parallax_depth,
                 origin_prop: obj.origin.clone(),
                 scale_prop: obj.scale.clone(),
                 angles_prop: obj.angles.clone(),
@@ -2236,7 +2480,7 @@ impl SceneWallpaper {
             {
                 gpu.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &entry._texture,
+                        texture: &entry.shared.texture,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
@@ -2255,21 +2499,9 @@ impl SceneWallpaper {
                 );
             } else {
                 let tex = upload_rgba8_texture(gpu, &tl.tex_key, w, h, &tl.current_rgba.rgba);
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 state.textures.insert(
                     tl.tex_key.clone(),
-                    GpuTexEntry {
-                        _texture: tex,
-                        view,
-                        tex_width: w,
-                        tex_height: h,
-                        img_width: w,
-                        img_height: h,
-                        tex0_format: 0,
-                        clamp_uvs: true,
-                        nearest: false,
-                        video_driver: None,
-                    },
+                    GpuTexEntry::from_parts(tex, w, h, w, h, 0, true, false, None),
                 );
             }
             tl.dirty = false;
@@ -2533,52 +2765,47 @@ impl SceneWallpaper {
                 1,
                 &[255, 255, 255, 255],
             );
-            let solid_view = solid_tex.create_view(&wgpu::TextureViewDescriptor::default());
             textures.insert(
                 SOLID_WHITE_TEX_KEY.to_string(),
-                GpuTexEntry {
-                    _texture: solid_tex,
-                    view: solid_view,
-                    tex_width: 1,
-                    tex_height: 1,
-                    img_width: 1,
-                    img_height: 1,
-                    tex0_format: 0,
-                    clamp_uvs: true,
-                    nearest: false,
-                    video_driver: None,
-                },
+                GpuTexEntry::from_parts(solid_tex, 1, 1, 1, 1, 0, true, false, None),
             );
 
             let glow_rgba = generate_soft_radial_glow_rgba(64);
             let glow_tex =
                 upload_rgba8_texture(gpu, "vitrail-scene-particle-glow", 64, 64, &glow_rgba);
-            let glow_view = glow_tex.create_view(&wgpu::TextureViewDescriptor::default());
             textures.insert(
                 PARTICLE_GLOW_TEX_KEY.to_string(),
-                GpuTexEntry {
-                    _texture: glow_tex,
-                    view: glow_view,
-                    tex_width: 64,
-                    tex_height: 64,
-                    img_width: 64,
-                    img_height: 64,
-                    tex0_format: 0,
-                    clamp_uvs: true,
-                    nearest: false,
-                    video_driver: None,
-                },
+                GpuTexEntry::from_parts(glow_tex, 64, 64, 64, 64, 0, true, false, None),
             );
         }
+        let mut pending_upload_bytes: usize = 0;
         for (vpath, tex_img) in &self.raw_textures {
+            let is_cacheable = !matches!(tex_img.payload, TexPayload::EmbeddedMp4(_));
+            if is_cacheable && let Some(shared) = gpu.get_cached_scene_texture(&self.path, vpath) {
+                textures.insert(vpath.clone(), GpuTexEntry::from_shared(shared, None));
+                continue;
+            }
             match upload_tex_image(gpu, vpath, tex_img, &self.video_pool) {
-                Ok(entry) => {
+                Ok((entry, uploaded_bytes)) => {
+                    if is_cacheable {
+                        gpu.cache_scene_texture(self.path.clone(), vpath.clone(), &entry.shared);
+                    }
                     textures.insert(vpath.clone(), entry);
+                    pending_upload_bytes += uploaded_bytes;
+                    if pending_upload_bytes >= TEXTURE_UPLOAD_FLUSH_BYTES {
+                        gpu.queue.submit([]);
+                        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                        pending_upload_bytes = 0;
+                    }
                 }
                 Err(err) => {
                     warn!(texture = %vpath, %err, "failed to upload scene texture to GPU");
                 }
             }
+        }
+        if pending_upload_bytes > 0 {
+            gpu.queue.submit([]);
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         }
         for tl in &mut self.text_layers {
             let tex = upload_rgba8_texture(
@@ -2588,21 +2815,19 @@ impl SceneWallpaper {
                 tl.current_rgba.height,
                 &tl.current_rgba.rgba,
             );
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             textures.insert(
                 tl.tex_key.clone(),
-                GpuTexEntry {
-                    _texture: tex,
-                    view,
-                    tex_width: tl.current_rgba.width,
-                    tex_height: tl.current_rgba.height,
-                    img_width: tl.current_rgba.width,
-                    img_height: tl.current_rgba.height,
-                    tex0_format: 0,
-                    clamp_uvs: true,
-                    nearest: false,
-                    video_driver: None,
-                },
+                GpuTexEntry::from_parts(
+                    tex,
+                    tl.current_rgba.width,
+                    tl.current_rgba.height,
+                    tl.current_rgba.width,
+                    tl.current_rgba.height,
+                    0,
+                    true,
+                    false,
+                    None,
+                ),
             );
             tl.dirty = false;
         }
@@ -3114,6 +3339,43 @@ impl SceneWallpaper {
             color,
         )
     }
+
+    /// Resolves effective camera parallax depth for `obj_idx`.
+    ///
+    /// In Wallpaper Engine, parented children (including puppet bone attachments) move
+    /// rigidly with their root ancestor's parallax depth rather than applying an
+    /// independent `[1, 1]` shift that would detach them from their parent.
+    fn effective_parallax_depth(&self, obj_idx: usize, fallback: [f32; 2]) -> [f32; 2] {
+        resolve_root_parallax_depth(&self.hierarchy, obj_idx, fallback)
+    }
+}
+
+fn resolve_root_parallax_depth(
+    hierarchy: &[ObjectHierarchyNode],
+    obj_idx: usize,
+    fallback: [f32; 2],
+) -> [f32; 2] {
+    let Some(mut cur) = hierarchy.get(obj_idx) else {
+        return fallback;
+    };
+    let mut cur_idx = obj_idx;
+    let mut depth = 0;
+    while let Some(pidx) = cur.parent_idx {
+        if depth >= 16 || pidx == cur_idx || pidx == obj_idx {
+            break;
+        }
+        let Some(pnode) = hierarchy.get(pidx) else {
+            break;
+        };
+        cur = pnode;
+        cur_idx = pidx;
+        depth += 1;
+    }
+    cur.parallax_depth
+}
+
+fn compute_parallax_travel(ortho_dim: f32, cover_hidden: f32, parallax_amount: f32) -> f32 {
+    ortho_dim * cover_hidden.max(0.12) * parallax_amount.max(0.0)
 }
 
 fn resolve_particle_overrides(
@@ -3543,8 +3805,8 @@ impl WallpaperInstance for SceneWallpaper {
             screen_uv_to_scene_uv(self.pointer_target, surf_aspect, scene_aspect, self.fit);
         let pointer_world_x = scene_pointer_uv[0] * ortho_w;
         let pointer_world_y = (1.0 - scene_pointer_uv[1]) * ortho_h;
-        let travel_x = (ortho_w * cover_hidden_x).max(ortho_w * 0.12 * parallax_amount);
-        let travel_y = (ortho_h * cover_hidden_y).max(ortho_h * 0.12 * parallax_amount);
+        let travel_x = compute_parallax_travel(ortho_w, cover_hidden_x, parallax_amount);
+        let travel_y = compute_parallax_travel(ortho_h, cover_hidden_y, parallax_amount);
 
         let mut quad_draw_slot = 0usize;
         let mut particle_draw_slot = 0usize;
@@ -3584,11 +3846,13 @@ impl WallpaperInstance for SceneWallpaper {
                         continue;
                     };
 
+                    let part_pdepth =
+                        self.effective_parallax_depth(part.obj_idx, part.parallax_depth);
                     let px_off = if parallax_on {
                         -(self.pointer_smoothed[0] - 0.5)
                             * travel_x
                             * parallax_mouse
-                            * part.parallax_depth[0]
+                            * part_pdepth[0]
                     } else {
                         0.0
                     };
@@ -3596,7 +3860,7 @@ impl WallpaperInstance for SceneWallpaper {
                         (self.pointer_smoothed[1] - 0.5)
                             * travel_y
                             * parallax_mouse
-                            * part.parallax_depth[1]
+                            * part_pdepth[1]
                     } else {
                         0.0
                     };
@@ -3706,11 +3970,16 @@ impl WallpaperInstance for SceneWallpaper {
                         continue;
                     };
 
+                    let layer_pdepth = if layer.is_fullscreen_post {
+                        [0.0, 0.0]
+                    } else {
+                        self.effective_parallax_depth(layer.obj_idx, layer.parallax_depth)
+                    };
                     let px_off = if parallax_on {
                         -(self.pointer_smoothed[0] - 0.5)
                             * travel_x
                             * parallax_mouse
-                            * layer.parallax_depth[0]
+                            * layer_pdepth[0]
                     } else {
                         0.0
                     };
@@ -3718,7 +3987,7 @@ impl WallpaperInstance for SceneWallpaper {
                         (self.pointer_smoothed[1] - 0.5)
                             * travel_y
                             * parallax_mouse
-                            * layer.parallax_depth[1]
+                            * layer_pdepth[1]
                     } else {
                         0.0
                     };
@@ -4454,3 +4723,74 @@ impl WallpaperInstance for SceneWallpaper {
 
 #[allow(dead_code)]
 fn _keep_tex_flags_imported(_: TexFlags) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscale_rgba8_bilinear_preserves_bounds_and_channels() {
+        // 4x2 checkerboard of solid red and solid blue with varying alpha.
+        let mut src = Vec::with_capacity(4 * 2 * 4);
+        for y in 0..2 {
+            for x in 0..4 {
+                if x < 2 {
+                    src.extend_from_slice(&[200, 40, 20, if y == 0 { 255 } else { 128 }]);
+                } else {
+                    src.extend_from_slice(&[20, 40, 200, 255]);
+                }
+            }
+        }
+        let dst = downscale_rgba8_bilinear(&src, 4, 2, 2, 1);
+        assert_eq!(dst.len(), 2 * 4);
+        // Left output pixel averages the left 2x2 red block
+        assert_eq!(dst[0], 200);
+        assert_eq!(dst[1], 40);
+        assert_eq!(dst[2], 20);
+        assert!(dst[3] >= 190 && dst[3] <= 193);
+        // Right output pixel averages the right 2x2 blue block
+        assert_eq!(dst[4], 20);
+        assert_eq!(dst[5], 40);
+        assert_eq!(dst[6], 200);
+        assert_eq!(dst[7], 255);
+    }
+
+    #[test]
+    fn parented_layers_inherit_root_parallax_and_travel_scales_by_amount() {
+        let mk_node = |parent_idx, parallax_depth| ObjectHierarchyNode {
+            parent_idx,
+            attachment: None,
+            origin: [0.0; 3],
+            scale: [1.0; 3],
+            angles: [0.0; 3],
+            parallax_depth,
+            origin_prop: vitrail_format::SceneValue::default(),
+            scale_prop: vitrail_format::SceneValue::default(),
+            angles_prop: vitrail_format::SceneValue::default(),
+            visible_prop: vitrail_format::SceneValue::default(),
+            alpha_prop: vitrail_format::SceneValue::default(),
+        };
+        let hierarchy = vec![
+            mk_node(None, [0.0, 0.0]),
+            mk_node(Some(0), [1.0, 1.0]),
+            mk_node(Some(1), [0.5, 0.5]),
+            mk_node(None, [0.75, 0.25]),
+        ];
+        assert_eq!(
+            resolve_root_parallax_depth(&hierarchy, 1, [1.0, 1.0]),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            resolve_root_parallax_depth(&hierarchy, 2, [0.5, 0.5]),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            resolve_root_parallax_depth(&hierarchy, 3, [1.0, 1.0]),
+            [0.75, 0.25]
+        );
+        // Wide scene (cover_hidden=0.25) with 1% parallax_amount must scale down proportionally.
+        let travel_small = compute_parallax_travel(5160.0, 0.25, 0.01);
+        assert!((travel_small - 12.9).abs() < 0.1);
+        assert_eq!(compute_parallax_travel(5160.0, 0.25, 0.0), 0.0);
+    }
+}

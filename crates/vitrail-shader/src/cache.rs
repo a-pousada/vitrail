@@ -3,7 +3,7 @@ use directories::ProjectDirs;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const COMPILER_CACHE_VERSION: &str = "vitrail-shader-v7";
+pub const COMPILER_CACHE_VERSION: &str = "vitrail-shader-v8";
 
 pub fn default_shader_cache_dir() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("org", "vitrail", "vitrail") {

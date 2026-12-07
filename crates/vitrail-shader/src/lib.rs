@@ -255,4 +255,42 @@ void main() {
             .expect("compile HLSL bool*float and vec2->float shader");
         assert!(compiled.frag_wgsl.contains("@fragment"));
     }
+
+    #[test]
+    fn compiles_hlsl_local_init_splat_vec_binary_truncation_and_vec_blend_opacity() {
+        let vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec2 g_Scale;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec4 v_PointerUV;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_PointerUV = vec4(a_TexCoord, 0.0, 1.0);
+    vec2 da = v_PointerUV * g_Scale * 0.001;
+    v_TexCoord = a_TexCoord + da;
+}
+"#;
+        let frag = r#"
+#include "common.h"
+#include "common_blending.h"
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+vec2 helper(vec2 uv) {
+    vec2 radial = 0.0, bias = 0.5;
+    return uv + radial + bias;
+}
+void main() {
+    vec4 scene = texSample2D(g_Texture0, helper(v_TexCoord));
+    vec2 waveCoord = v_TexCoord;
+    vec3 outCol = ApplyBlending(0, scene.rgb, vec3(1.0), 0.5 * waveCoord);
+    gl_FragColor = vec4(outCol, scene.a);
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile HLSL local init splat, vec4*vec2, and vec2 blend opacity");
+        assert!(compiled.vert_wgsl.contains("@vertex"));
+        assert!(compiled.frag_wgsl.contains("@fragment"));
+    }
 }

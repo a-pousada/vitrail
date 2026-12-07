@@ -1,4 +1,4 @@
-use crate::stdlib::clean_room_include;
+use crate::stdlib::{clean_room_include, clean_room_include_postlude};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -304,6 +304,9 @@ where
                     out.push_str(path);
                     out.push('\n');
                     expand_includes(&content, include_loader, depth + 1, out);
+                    if let Some(postlude) = clean_room_include_postlude(path) {
+                        out.push_str(postlude);
+                    }
                     out.push_str("\n// end include ");
                     out.push_str(path);
                     out.push('\n');

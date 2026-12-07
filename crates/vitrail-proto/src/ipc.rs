@@ -95,7 +95,7 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> Resu
 
 pub fn send_request(socket_path: &Path, request: &Request) -> Result<Response, IpcError> {
     let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     write_frame(&mut stream, request)?;
     read_frame(&mut stream)

@@ -203,6 +203,21 @@ vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, float opacity) {
 }
 "#;
 
+const CLEAN_BLENDING_POSTLUDE_H: &str = r#"
+#ifndef VITRAIL_APPLY_BLENDING_VEC_OVERLOADS
+#define VITRAIL_APPLY_BLENDING_VEC_OVERLOADS 1
+vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, vec2 opacity) {
+    return ApplyBlending(mode, bg, fg, opacity.x);
+}
+vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, vec3 opacity) {
+    return ApplyBlending(mode, bg, fg, opacity.x);
+}
+vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, vec4 opacity) {
+    return ApplyBlending(mode, bg, fg, opacity.x);
+}
+#endif
+"#;
+
 const CLEAN_FRAGMENT_H: &str = r#"
 float ConvertSampleR8(vec4 sampleVal) { return sampleVal.r; }
 vec2 ConvertSampleRG88(vec4 sampleVal) { return sampleVal.rg; }
@@ -225,6 +240,19 @@ vec2 ComputeFoliageOffset(vec2 uv, float time, float speed, float strength, floa
     return vec2(sway, 0.0);
 }
 "#;
+
+pub fn clean_room_include_postlude(name: &str) -> Option<&'static str> {
+    let clean = name
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let leaf = clean.rsplit('/').next().unwrap_or(&clean);
+    match leaf {
+        "common_blending.h" => Some(CLEAN_BLENDING_POSTLUDE_H),
+        _ => None,
+    }
+}
 
 pub fn clean_room_include(name: &str) -> Option<&'static str> {
     let clean = name
