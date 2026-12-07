@@ -157,6 +157,38 @@ impl TextRasterizer {
         let line_height = (font_size * 1.25).ceil();
         let padding = style.padding.clamp(0.0, 256.0);
 
+        if self.font_system.db().is_empty() {
+            let out_w = (if target_size[0] > 1.0 {
+                target_size[0].ceil() as u32
+            } else {
+                (padding * 2.0).ceil().max(1.0) as u32
+            })
+            .clamp(1, 4096);
+            let out_h = (if target_size[1] > 1.0 {
+                target_size[1].ceil() as u32
+            } else {
+                (line_height + padding * 2.0).ceil().max(1.0) as u32
+            })
+            .clamp(1, 4096);
+            let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+            if style.opaque_background {
+                let br = (style.background_color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let bg = (style.background_color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let bb = (style.background_color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[0] = br;
+                    px[1] = bg;
+                    px[2] = bb;
+                    px[3] = 255;
+                }
+            }
+            return RasterizedText {
+                width: out_w,
+                height: out_h,
+                rgba,
+            };
+        }
+
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
         let wrap_width = style.max_width.filter(|&w| w > 1.0).or_else(|| {
             (target_size[0] > 1.0).then_some((target_size[0] - padding * 2.0).max(1.0))
