@@ -411,6 +411,19 @@ impl DaemonState {
                                 ro.last_pointer = normalized;
                             }
                         }
+                        WaylandEvent::PointerClick {
+                            output_id,
+                            normalized,
+                        } => {
+                            let key = OutputKey::Wayland(output_id);
+                            if let Some(ro) = self.render_outputs.get_mut(&key) {
+                                ro.last_pointer = normalized;
+                                if let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
+                                {
+                                    instance.on_pointer_click(normalized);
+                                }
+                            }
+                        }
                         WaylandEvent::ToplevelsChanged => {
                             toplevels_changed = true;
                         }

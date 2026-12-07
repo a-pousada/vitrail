@@ -55,6 +55,10 @@ pub enum WaylandEvent {
         inside: bool,
         normalized: [f32; 2],
     },
+    PointerClick {
+        output_id: ObjectId,
+        normalized: [f32; 2],
+    },
     ToplevelsChanged,
 }
 
@@ -730,6 +734,14 @@ impl PointerHandler for WaylandAppState {
                         output_id,
                         inside: false,
                         normalized: handle.direct_pointer_norm,
+                    });
+                }
+                PointerEventKind::Press { button: 0x110, .. } => {
+                    handle.direct_pointer_inside = true;
+                    handle.direct_pointer_norm = norm;
+                    self.pending_events.push(WaylandEvent::PointerClick {
+                        output_id,
+                        normalized: norm,
                     });
                 }
                 _ => {}

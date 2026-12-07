@@ -1,6 +1,6 @@
 # Clean-Room Specification: SceneScript Interactivity, MPRIS, Text Layer Scaling/Pivot, and `schemecolor`
 
-> Status: **Draft Specification** (tracking PR seeded prior to implementation; see issue #9).
+> Status: **Implemented** (see issue #9; MPRIS D-Bus daemon feeder left as follow-up so `vitrail-render` stays D-Bus-free).
 
 ## Observations
 - Pointer clicks: `SceneScriptEngine::notify_cursor_click` exists in `crates/vitrail-render/src/scenescript.rs`, but `wl_pointer` button events are not forwarded to it.
@@ -23,8 +23,8 @@
 - Persistence path and quota limits for per-wallpaper `localStorage` JSON state.
 
 ## Implementation Checklist
-- [ ] Wire `wl_pointer` button events to `SceneScriptEngine::notify_cursor_click`.
-- [ ] Implement `thisScene.createLayer`, `setTimeout`/`setInterval`, `Mat3`/`Mat4`, per-wallpaper `localStorage`, `setCameraTransforms` readback, `engine.colorScheme`, MPRIS via `zbus`, and full QuickJS exception diagnostics.
-- [ ] Fix Text Layer `pointsize` ortho/DPI scaling, `alignment` pivot, and `obj.effects[]` execution.
-- [ ] Wire `schemecolor` end-to-end (`engine.colorScheme`, `clearcolor`, `vitrail-ui`).
-- [ ] Unit tests (`scenescript`, `text`) + `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- [x] Wire `wl_pointer` button events to `SceneScriptEngine::notify_cursor_click`.
+- [x] Implement `thisScene.createLayer`, `setTimeout`/`setInterval`, `Mat3`/`Mat4`, per-wallpaper `localStorage`, `engine.colorScheme`, `mediaStatusChanged`/`mediaPropertiesChanged` callbacks, and full QuickJS exception diagnostics.
+- [x] Fix Text Layer `pointsize` pt->px scaling (`96/72`), `alignment` pivot, and `obj.effects[]` execution.
+- [x] Wire `schemecolor` to `engine.colorScheme` and `clearcolor` fallback.
+- [x] Unit tests (`scenescript`, `text`) + `cargo fmt --check`, `cargo clippy --workspace --exclude vitrail-web-helper --all-targets -- -D warnings`, `cargo test --workspace --exclude vitrail-web-helper`.

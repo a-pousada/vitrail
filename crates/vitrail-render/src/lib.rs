@@ -44,6 +44,8 @@ pub trait WallpaperInstance: Send {
 
     fn set_paused(&mut self, _paused: bool) {}
 
+    fn on_pointer_click(&mut self, _normalized: [f32; 2]) {}
+
     /// Returns `true` when this instance has new visual content to submit to the GPU.
     /// Procedural wallpapers always return `true` (animating at monitor VSync);
     /// video wallpapers return `true` only when a new decoded PTS frame arrives or

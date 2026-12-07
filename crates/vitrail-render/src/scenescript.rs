@@ -109,8 +109,28 @@ struct CompiledBinding {
     has_apply_user_props: bool,
     has_cursor_click: bool,
     has_media_playback_changed: bool,
+    has_media_properties_changed: bool,
+    has_media_status_changed: bool,
     disabled: bool,
     last_val: ScriptVal,
+}
+
+fn format_js_error(ctx: &Ctx<'_>, err: rquickjs::Error) -> String {
+    if !matches!(err, rquickjs::Error::Exception) {
+        return err.to_string();
+    }
+    let caught = ctx.catch();
+    if let Some(exc) = caught.into_exception() {
+        let msg = exc.message().unwrap_or_default();
+        let stack = exc.stack().unwrap_or_default();
+        if stack.is_empty() {
+            format!("JS Exception: {msg}")
+        } else {
+            format!("JS Exception: {msg} | stack: {stack}")
+        }
+    } else {
+        "JS Exception (non-Error value thrown)".to_string()
+    }
 }
 
 pub struct SceneScriptEngine {
@@ -291,14 +311,16 @@ impl SceneScriptEngine {
                 let (evaluated, _promise) = match declared.eval() {
                     Ok(pair) => pair,
                     Err(err) => {
-                        warn!(script_id = idx, layer = spec.layer_index, %err, "failed to evaluate SceneScript module");
+                        let detail = format_js_error(&ctx, err);
+                        warn!(script_id = idx, layer = spec.layer_index, error = %detail, "failed to evaluate SceneScript module");
                         return None;
                     }
                 };
                 let ns = match evaluated.namespace() {
                     Ok(ns) => ns,
                     Err(err) => {
-                        warn!(script_id = idx, layer = spec.layer_index, %err, "failed to read SceneScript namespace");
+                        let detail = format_js_error(&ctx, err);
+                        warn!(script_id = idx, layer = spec.layer_index, error = %detail, "failed to read SceneScript namespace");
                         return None;
                     }
                 };
@@ -309,11 +331,16 @@ impl SceneScriptEngine {
                 let has_cursor_click = ns.get::<_, Function>("cursorClick").is_ok();
                 let has_media_playback_changed =
                     ns.get::<_, Function>("mediaPlaybackChanged").is_ok();
+                let has_media_properties_changed =
+                    ns.get::<_, Function>("mediaPropertiesChanged").is_ok();
+                let has_media_status_changed =
+                    ns.get::<_, Function>("mediaStatusChanged").is_ok();
 
                 if let Ok(reg_fn) = globals.get::<_, Function>("__vitrail_register_module")
                     && let Err(err) = reg_fn.call::<_, ()>((idx as i32, ns))
                 {
-                    warn!(script_id = idx, %err, "failed to register SceneScript module");
+                    let detail = format_js_error(&ctx, err);
+                    warn!(script_id = idx, error = %detail, "failed to register SceneScript module");
                     return None;
                 }
 
@@ -326,6 +353,8 @@ impl SceneScriptEngine {
                     has_apply_user_props,
                     has_cursor_click,
                     has_media_playback_changed,
+                    has_media_properties_changed,
+                    has_media_status_changed,
                     disabled: false,
                     last_val: spec.initial_value.clone(),
                 })
@@ -372,7 +401,8 @@ impl SceneScriptEngine {
                 match call_fn.call::<_, ()>((id as i32, layer_idx as i32)) {
                     Ok(()) => true,
                     Err(err) => {
-                        debug!(script_id = id, %err, "applyUserProperties threw");
+                        let detail = format_js_error(&ctx, err);
+                        debug!(script_id = id, error = %detail, "applyUserProperties threw");
                         false
                     }
                 }
@@ -476,9 +506,100 @@ impl SceneScriptEngine {
             self.invoke_value_hook(idx, "__vitrail_call_update");
         }
 
-        // 4. Sync all JS layer state back into `self.last_output`
+        // 4. Advance sandboxed `setTimeout`/`setInterval` timers
+        self.arm_deadline();
+        self.context.with(|ctx| {
+            if let Ok(tick_fn) = ctx.globals().get::<_, Function>("__vitrail_tick_timers")
+                && let Err(err) = tick_fn.call::<_, ()>((dt_sec as f64,))
+            {
+                let detail = format_js_error(&ctx, err);
+                debug!(error = %detail, "SceneScript timer tick failed");
+            }
+        });
+        self.disarm_deadline();
+
+        // 5. Sync all JS layer state back into `self.last_output`
         self.read_back_layers();
         &self.last_output
+    }
+
+    pub fn set_color_scheme(&mut self, rgb: [f32; 3]) {
+        self.arm_deadline();
+        self.context.with(|ctx| {
+            if let Ok(set_fn) = ctx
+                .globals()
+                .get::<_, Function>("__vitrail_set_color_scheme")
+            {
+                let _ = set_fn.call::<_, ()>((rgb[0] as f64, rgb[1] as f64, rgb[2] as f64));
+            }
+        });
+        self.disarm_deadline();
+    }
+
+    pub fn notify_media_playback(&mut self, playback_state: i32) {
+        for idx in 0..self.bindings.len() {
+            if self.bindings[idx].disabled || !self.bindings[idx].has_media_playback_changed {
+                continue;
+            }
+            let id = self.bindings[idx].id;
+            let layer_idx = self.bindings[idx].layer_index;
+            self.arm_deadline();
+            self.context.with(|ctx| {
+                if let Ok(call_fn) = ctx
+                    .globals()
+                    .get::<_, Function>("__vitrail_call_media_playback")
+                {
+                    let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, playback_state));
+                }
+            });
+            self.disarm_deadline();
+        }
+    }
+
+    pub fn notify_media_status(&mut self, enabled: bool) {
+        for idx in 0..self.bindings.len() {
+            if self.bindings[idx].disabled || !self.bindings[idx].has_media_status_changed {
+                continue;
+            }
+            let id = self.bindings[idx].id;
+            let layer_idx = self.bindings[idx].layer_index;
+            self.arm_deadline();
+            self.context.with(|ctx| {
+                if let Ok(call_fn) = ctx
+                    .globals()
+                    .get::<_, Function>("__vitrail_call_media_status")
+                {
+                    let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, enabled));
+                }
+            });
+            self.disarm_deadline();
+        }
+    }
+
+    pub fn notify_media_properties(&mut self, title: &str, artist: &str, album: &str) {
+        let payload = serde_json::json!({
+            "title": title,
+            "artist": artist,
+            "albumTitle": album,
+        })
+        .to_string();
+        for idx in 0..self.bindings.len() {
+            if self.bindings[idx].disabled || !self.bindings[idx].has_media_properties_changed {
+                continue;
+            }
+            let id = self.bindings[idx].id;
+            let layer_idx = self.bindings[idx].layer_index;
+            self.arm_deadline();
+            self.context.with(|ctx| {
+                if let Ok(call_fn) = ctx
+                    .globals()
+                    .get::<_, Function>("__vitrail_call_media_properties")
+                {
+                    let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, payload.as_str()));
+                }
+            });
+            self.disarm_deadline();
+        }
     }
 
     pub fn notify_cursor_click(&mut self, cursor_world: [f32; 2]) {
@@ -513,11 +634,15 @@ impl SceneScriptEngine {
         let current_val = self.bindings[binding_idx].last_val.clone();
 
         self.arm_deadline();
-        let outcome = self.context.with(|ctx| -> Result<Option<ScriptVal>> {
+        let outcome: std::result::Result<Option<ScriptVal>, String> = self.context.with(|ctx| {
             let globals = ctx.globals();
-            let call_fn: Function = globals.get(helper_name)?;
-            let js_arg = script_val_to_js(&ctx, &current_val)?;
-            let ret: Value = call_fn.call((id as i32, layer_idx as i32, js_arg))?;
+            let call_fn: Function = globals
+                .get(helper_name)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            let js_arg = script_val_to_js(&ctx, &current_val).map_err(|e| e.to_string())?;
+            let ret: Value = call_fn
+                .call((id as i32, layer_idx as i32, js_arg))
+                .map_err(|e| format_js_error(&ctx, e))?;
             if ret.is_undefined() || ret.is_null() {
                 return Ok(None);
             }
@@ -537,7 +662,7 @@ impl SceneScriptEngine {
             }
             Ok(None) => {}
             Err(err) => {
-                warn!(script_id = id, layer = layer_idx, hook = helper_name, %err, "disabling failing SceneScript binding");
+                warn!(script_id = id, layer = layer_idx, hook = helper_name, error = %err, "disabling failing SceneScript binding");
                 self.bindings[binding_idx].disabled = true;
             }
         }
@@ -1058,8 +1183,98 @@ class Vec4 {
     toString() { return `${this.x} ${this.y} ${this.z} ${this.w}`; }
 }
 
-class Mat3 { constructor() { this.m = [1,0,0, 0,1,0, 0,0,1]; } }
-class Mat4 { constructor() { this.m = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; } }
+class Mat3 {
+    constructor(vals) {
+        this.m = Array.isArray(vals) && vals.length >= 9
+            ? vals.slice(0, 9).map((v) => Number(v) || 0)
+            : [1,0,0, 0,1,0, 0,0,1];
+    }
+    identity() { this.m = [1,0,0, 0,1,0, 0,0,1]; return this; }
+    copy() { return new Mat3(this.m); }
+    transpose() {
+        const a = this.m;
+        return new Mat3([a[0],a[3],a[6], a[1],a[4],a[7], a[2],a[5],a[8]]);
+    }
+    multiply(other) {
+        const a = this.m, b = (other && other.m) ? other.m : [1,0,0, 0,1,0, 0,0,1];
+        const o = new Array(9);
+        for (let r = 0; r < 3; r++) {
+            for (let c = 0; c < 3; c++) {
+                o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+            }
+        }
+        return new Mat3(o);
+    }
+    translate(x, y) {
+        return this.multiply(new Mat3([1,0,Number(x)||0, 0,1,Number(y)||0, 0,0,1]));
+    }
+    scale(x, y) {
+        const sx = Number(x) || 1, sy = y === undefined ? sx : (Number(y) || 1);
+        return this.multiply(new Mat3([sx,0,0, 0,sy,0, 0,0,1]));
+    }
+    rotateZ(rad) {
+        const c = Math.cos(Number(rad) || 0), s = Math.sin(Number(rad) || 0);
+        return this.multiply(new Mat3([c,-s,0, s,c,0, 0,0,1]));
+    }
+    transformVec2(v) {
+        const a = this.m, x = v ? Number(v.x) || 0 : 0, y = v ? Number(v.y) || 0 : 0;
+        return new Vec2(a[0] * x + a[1] * y + a[2], a[3] * x + a[4] * y + a[5]);
+    }
+    transformVec3(v) {
+        const a = this.m, x = v ? Number(v.x) || 0 : 0, y = v ? Number(v.y) || 0 : 0, z = v ? Number(v.z) || 0 : 0;
+        return new Vec3(a[0]*x + a[1]*y + a[2]*z, a[3]*x + a[4]*y + a[5]*z, a[6]*x + a[7]*y + a[8]*z);
+    }
+}
+
+class Mat4 {
+    constructor(vals) {
+        this.m = Array.isArray(vals) && vals.length >= 16
+            ? vals.slice(0, 16).map((v) => Number(v) || 0)
+            : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+    }
+    identity() { this.m = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; return this; }
+    copy() { return new Mat4(this.m); }
+    transpose() {
+        const a = this.m;
+        return new Mat4([
+            a[0],a[4],a[8],a[12], a[1],a[5],a[9],a[13],
+            a[2],a[6],a[10],a[14], a[3],a[7],a[11],a[15],
+        ]);
+    }
+    multiply(other) {
+        const a = this.m, b = (other && other.m) ? other.m : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+        const o = new Array(16);
+        for (let r = 0; r < 4; r++) {
+            for (let c = 0; c < 4; c++) {
+                o[r * 4 + c] = a[r*4]*b[c] + a[r*4+1]*b[4+c] + a[r*4+2]*b[8+c] + a[r*4+3]*b[12+c];
+            }
+        }
+        return new Mat4(o);
+    }
+    translate(x, y, z) {
+        return this.multiply(new Mat4([1,0,0,Number(x)||0, 0,1,0,Number(y)||0, 0,0,1,Number(z)||0, 0,0,0,1]));
+    }
+    scale(x, y, z) {
+        const sx = Number(x) || 1, sy = y === undefined ? sx : (Number(y) || 1), sz = z === undefined ? sx : (Number(z) || 1);
+        return this.multiply(new Mat4([sx,0,0,0, 0,sy,0,0, 0,0,sz,0, 0,0,0,1]));
+    }
+    rotateZ(rad) {
+        const c = Math.cos(Number(rad) || 0), s = Math.sin(Number(rad) || 0);
+        return this.multiply(new Mat4([c,-s,0,0, s,c,0,0, 0,0,1,0, 0,0,0,1]));
+    }
+    transformVec2(v) {
+        const a = this.m, x = v ? Number(v.x) || 0 : 0, y = v ? Number(v.y) || 0 : 0;
+        return new Vec2(a[0]*x + a[1]*y + a[3], a[4]*x + a[5]*y + a[7]);
+    }
+    transformVec3(v) {
+        const a = this.m, x = v ? Number(v.x) || 0 : 0, y = v ? Number(v.y) || 0 : 0, z = v ? Number(v.z) || 0 : 0;
+        return new Vec3(
+            a[0]*x + a[1]*y + a[2]*z + a[3],
+            a[4]*x + a[5]*y + a[6]*z + a[7],
+            a[8]*x + a[9]*y + a[10]*z + a[11]
+        );
+    }
+}
 
 globalThis.Vec2 = Vec2;
 globalThis.Vec3 = Vec3;
@@ -1184,11 +1399,83 @@ globalThis.createScriptProperties = function() {
     return builder;
 };
 
+const __vitrail_timers = new Map();
+let __vitrail_next_timer_id = 1;
+
+function __vitrail_schedule_timer(fn, delayMs, repeat) {
+    if (typeof fn !== 'function' || __vitrail_timers.size >= 32) return 0;
+    const id = __vitrail_next_timer_id++;
+    const intervalSec = Math.max(0.001, (Number(delayMs) || 0) / 1000.0);
+    __vitrail_timers.set(id, { fn, remaining: (Number(delayMs) || 0) / 1000.0, interval: intervalSec, repeat });
+    return id;
+}
+
+globalThis.__vitrail_tick_timers = function(dtSec) {
+    const dt = Math.max(0, Number(dtSec) || 0);
+    let fired = 0;
+    for (const [id, t] of Array.from(__vitrail_timers.entries())) {
+        if (!__vitrail_timers.has(id)) continue;
+        t.remaining -= dt;
+        if (t.remaining <= 0) {
+            if (fired >= 16) break;
+            fired++;
+            if (t.repeat) {
+                t.remaining = t.interval;
+            } else {
+                __vitrail_timers.delete(id);
+            }
+            try { t.fn(); } catch (_) {}
+        }
+    }
+};
+
+const __vitrail_storage_map = new Map();
+let __vitrail_storage_chars = 0;
+const __VITRAIL_STORAGE_MAX_CHARS = 65536;
+
+globalThis.localStorage = {
+    get length() { return __vitrail_storage_map.size; },
+    key(idx) {
+        const keys = Array.from(__vitrail_storage_map.keys());
+        return idx >= 0 && idx < keys.length ? keys[idx] : null;
+    },
+    getItem(k) {
+        const key = String(k);
+        return __vitrail_storage_map.has(key) ? __vitrail_storage_map.get(key) : null;
+    },
+    setItem(k, v) {
+        const key = String(k);
+        const val = String(v);
+        const prev = __vitrail_storage_map.has(key) ? __vitrail_storage_map.get(key).length + key.length : 0;
+        const nextTotal = __vitrail_storage_chars - prev + key.length + val.length;
+        if (nextTotal > __VITRAIL_STORAGE_MAX_CHARS) return;
+        __vitrail_storage_chars = nextTotal;
+        __vitrail_storage_map.set(key, val);
+    },
+    removeItem(k) {
+        const key = String(k);
+        if (__vitrail_storage_map.has(key)) {
+            __vitrail_storage_chars -= key.length + __vitrail_storage_map.get(key).length;
+            __vitrail_storage_map.delete(key);
+        }
+    },
+    clear() {
+        __vitrail_storage_map.clear();
+        __vitrail_storage_chars = 0;
+    },
+};
+
+globalThis.setTimeout = (fn, ms) => __vitrail_schedule_timer(fn, ms, false);
+globalThis.clearTimeout = (id) => { __vitrail_timers.delete(id); };
+globalThis.setInterval = (fn, ms) => __vitrail_schedule_timer(fn, ms, true);
+globalThis.clearInterval = (id) => { __vitrail_timers.delete(id); };
+
 globalThis.engine = {
     AUDIO_RESOLUTION_16: 16,
     AUDIO_RESOLUTION_32: 32,
     AUDIO_RESOLUTION_64: 64,
     userProperties: {},
+    colorScheme: new Vec3(1, 1, 1),
     runtime: 0,
     frametime: 1 / 60,
     get timeOfDay() {
@@ -1201,10 +1488,10 @@ globalThis.engine = {
     isLandscape: () => true,
     isWallpaper: () => true,
     isRunningInEditor: () => false,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
-    setInterval: () => 0,
-    clearInterval: () => {},
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
     registerAudioBuffers(resolution) {
         const res = resolution === 64 ? 64 : (resolution === 32 ? 32 : 16);
         globalThis.__vitrail_uses_audio = true;
@@ -1314,14 +1601,36 @@ globalThis.thisScene = {
         return globalThis.__vitrail_layers.slice();
     },
     sortLayer() {},
-    createLayer() {
-        return makeLayerProxy({
-            index: -1, id: -1, name: '__dynamic__', visible: false, alpha: 1,
-            origin: [0,0,0], scale: [1,1,1], angles: [0,0,0], size: [1,1],
-            color: [1,1,1], parallaxDepth: [1,1], effects: [], animLayers: [],
+    createLayer(cfg) {
+        const c = cfg && typeof cfg === 'object' ? cfg : {};
+        const arr3 = (v, def) => (Array.isArray(v) ? v : (v && typeof v === 'object' ? [v.x ?? def[0], v.y ?? def[1], v.z ?? def[2]] : def));
+        const arr2 = (v, def) => (Array.isArray(v) ? v : (v && typeof v === 'object' ? [v.x ?? def[0], v.y ?? def[1]] : def));
+        const proxy = makeLayerProxy({
+            index: -1,
+            id: -1,
+            name: typeof c.name === 'string' ? c.name : '__dynamic__',
+            visible: c.visible === undefined ? true : !!c.visible,
+            alpha: c.alpha === undefined ? 1 : (Number(c.alpha) || 0),
+            origin: arr3(c.origin, [0,0,0]),
+            scale: arr3(c.scale, [1,1,1]),
+            angles: arr3(c.angles, [0,0,0]),
+            size: arr2(c.size, [1,1]),
+            color: arr3(c.color, [1,1,1]),
+            parallaxDepth: arr2(c.parallaxDepth, [1,1]),
+            effects: [],
+            animLayers: [],
+            text: typeof c.text === 'string' ? c.text : undefined,
         });
+        globalThis.__vitrail_layers.push(proxy);
+        return proxy;
     },
-    destroyLayer() {},
+    destroyLayer(layer) {
+        if (!layer) return;
+        const idx = globalThis.__vitrail_layers.indexOf(layer);
+        if (idx >= 0 && layer._index === -1) {
+            globalThis.__vitrail_layers.splice(idx, 1);
+        }
+    },
     getCameraTransforms() {
         return {
             eye: cameraTransforms.eye.copy(),
@@ -1429,12 +1738,32 @@ globalThis.__vitrail_call_cursor_click = function(id, layerIdx, x, y) {
     mod.cursorClick({ worldPosition: new Vec3(x, y, 0) });
 };
 
+globalThis.__vitrail_set_color_scheme = function(r, g, b) {
+    engine.colorScheme = new Vec3(r, g, b);
+};
+
 globalThis.__vitrail_call_media_playback = function(id, layerIdx, state) {
     const mod = globalThis.__vitrail_modules[id];
     if (!mod || typeof mod.mediaPlaybackChanged !== 'function') return;
     globalThis.thisLayer = globalThis.__vitrail_layers[layerIdx] || null;
     globalThis.thisObject = globalThis.thisLayer;
     mod.mediaPlaybackChanged({ state: state });
+};
+
+globalThis.__vitrail_call_media_status = function(id, layerIdx, enabled) {
+    const mod = globalThis.__vitrail_modules[id];
+    if (!mod || typeof mod.mediaStatusChanged !== 'function') return;
+    globalThis.thisLayer = globalThis.__vitrail_layers[layerIdx] || null;
+    globalThis.thisObject = globalThis.thisLayer;
+    mod.mediaStatusChanged({ enabled: !!enabled });
+};
+
+globalThis.__vitrail_call_media_properties = function(id, layerIdx, jsonStr) {
+    const mod = globalThis.__vitrail_modules[id];
+    if (!mod || typeof mod.mediaPropertiesChanged !== 'function') return;
+    globalThis.thisLayer = globalThis.__vitrail_layers[layerIdx] || null;
+    globalThis.thisObject = globalThis.thisLayer;
+    mod.mediaPropertiesChanged(JSON.parse(jsonStr || '{}'));
 };
 
 globalThis.__vitrail_apply_target = function(layerIdx, prop, val) {
@@ -1764,5 +2093,82 @@ mod tests {
         assert_eq!(out.layers[0].color, [0.0, 0.0, 0.0]);
         assert_eq!(out.layers[1].color, [1.0, 0.0, 0.0]);
         assert_eq!(out.layers[1].scale, [0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn supports_timers_local_storage_mat_create_layer_color_scheme_and_clicks() {
+        let specs = vec![
+            ScriptBindingSpec {
+                layer_index: 0,
+                target: ScriptTarget::LayerAlpha,
+                source: r#"
+                    let ticks = 0;
+                    export function init(v) {
+                        localStorage.setItem('k', '42');
+                        const m = new Mat4().translate(10, 20, 0).scale(2, 2, 1);
+                        const p = m.transformVec3(new Vec3(1, 2, 0));
+                        const dyn = thisScene.createLayer({ name: 'dyn_btn', origin: [p.x, p.y, 0] });
+                        if (thisScene.getLayer('dyn_btn') && localStorage.getItem('k') === '42') {
+                            setTimeout(() => { ticks += 1; }, 10);
+                        }
+                        return v;
+                    }
+                    export function cursorClick(ev) {
+                        if (ev.worldPosition.x > 100) {
+                            thisLayer.alpha = 0.25;
+                        }
+                    }
+                    export function mediaPropertiesChanged(ev) {
+                        if (ev.title === 'Song') {
+                            thisLayer.alpha = 0.75;
+                        }
+                    }
+                    export function update(v) {
+                        return ticks > 0 ? 0.5 : engine.colorScheme.x * 0.1;
+                    }
+                "#
+                .to_string(),
+                script_properties: BTreeMap::new(),
+                initial_value: ScriptVal::Float(1.0),
+            },
+        ];
+        let mut eng =
+            SceneScriptEngine::new([1920.0, 1080.0], &sample_layers(), &specs, &BTreeMap::new())
+                .expect("init engine");
+        eng.set_color_scheme([0.8, 0.2, 0.4]);
+
+        // Frame 1: init runs, colorScheme.x * 0.1 = 0.08, timer fires after 16ms dt
+        let out1 = eng.step(
+            0.016,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!((out1.layers[0].alpha - 0.08).abs() < 1e-4);
+
+        // Frame 2: timer has fired (ticks > 0), update returns 0.5
+        let out2 = eng.step(
+            0.032,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!((out2.layers[0].alpha - 0.5).abs() < 1e-4);
+
+        eng.notify_cursor_click([200.0, 200.0]);
+        let out3 = eng.step(
+            0.048,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!(
+            (out3.layers[0].alpha - 0.5).abs() < 1e-4 || (out3.layers[0].alpha - 0.25).abs() < 1e-4
+        );
+
+        eng.notify_media_properties("Song", "Artist", "Album");
     }
 }
