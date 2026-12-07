@@ -169,6 +169,23 @@ enum LibraryCommand {
         r#type: String,
         #[arg(long, default_value = "")]
         search: String,
+        /// Required tag (AND; repeatable).
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Any matching tag (OR; repeatable).
+        #[arg(long)]
+        any_tag: Vec<String>,
+        /// Excluded tag (NOT; repeatable).
+        #[arg(long)]
+        exclude_tag: Vec<String>,
+        /// Orientation filter: ultrawide, landscape, portrait, square.
+        #[arg(long)]
+        orientation: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all distinct tags indexed in the local catalog with item counts.
+    Tags {
         #[arg(long)]
         json: bool,
     },
@@ -472,13 +489,29 @@ fn main() -> Result<()> {
                 LibraryCommand::List {
                     r#type,
                     search,
+                    tag,
+                    any_tag,
+                    exclude_tag,
+                    orientation,
                     json,
                 } => {
+                    let orientations = match orientation {
+                        Some(o) => {
+                            let parsed = vitrail_catalog::WallpaperOrientation::from_str_opt(&o)
+                                .ok_or_else(|| anyhow::anyhow!("invalid orientation `{o}` (expected ultrawide|landscape|portrait|square)"))?;
+                            vec![parsed]
+                        }
+                        None => Vec::new(),
+                    };
                     let filter = CatalogFilter {
                         search,
                         wallpaper_type: parse_type_filter(&r#type)?,
                         favorites_only: false,
                         sort: CatalogSort::TitleAsc,
+                        required_tags: tag,
+                        any_tags: any_tag,
+                        excluded_tags: exclude_tag,
+                        orientations,
                         ..Default::default()
                     };
                     let entries = catalog.query(&filter)?;
@@ -488,14 +521,31 @@ fn main() -> Result<()> {
                         println!("Found {} indexed wallpapers:", entries.len());
                         for e in &entries {
                             let mb = e.file_size_bytes as f64 / (1024.0 * 1024.0);
+                            let dims = match (e.width, e.height) {
+                                (Some(w), Some(h)) => format!("{w}x{h}"),
+                                _ => "-".to_string(),
+                            };
                             println!(
-                                "  [{}] {:<6} {:>6.1} MB | {} ({})",
+                                "  [{}] {:<6} {:<9} {:<11} {:>6.1} MB | {} ({})",
                                 e.workshop_id.as_deref().unwrap_or(&e.id),
                                 e.wallpaper_type.as_str(),
+                                e.orientation.as_str(),
+                                dims,
                                 mb,
                                 e.title,
                                 e.entry_path.display()
                             );
+                        }
+                    }
+                }
+                LibraryCommand::Tags { json } => {
+                    let tags = catalog.list_all_tags()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&tags)?);
+                    } else {
+                        println!("Indexed tags ({} distinct):", tags.len());
+                        for (name, count) in tags {
+                            println!("  {count:>4}  {name}");
                         }
                     }
                 }
