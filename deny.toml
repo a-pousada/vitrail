@@ -43,3 +43,8 @@ unknown-registry = "warn"
 unknown-git = "warn"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0548", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (which pin zip ^8). Vitrail itself uses zip 9 with ZipArchive::validate_header_consistency() and never calls ZipStreamReader. Remove this waiver once steamroom upgrades to zip >= 9.0.5." },
+]
