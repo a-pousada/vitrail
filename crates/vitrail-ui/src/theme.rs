@@ -197,8 +197,8 @@ pub fn lucide(name: LucideIcon, size_px: f32, color: Hsla) -> Icon {
         .text_color(color)
 }
 
-/// Minimalist geometric stained-glass ("Vitrail") brand mark SVG.
-pub const VITRAIL_LOGO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 8.5 17.5 20.5 6.5 20.5 3 8.5"/><line x1="12" y1="2" x2="12" y2="20.5"/><line x1="3" y1="8.5" x2="21" y2="8.5"/><line x1="12" y1="8.5" x2="6.5" y2="20.5"/><line x1="12" y1="8.5" x2="17.5" y2="20.5"/></svg>"#;
+/// Faceted stained-glass prism "V" ("Vitrail") brand mark SVG (optical small-size mono variant).
+pub const VITRAIL_LOGO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none"><path d="M 60 104 L 166 104 L 242 235.6 L 189 327.4 Z" fill="currentColor" fill-opacity="0.90"/><path d="M 346 104 L 452 104 L 323 327.4 L 270 235.6 Z" fill="currentColor" fill-opacity="0.64"/><path d="M 256 247.4 L 309 339.2 L 256 431.0 L 203 339.2 Z" fill="currentColor" fill-opacity="0.78"/><path d="M 256 73.5 L 311 128.5 L 256 223.8 L 201 128.5 Z" fill="currentColor"/></svg>"#;
 
 pub fn brand_logo(size_px: f32, color: Hsla) -> Icon {
     Icon::default()

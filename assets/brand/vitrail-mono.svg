@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <!-- Optical monochrome mark tuned with uniform 18px lead-came channels for 16px-24px crispness -->
+  <path d="M 60 104 L 166 104 L 242 235.6 L 189 327.4 Z" fill="currentColor" fill-opacity="0.90" />
+  <path d="M 346 104 L 452 104 L 323 327.4 L 270 235.6 Z" fill="currentColor" fill-opacity="0.64" />
+  <path d="M 256 247.4 L 309 339.2 L 256 431.0 L 203 339.2 Z" fill="currentColor" fill-opacity="0.78" />
+  <path d="M 256 73.5 L 311 128.5 L 256 223.8 L 201 128.5 Z" fill="currentColor" />
+</svg>

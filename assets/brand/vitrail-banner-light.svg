@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" fill="none">
+  <defs>
+    <linearGradient id="banner-bg-l" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="55%" stop-color="#F1F5F9" />
+      <stop offset="100%" stop-color="#EEF2FF" />
+    </linearGradient>
+
+    <linearGradient id="banner-border-l" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.35" />
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#EC4899" stop-opacity="0.30" />
+    </linearGradient>
+
+    <radialGradient id="ambient-left-l" cx="18%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="ambient-right-l" cx="86%" cy="35%" r="44%">
+      <stop offset="0%" stop-color="#C084FC" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#F472B6" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="beam-1-l" x1="760" y1="0" x2="1120" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.01" />
+    </linearGradient>
+    <linearGradient id="beam-2-l" x1="920" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F472B6" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0.01" />
+    </linearGradient>
+
+    <!-- Icon gradients -->
+    <linearGradient id="sq-bg-l" x1="44" y1="20" x2="468" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1E2A" />
+      <stop offset="52%" stop-color="#0E1016" />
+      <stop offset="100%" stop-color="#07080B" />
+    </linearGradient>
+    <linearGradient id="sq-border-l" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.20" />
+    </linearGradient>
+    <radialGradient id="sq-cyan-l" cx="30%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="sq-pink-l" cx="72%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#F472B6" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#E879F9" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="w-left-l" x1="98" y1="130" x2="248" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="54%" stop-color="#6E8BFF" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="w-right-l" x1="414" y1="130" x2="264" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F472B6" />
+      <stop offset="50%" stop-color="#C084FC" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="p-bot-l" x1="256" y1="258" x2="256" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C4B5FD" />
+      <stop offset="46%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="p-top-l" x1="256" y1="112" x2="256" y2="234" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="46%" stop-color="#DCE4FF" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="g-rim-l" x1="256" y1="112" x2="256" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65" />
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
+    </linearGradient>
+
+    <clipPath id="banner-clip-l">
+      <rect x="0" y="0" width="1200" height="320" rx="22" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#banner-clip-l)">
+    <rect width="1200" height="320" fill="url(#banner-bg-l)" />
+    <rect width="1200" height="320" fill="url(#ambient-left-l)" />
+    <rect width="1200" height="320" fill="url(#ambient-right-l)" />
+
+    <polygon points="840,0 1010,0 1160,320 960,320" fill="url(#beam-1-l)" />
+    <polygon points="990,0 1135,0 1200,190 1200,320 1110,320" fill="url(#beam-2-l)" />
+    <g stroke="#6366F1" stroke-opacity="0.08" stroke-width="1">
+      <line x1="840" y1="0" x2="960" y2="320" />
+      <line x1="1010" y1="0" x2="1160" y2="320" />
+      <line x1="990" y1="0" x2="1110" y2="320" />
+    </g>
+
+    <!-- Embedded Vitrail App Icon -->
+    <g transform="translate(88 68) scale(0.36)">
+      <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#sq-bg-l)" />
+      <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#sq-cyan-l)" />
+      <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#sq-pink-l)" />
+      <rect x="17" y="17" width="478" height="478" rx="111" stroke="url(#sq-border-l)" stroke-width="2.5" />
+      <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" fill="url(#w-left-l)" />
+      <path d="M 98 130 L 182 130 L 215.5 188 L 152.5 224.4 Z" fill="#FFFFFF" fill-opacity="0.18" />
+      <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" stroke="url(#g-rim-l)" stroke-width="2" stroke-linejoin="round" />
+      <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" fill="url(#w-right-l)" />
+      <path d="M 330 130 L 414 130 L 359.5 224.4 L 296.5 188 Z" fill="#FFFFFF" fill-opacity="0.15" />
+      <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" stroke="url(#g-rim-l)" stroke-width="2" stroke-linejoin="round" />
+      <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" fill="url(#p-bot-l)" />
+      <path d="M 256 259 L 256 404.5 L 214 331.7 Z" fill="#FFFFFF" fill-opacity="0.20" />
+      <path d="M 256 259 L 298 331.7 L 256 404.5 Z" fill="#07080B" fill-opacity="0.18" />
+      <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" stroke="url(#g-rim-l)" stroke-width="2" stroke-linejoin="round" />
+      <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" fill="url(#p-top-l)" />
+      <path d="M 256 112 L 256 232.2 L 212 156 Z" fill="#FFFFFF" fill-opacity="0.32" />
+      <path d="M 256 112 L 300 156 L 256 232.2 Z" fill="#1E1B4B" fill-opacity="0.11" />
+      <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" stroke="url(#g-rim-l)" stroke-width="2" stroke-linejoin="round" />
+    </g>
+
+    <!-- Wordmark & tagline -->
+    <text x="316" y="138" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="70" font-weight="700" letter-spacing="-1">Vitrail</text>
+    <text x="318" y="178" fill="#475569" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="22" font-weight="400" letter-spacing="-0.2">Native Rust Live Wallpaper Engine for Wayland &amp; Linux</text>
+
+    <!-- Feature pills -->
+    <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="500">
+      <rect x="318" y="206" width="150" height="32" rx="16" fill="#FFFFFF" stroke="#0284C7" stroke-opacity="0.28" stroke-width="1" />
+      <circle cx="336" cy="222" r="3.5" fill="#0284C7" />
+      <text x="348" y="226.5" fill="#1E293B">wgpu 30 · Vulkan</text>
+
+      <rect x="480" y="206" width="180" height="32" rx="16" fill="#FFFFFF" stroke="#6366F1" stroke-opacity="0.28" stroke-width="1" />
+      <circle cx="498" cy="222" r="3.5" fill="#6366F1" />
+      <text x="510" y="226.5" fill="#1E293B">Wayland Layer-Shell</text>
+
+      <rect x="672" y="206" width="212" height="32" rx="16" fill="#FFFFFF" stroke="#9333EA" stroke-opacity="0.28" stroke-width="1" />
+      <circle cx="690" cy="222" r="3.5" fill="#9333EA" />
+      <text x="702" y="226.5" fill="#1E293B">2D Scenes · Video · Web</text>
+
+      <rect x="896" y="206" width="136" height="32" rx="16" fill="#FFFFFF" stroke="#059669" stroke-opacity="0.28" stroke-width="1" />
+      <circle cx="914" cy="222" r="3.5" fill="#059669" />
+      <text x="926" y="226.5" fill="#1E293B">Zero-Idle GPU</text>
+    </g>
+  </g>
+
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="21.5" stroke="url(#banner-border-l)" stroke-width="1.5" />
+</svg>
