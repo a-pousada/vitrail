@@ -1,5 +1,7 @@
 use crate::components::display_dock::render_display_dock;
-use crate::components::filter_drawer::{render_active_filter_chips, render_filter_drawer};
+use crate::components::filter_drawer::{
+    is_resolution_facet, render_active_filter_chips, render_filter_drawer,
+};
 use crate::components::inspector::{render_inspector, render_workshop_inspector};
 use crate::components::primitives::{self, ButtonSize, ButtonVariant, NoticeTone, VitrailButton};
 use crate::components::shortcuts_modal::render_shortcuts_modal;
@@ -103,6 +105,7 @@ pub struct VitrailApp {
     pub(crate) library_filters_open: bool,
     pub(crate) library_selected_tags: Vec<String>,
     pub(crate) library_age_rating: AgeRatingFilter,
+    pub(crate) library_orientation: Option<vitrail_catalog::WallpaperOrientation>,
     pub(crate) property_filter_input: Entity<InputState>,
     pub(crate) last_grid_columns: usize,
 
@@ -343,6 +346,7 @@ impl VitrailApp {
             library_filters_open: false,
             library_selected_tags: Vec::new(),
             library_age_rating: AgeRatingFilter::All,
+            library_orientation: None,
             property_filter_input,
             last_grid_columns: 3,
             all_catalog_entries: Vec::new(),
@@ -1016,7 +1020,12 @@ impl VitrailApp {
         let wp_type = self.type_filter;
         let favorites_only = self.active_tab == ActiveTab::Favorites;
         let sort = self.catalog_sort;
-        let required_tags = self.library_selected_tags.clone();
+        let (any_tags, required_tags): (Vec<String>, Vec<String>) = self
+            .library_selected_tags
+            .iter()
+            .cloned()
+            .partition(|t| is_resolution_facet(t));
+        let orientations = self.library_orientation.into_iter().collect();
         let age_rating = self.library_age_rating;
         let window_handle = window.window_handle();
 
@@ -1031,7 +1040,10 @@ impl VitrailApp {
                     favorites_only,
                     sort,
                     required_tags,
+                    any_tags,
+                    orientations,
                     age_rating,
+                    ..Default::default()
                 })?;
                 anyhow::Ok((summary, all_entries, entries))
             })
@@ -1074,7 +1086,12 @@ impl VitrailApp {
         let wp_type = self.type_filter;
         let favorites_only = self.active_tab == ActiveTab::Favorites;
         let sort = self.catalog_sort;
-        let required_tags = self.library_selected_tags.clone();
+        let (any_tags, required_tags): (Vec<String>, Vec<String>) = self
+            .library_selected_tags
+            .iter()
+            .cloned()
+            .partition(|t| is_resolution_facet(t));
+        let orientations = self.library_orientation.into_iter().collect();
         let age_rating = self.library_age_rating;
 
         self._scan_task = Some(cx.spawn(async move |this, cx| {
@@ -1088,7 +1105,10 @@ impl VitrailApp {
                     favorites_only,
                     sort,
                     required_tags,
+                    any_tags,
+                    orientations,
                     age_rating,
+                    ..Default::default()
                 })?;
                 anyhow::Ok((summary, all_entries, entries))
             })
@@ -1118,7 +1138,12 @@ impl VitrailApp {
         let wp_type = self.type_filter;
         let favorites_only = self.active_tab == ActiveTab::Favorites;
         let sort = self.catalog_sort;
-        let required_tags = self.library_selected_tags.clone();
+        let (any_tags, required_tags): (Vec<String>, Vec<String>) = self
+            .library_selected_tags
+            .iter()
+            .cloned()
+            .partition(|t| is_resolution_facet(t));
+        let orientations = self.library_orientation.into_iter().collect();
         let age_rating = self.library_age_rating;
 
         self._scan_task = Some(cx.spawn(async move |this, cx| {
@@ -1131,7 +1156,10 @@ impl VitrailApp {
                     favorites_only,
                     sort,
                     required_tags,
+                    any_tags,
+                    orientations,
                     age_rating,
+                    ..Default::default()
                 })?;
                 anyhow::Ok((all_entries, filtered))
             })
@@ -1830,15 +1858,29 @@ impl VitrailApp {
                     e.update(cx, |this, cx| {
                         this.library_selected_tags.clear();
                         this.library_age_rating = AgeRatingFilter::All;
+                        this.library_orientation = None;
                         this.reload_catalog_view(cx);
                         cx.notify();
                     });
                 }
             });
+            let app_for_orient = cx.entity().clone();
+            let orient_cb: crate::components::filter_drawer::OrientationCallback = Rc::new(
+                move |orient: Option<vitrail_catalog::WallpaperOrientation>,
+                      _: &mut Window,
+                      cx: &mut App| {
+                    app_for_orient.update(cx, |this, cx| {
+                        this.library_orientation = orient;
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                },
+            );
             render_filter_drawer(
                 "lib",
                 &self.library_selected_tags,
                 self.library_age_rating,
+                Some((self.library_orientation, orient_cb)),
                 toggle_cb,
                 age_cb,
                 reset_cb,
@@ -1875,6 +1917,7 @@ impl VitrailApp {
                     e.update(cx, |this, cx| {
                         this.library_selected_tags.clear();
                         this.library_age_rating = AgeRatingFilter::All;
+                        this.library_orientation = None;
                         this.reload_catalog_view(cx);
                         cx.notify();
                     });

@@ -1811,6 +1811,7 @@ impl VitrailApp {
                 "ws",
                 &self.workshop.selected_tags,
                 self.workshop.age_rating,
+                None,
                 Rc::new(move |tag, _, cx| {
                     e1.update(cx, |this, cx| {
                         if let Some(pos) =

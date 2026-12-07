@@ -11,6 +11,50 @@ use vitrail_steam::{
     DiscoveredWallpaper, WorkshopWallpaperType, discover_local_workshop, parse_workshop_item_dir,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperOrientation {
+    #[default]
+    Unknown,
+    Landscape,
+    Ultrawide,
+    Portrait,
+    Square,
+}
+
+impl WallpaperOrientation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Landscape => "landscape",
+            Self::Ultrawide => "ultrawide",
+            Self::Portrait => "portrait",
+            Self::Square => "square",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "landscape" => Some(Self::Landscape),
+            "ultrawide" => Some(Self::Ultrawide),
+            "portrait" | "mobile" | "vertical" => Some(Self::Portrait),
+            "square" => Some(Self::Square),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Landscape => "Landscape",
+            Self::Ultrawide => "Ultrawide",
+            Self::Portrait => "Portrait",
+            Self::Square => "Square",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEntry {
     pub id: String,
@@ -32,6 +76,12 @@ pub struct CatalogEntry {
     pub is_favorite: bool,
     #[serde(default)]
     pub dominant_color: Option<u32>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub orientation: WallpaperOrientation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +120,9 @@ pub struct CatalogFilter {
     pub favorites_only: bool,
     pub sort: CatalogSort,
     pub required_tags: Vec<String>,
+    pub any_tags: Vec<String>,
+    pub excluded_tags: Vec<String>,
+    pub orientations: Vec<WallpaperOrientation>,
     pub age_rating: AgeRatingFilter,
 }
 
@@ -139,7 +192,10 @@ impl Catalog {
                  file_size_bytes INTEGER NOT NULL,
                  mtime_secs INTEGER NOT NULL,
                  is_favorite INTEGER NOT NULL DEFAULT 0,
-                 dominant_color INTEGER
+                 dominant_color INTEGER,
+                 width INTEGER,
+                 height INTEGER,
+                 orientation TEXT NOT NULL DEFAULT 'unknown'
              );
              CREATE INDEX IF NOT EXISTS idx_wallpapers_type ON wallpapers(wallpaper_type);
              CREATE INDEX IF NOT EXISTS idx_wallpapers_workshop_id ON wallpapers(workshop_id);",
@@ -169,6 +225,18 @@ impl Catalog {
                 [],
             )?;
         }
+        if !cols.contains("width") {
+            conn.execute("ALTER TABLE wallpapers ADD COLUMN width INTEGER", [])?;
+        }
+        if !cols.contains("height") {
+            conn.execute("ALTER TABLE wallpapers ADD COLUMN height INTEGER", [])?;
+        }
+        if !cols.contains("orientation") {
+            conn.execute(
+                "ALTER TABLE wallpapers ADD COLUMN orientation TEXT NOT NULL DEFAULT 'unknown'",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -187,12 +255,13 @@ impl Catalog {
             thumb_static: Option<String>,
             thumb_hover: Option<String>,
             dominant_color: Option<u32>,
+            orientation: String,
         }
 
         let mut existing: HashMap<String, ExistingRow> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, mtime_secs, thumb_static_path, thumb_hover_path, dominant_color FROM wallpapers",
+                "SELECT id, mtime_secs, thumb_static_path, thumb_hover_path, dominant_color, orientation FROM wallpapers",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -202,6 +271,7 @@ impl Catalog {
                         thumb_static: row.get::<_, Option<String>>(2)?,
                         thumb_hover: row.get::<_, Option<String>>(3)?,
                         dominant_color: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                        orientation: row.get::<_, String>(5)?,
                     },
                 ))
             })?;
@@ -267,18 +337,27 @@ impl Catalog {
                     .and_then(|p| thumbs::extract_dominant_rgb_from_path(Path::new(p)))
             };
 
+            let existing_orientation_unknown =
+                prev.map(|r| r.orientation == "unknown").unwrap_or(true);
+
             if !mtime_unchanged
                 || !existing_static_ok
                 || (thumb_static_path.is_some() && existing_dominant.is_none())
+                || existing_orientation_unknown
             {
+                let (width, height, orientation) = infer_dimensions_and_orientation(
+                    &item.tags,
+                    &item.root_dir,
+                    item.preview_path.as_deref(),
+                );
                 let tags_json = serde_json::to_string(&item.tags)?;
                 tx.execute(
                     "INSERT INTO wallpapers (
                         id, workshop_id, title, description, wallpaper_type,
                         root_dir, entry_path, preview_path, has_animated_preview,
                         thumb_static_path, thumb_hover_path, tags_json, content_rating,
-                        file_size_bytes, mtime_secs, dominant_color
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                        file_size_bytes, mtime_secs, dominant_color, width, height, orientation
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                     ON CONFLICT(id) DO UPDATE SET
                         workshop_id = excluded.workshop_id,
                         title = excluded.title,
@@ -294,7 +373,10 @@ impl Catalog {
                         content_rating = excluded.content_rating,
                         file_size_bytes = excluded.file_size_bytes,
                         mtime_secs = excluded.mtime_secs,
-                        dominant_color = COALESCE(excluded.dominant_color, wallpapers.dominant_color)",
+                        dominant_color = COALESCE(excluded.dominant_color, wallpapers.dominant_color),
+                        width = COALESCE(excluded.width, wallpapers.width),
+                        height = COALESCE(excluded.height, wallpapers.height),
+                        orientation = excluded.orientation",
                     params![
                         item.id,
                         item.workshop_id,
@@ -314,6 +396,9 @@ impl Catalog {
                         item.file_size_bytes as i64,
                         item.mtime_secs,
                         dominant_color.map(i64::from),
+                        width.map(i64::from),
+                        height.map(i64::from),
+                        orientation.as_str(),
                     ],
                 )?;
                 summary.upserted += 1;
@@ -343,7 +428,8 @@ impl Catalog {
         let sql = format!(
             "SELECT id, workshop_id, title, description, wallpaper_type, root_dir, entry_path,
                     preview_path, has_animated_preview, thumb_static_path, thumb_hover_path,
-                    tags_json, content_rating, file_size_bytes, mtime_secs, is_favorite, dominant_color
+                    tags_json, content_rating, file_size_bytes, mtime_secs, is_favorite, dominant_color,
+                    width, height, orientation
              FROM wallpapers
              WHERE (?1 IS NULL OR wallpaper_type = ?1)
                AND (?2 = 0 OR is_favorite != 0)
@@ -384,7 +470,8 @@ impl Catalog {
         let mut stmt = self.conn.prepare(
             "SELECT id, workshop_id, title, description, wallpaper_type, root_dir, entry_path,
                     preview_path, has_animated_preview, thumb_static_path, thumb_hover_path,
-                    tags_json, content_rating, file_size_bytes, mtime_secs, is_favorite, dominant_color
+                    tags_json, content_rating, file_size_bytes, mtime_secs, is_favorite, dominant_color,
+                    width, height, orientation
              FROM wallpapers
              WHERE id = ?1 OR workshop_id = ?1
              LIMIT 1",
@@ -418,6 +505,27 @@ impl Catalog {
         Ok(Some(path))
     }
 
+    /// Lists all distinct tags across the local catalog with item counts, sorted by count desc.
+    pub fn list_all_tags(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare("SELECT tags_json FROM wallpapers")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            let raw = row?;
+            let tags: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            let mut seen = HashSet::new();
+            for tag in tags {
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                    *counts.entry(trimmed.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
+    }
+
     /// Indexes or refreshes a single downloaded Workshop directory immediately without
     /// scanning the entire local Steam library, generating its static `320x180` thumbnail.
     pub fn upsert_workshop_dir(&mut self, item_dir: &Path) -> Result<Option<CatalogEntry>> {
@@ -441,14 +549,19 @@ impl Catalog {
             .as_deref()
             .and_then(|p| thumbs::extract_dominant_rgb_from_path(Path::new(p)));
 
+        let (width, height, orientation) = infer_dimensions_and_orientation(
+            &item.tags,
+            &item.root_dir,
+            item.preview_path.as_deref(),
+        );
         let tags_json = serde_json::to_string(&item.tags)?;
         self.conn.execute(
             "INSERT INTO wallpapers (
                 id, workshop_id, title, description, wallpaper_type,
                 root_dir, entry_path, preview_path, has_animated_preview,
                 thumb_static_path, thumb_hover_path, tags_json, content_rating,
-                file_size_bytes, mtime_secs, dominant_color
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14, ?15)
+                file_size_bytes, mtime_secs, dominant_color, width, height, orientation
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
             ON CONFLICT(id) DO UPDATE SET
                 workshop_id = excluded.workshop_id,
                 title = excluded.title,
@@ -464,7 +577,10 @@ impl Catalog {
                 content_rating = excluded.content_rating,
                 file_size_bytes = excluded.file_size_bytes,
                 mtime_secs = excluded.mtime_secs,
-                dominant_color = COALESCE(excluded.dominant_color, wallpapers.dominant_color)",
+                dominant_color = COALESCE(excluded.dominant_color, wallpapers.dominant_color),
+                width = COALESCE(excluded.width, wallpapers.width),
+                height = COALESCE(excluded.height, wallpapers.height),
+                orientation = excluded.orientation",
             params![
                 item.id,
                 item.workshop_id,
@@ -483,6 +599,9 @@ impl Catalog {
                 item.file_size_bytes as i64,
                 item.mtime_secs,
                 dominant_color.map(i64::from),
+                width.map(i64::from),
+                height.map(i64::from),
+                orientation.as_str(),
             ],
         )?;
 
@@ -494,6 +613,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogEntry> {
     let tags_json: String = row.get(11)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     let wp_type_str: String = row.get(4)?;
+    let orientation_str: String = row.get(19)?;
     Ok(CatalogEntry {
         id: row.get(0)?,
         workshop_id: row.get(1)?,
@@ -512,7 +632,122 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogEntry> {
         mtime_secs: row.get(14)?,
         is_favorite: row.get::<_, i32>(15)? != 0,
         dominant_color: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+        width: row
+            .get::<_, Option<i64>>(17)?
+            .and_then(|v| u32::try_from(v).ok()),
+        height: row
+            .get::<_, Option<i64>>(18)?
+            .and_then(|v| u32::try_from(v).ok()),
+        orientation: WallpaperOrientation::from_str_opt(&orientation_str).unwrap_or_default(),
     })
+}
+
+fn parse_dims_from_text(text: &str) -> Option<(u32, u32)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'x' {
+            let left = lower[..i].trim_end();
+            let right = lower[i + 1..].trim_start();
+            let w_str: String = left
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let h_str: String = right.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>())
+                && (480..=16384).contains(&w)
+                && (480..=16384).contains(&h)
+            {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
+
+fn parse_scene_orthogonal_dims(root_dir: &Path) -> Option<(u32, u32)> {
+    let scene_path = root_dir.join("scene.json");
+    let meta = std::fs::metadata(&scene_path).ok()?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read(&scene_path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let ortho = val.get("general")?.get("orthogonalprojection")?;
+    let w = ortho
+        .get("width")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())?;
+    let h = ortho
+        .get("height")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+pub fn infer_dimensions_and_orientation(
+    tags: &[String],
+    root_dir: &Path,
+    preview_path: Option<&Path>,
+) -> (Option<u32>, Option<u32>, WallpaperOrientation) {
+    let mut dims = tags.iter().find_map(|t| parse_dims_from_text(t));
+    if dims.is_none() {
+        dims = parse_scene_orthogonal_dims(root_dir);
+    }
+
+    let mut preview_aspect_dims: Option<(u32, u32)> = None;
+    if dims.is_none()
+        && let Some(preview) = preview_path
+        && preview.is_file()
+        && let Ok((pw, ph)) = image::image_dimensions(preview)
+        && pw > 0
+        && ph > 0
+    {
+        let ratio = pw as f32 / ph as f32;
+        if (ratio - 1.0).abs() > 0.15 {
+            preview_aspect_dims = Some((pw, ph));
+        }
+    }
+
+    let has_portrait_tag = tags.iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        low.contains("portrait")
+            || low.contains("mobile")
+            || low.contains("vertical")
+            || low.contains("phone")
+    });
+    let has_ultrawide_tag = tags.iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        low.contains("ultrawide")
+            || low.contains("dual monitor")
+            || low.contains("triple monitor")
+            || low.contains("3440")
+    });
+
+    let effective_dims = dims.or(preview_aspect_dims);
+    let orientation = if has_portrait_tag {
+        WallpaperOrientation::Portrait
+    } else if has_ultrawide_tag {
+        WallpaperOrientation::Ultrawide
+    } else if let Some((w, h)) = effective_dims {
+        if h > w {
+            WallpaperOrientation::Portrait
+        } else if (w as f32 / h as f32) >= 2.0 {
+            WallpaperOrientation::Ultrawide
+        } else if w > h {
+            WallpaperOrientation::Landscape
+        } else {
+            WallpaperOrientation::Square
+        }
+    } else {
+        WallpaperOrientation::Unknown
+    };
+
+    (dims.map(|(w, _)| w), dims.map(|(_, h)| h), orientation)
 }
 
 fn entry_rating_kind(entry: &CatalogEntry) -> AgeRatingFilter {
@@ -542,11 +777,41 @@ fn tag_matches_entry(entry: &CatalogEntry, req: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
+    match needle.as_str() {
+        "ultrawide" if entry.orientation == WallpaperOrientation::Ultrawide => return true,
+        "portrait" | "mobile" | "vertical"
+            if entry.orientation == WallpaperOrientation::Portrait =>
+        {
+            return true;
+        }
+        "3440x1440" | "3440 x 1440" if entry.width == Some(3440) && entry.height == Some(1440) => {
+            return true;
+        }
+        "4k" | "3840 x 2160" if entry.width == Some(3840) && entry.height == Some(2160) => {
+            return true;
+        }
+        "1440p" | "2k" | "2560 x 1440"
+            if entry.width == Some(2560) && entry.height == Some(1440) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+
     let aliases: &[&str] = match needle.as_str() {
+        "3440x1440" | "3440 x 1440" => &["3440 x 1440", "3440x1440", "3440"],
         "4k" | "3840 x 2160" => &["4k", "3840", "2160"],
-        "1440p" | "2560 x 1440" => &["1440", "2560", "2k"],
+        "1440p" | "2k" | "2560 x 1440" => &["1440", "2560", "2k"],
         "1080p" | "1920 x 1080" => &["1080", "1920", "full hd"],
-        "ultrawide" => &["ultrawide", "3440", "2560 x 1080"],
+        "ultrawide" => &["ultrawide", "3440", "2560 x 1080", "5120 x 1440"],
+        "portrait" | "mobile" | "vertical" => &[
+            "portrait",
+            "mobile",
+            "vertical",
+            "1080 x 1920",
+            "1440 x 2560",
+            "phone",
+        ],
         _ => &[],
     };
 
@@ -581,6 +846,24 @@ fn matches_extra_filters(entry: &CatalogEntry, filter: &CatalogFilter) -> bool {
                 return false;
             }
         }
+    }
+    if !filter.orientations.is_empty() && !filter.orientations.contains(&entry.orientation) {
+        return false;
+    }
+    if !filter.any_tags.is_empty()
+        && !filter
+            .any_tags
+            .iter()
+            .any(|req| tag_matches_entry(entry, req))
+    {
+        return false;
+    }
+    if filter
+        .excluded_tags
+        .iter()
+        .any(|ex| tag_matches_entry(entry, ex))
+    {
+        return false;
     }
     filter
         .required_tags
@@ -768,6 +1051,104 @@ mod tests {
             .unwrap();
         assert_eq!(mature_only.len(), 1);
         assert_eq!(mature_only[0].id, "steam:2002");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn orientation_inference_and_or_not_filters() {
+        let tmp = std::env::temp_dir().join(format!("vitrail-orient-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db = tmp.join("catalog.db");
+        let thumbs = tmp.join("thumbs");
+        let mut cat = Catalog::open(db, thumbs).unwrap();
+
+        let items = vec![
+            DiscoveredWallpaper {
+                id: "steam:3001".to_string(),
+                workshop_id: Some("3001".to_string()),
+                title: "Ultrawide Horizon".to_string(),
+                description: String::new(),
+                wallpaper_type: WorkshopWallpaperType::Scene,
+                root_dir: tmp.join("3001"),
+                entry_path: tmp.join("3001/scene.json"),
+                preview_path: None,
+                has_animated_preview: false,
+                tags: vec!["3440 x 1440".to_string(), "Sci-Fi".to_string()],
+                content_rating: Some("Everyone".to_string()),
+                file_size_bytes: 1_000,
+                mtime_secs: 100,
+            },
+            DiscoveredWallpaper {
+                id: "steam:3002".to_string(),
+                workshop_id: Some("3002".to_string()),
+                title: "Phone Neon".to_string(),
+                description: String::new(),
+                wallpaper_type: WorkshopWallpaperType::Video,
+                root_dir: tmp.join("3002"),
+                entry_path: tmp.join("3002/video.mp4"),
+                preview_path: None,
+                has_animated_preview: false,
+                tags: vec![
+                    "Mobile".to_string(),
+                    "1080 x 1920".to_string(),
+                    "Sci-Fi".to_string(),
+                ],
+                content_rating: Some("Everyone".to_string()),
+                file_size_bytes: 2_000,
+                mtime_secs: 200,
+            },
+            DiscoveredWallpaper {
+                id: "steam:3003".to_string(),
+                workshop_id: Some("3003".to_string()),
+                title: "4K Mountains".to_string(),
+                description: String::new(),
+                wallpaper_type: WorkshopWallpaperType::Video,
+                root_dir: tmp.join("3003"),
+                entry_path: tmp.join("3003/4k.mp4"),
+                preview_path: None,
+                has_animated_preview: false,
+                tags: vec!["3840 x 2160".to_string(), "Nature".to_string()],
+                content_rating: Some("Everyone".to_string()),
+                file_size_bytes: 3_000,
+                mtime_secs: 300,
+            },
+        ];
+
+        cat.sync_discovered(&items).unwrap();
+
+        let dp2_candidates = cat
+            .query(&CatalogFilter {
+                any_tags: vec!["3440x1440".to_string(), "4K".to_string()],
+                excluded_tags: vec!["Portrait".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dp2_candidates.len(), 2);
+        assert!(dp2_candidates.iter().any(|e| e.id == "steam:3001"
+            && e.orientation == WallpaperOrientation::Ultrawide
+            && e.width == Some(3440)
+            && e.height == Some(1440)));
+        assert!(
+            dp2_candidates
+                .iter()
+                .any(|e| e.id == "steam:3003" && e.orientation == WallpaperOrientation::Landscape)
+        );
+
+        let dp1_candidates = cat
+            .query(&CatalogFilter {
+                orientations: vec![WallpaperOrientation::Portrait],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dp1_candidates.len(), 1);
+        assert_eq!(dp1_candidates[0].id, "steam:3002");
+        assert_eq!(dp1_candidates[0].width, Some(1080));
+        assert_eq!(dp1_candidates[0].height, Some(1920));
+
+        let tags = cat.list_all_tags().unwrap();
+        assert_eq!(tags[0].0, "Sci-Fi");
+        assert_eq!(tags[0].1, 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -5,38 +5,58 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
-use vitrail_catalog::AgeRatingFilter;
+use vitrail_catalog::{AgeRatingFilter, WallpaperOrientation};
 
 /// Resolution facets: `(display_label, steam_query_tag)`.
 pub const RESOLUTION_FACETS: &[(&str, &str)] = &[
     ("1080p", "1920 x 1080"),
     ("1440p", "2560 x 1440"),
+    ("3440x1440", "3440 x 1440"),
     ("4K", "3840 x 2160"),
     ("Ultrawide", "Ultrawide"),
     ("Dual Monitor", "Dual Monitor"),
     ("Triple Monitor", "Triple Monitor"),
     ("Portrait", "Portrait"),
+    ("Mobile", "Mobile"),
 ];
 
 /// Genre & characteristic facets (official Steam AppID 431960 tags).
 pub const GENRE_FACETS: &[&str] = &[
     "Abstract",
+    "Animal",
     "Anime",
+    "Cartoon",
+    "CGI",
     "Cyberpunk",
     "Fantasy",
     "Game",
     "Landscape",
+    "Medieval",
+    "Memes",
     "Minimalist",
+    "MMD",
+    "Music",
     "Nature",
     "Pixel Art",
+    "Relaxing",
+    "Retro",
     "Sci-Fi",
     "Space",
+    "Sports",
     "Technology",
+    "Television",
+    "Vehicle",
     "Audio Responsive",
     "Customizable",
     "Clock",
     "Interactive",
+    "Scripted",
 ];
+
+/// Returns `true` when `label` is a resolution/layout facet (OR-combined in local Library).
+pub fn is_resolution_facet(label: &str) -> bool {
+    RESOLUTION_FACETS.iter().any(|(disp, _)| *disp == label)
+}
 
 /// Maps a UI resolution/tag label to its Steam Workshop query tag when applicable.
 pub fn to_steam_query_tag(label: &str) -> &str {
@@ -82,12 +102,14 @@ fn facet_chip(
 
 pub type TagCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type AgeCallback = Rc<dyn Fn(AgeRatingFilter, &mut Window, &mut App)>;
+pub type OrientationCallback = Rc<dyn Fn(Option<WallpaperOrientation>, &mut Window, &mut App)>;
 
 /// Collapsible Steam Tags & Characteristics Filter Drawer shared by Library & Workshop.
 pub fn render_filter_drawer(
     id_prefix: &'static str,
     selected_tags: &[String],
     age_rating: AgeRatingFilter,
+    orientation_filter: Option<(Option<WallpaperOrientation>, OrientationCallback)>,
     on_toggle_tag: TagCallback,
     on_set_age: AgeCallback,
     on_reset: primitives::ClickHandler,
@@ -143,7 +165,44 @@ pub fn render_filter_drawer(
         },
     );
 
-    let has_any = !selected_tags.is_empty() || age_rating != AgeRatingFilter::All;
+    let has_any = !selected_tags.is_empty()
+        || age_rating != AgeRatingFilter::All
+        || orientation_filter
+            .as_ref()
+            .is_some_and(|(o, _)| o.is_some());
+
+    let orientation_section = orientation_filter.map(|(active_orient, on_set_orient)| {
+        let opts = [
+            (None, "All"),
+            (Some(WallpaperOrientation::Ultrawide), "Ultrawide"),
+            (Some(WallpaperOrientation::Landscape), "Landscape"),
+            (Some(WallpaperOrientation::Portrait), "Portrait"),
+        ];
+        let row = opts.into_iter().fold(
+            div().h_flex().items_center().gap_1p5().flex_wrap(),
+            |r, (val, label)| {
+                let active = active_orient == val;
+                let cb = Rc::clone(&on_set_orient);
+                r.child(facet_chip(
+                    SharedString::from(format!("{id_prefix}-orient-{label}")),
+                    label,
+                    active,
+                    move |_, window, cx| cb(val, window, cx),
+                ))
+            },
+        );
+        div()
+            .v_flex()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .font_medium()
+                    .text_color(theme::text_muted())
+                    .child("Orientation"),
+            )
+            .child(row)
+    });
 
     div()
         .v_flex()
@@ -203,6 +262,7 @@ pub fn render_filter_drawer(
                         .child(res_row),
                 ),
         )
+        .when_some(orientation_section, |d, sec| d.child(sec))
         .child(
             div()
                 .v_flex()
