@@ -275,18 +275,8 @@ pub fn render_inspector(
                 .rounded(px(theme::RADIUS_INSPECTOR))
                 .bg(theme::bg_inspector())
                 .border_1()
-                .border_color(theme::border_subtle())
+                .border_color(theme::border_medium())
                 .overflow_hidden()
-                // Specular top refraction rim
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(1.0))
-                        .bg(theme::specular_top_line()),
-                )
                 // Ambient glow behind the top hero section derived from dominant thumbnail color
                 .child(
                     div()
@@ -295,6 +285,7 @@ pub fn render_inspector(
                         .left_0()
                         .right_0()
                         .h(px(210.0))
+                        .rounded_t(px(theme::RADIUS_INSPECTOR))
                         .bg(theme::ambient_glow_bg(entry.dominant_color)),
                 )
                 // Top non-scrolling block: Hero + Title + Primary Actions + Fit
@@ -882,17 +873,8 @@ pub fn render_workshop_inspector(
                 .rounded(px(theme::RADIUS_INSPECTOR))
                 .bg(theme::bg_inspector())
                 .border_1()
-                .border_color(theme::border_subtle())
+                .border_color(theme::border_medium())
                 .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(1.0))
-                        .bg(theme::specular_top_line()),
-                )
                 .child(
                     div()
                         .v_flex()

@@ -160,15 +160,6 @@ pub fn render_shortcuts_modal(
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(1.0))
-                        .bg(theme::specular_top_line()),
-                )
-                .child(
-                    div()
                         .h_flex()
                         .items_center()
                         .justify_between()

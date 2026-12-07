@@ -132,28 +132,35 @@ pub fn render_display_dock(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> im
         }
 
         return div()
-            .h_flex()
             .w_full()
-            .h(px(38.0))
-            .px_4()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .bg(theme::bg_rail())
-            .border_t_1()
-            .border_color(theme::border_subtle())
-            .child(left)
+            .px(px(theme::INSPECTOR_INSET))
+            .pb(px(theme::INSPECTOR_INSET))
             .child(
-                IconButton::new(
-                    "dock-expand-btn",
-                    LucideIcon::ChevronUp,
-                    "Expand Display Dock (D)",
-                )
-                .size(26.0, theme::ICON_SM)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.display_dock_expanded = true;
-                    cx.notify();
-                })),
+                div()
+                    .h_flex()
+                    .w_full()
+                    .h(px(40.0))
+                    .px_3p5()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(theme::RADIUS_INSPECTOR))
+                    .bg(theme::bg_inspector())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .child(left)
+                    .child(
+                        IconButton::new(
+                            "dock-expand-btn",
+                            LucideIcon::ChevronUp,
+                            "Expand Display Dock (D)",
+                        )
+                        .size(26.0, theme::ICON_SM)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.display_dock_expanded = true;
+                            cx.notify();
+                        })),
+                    ),
             )
             .into_any_element();
     }
@@ -233,13 +240,19 @@ pub fn render_display_dock(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> im
             })
             .into_any_element()
     } else {
-        let mut row = div().h_flex().flex_1().min_w_0().items_center().gap_3();
+        let mut row = div()
+            .h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2p5()
+            .overflow_hidden();
         for out in &outputs {
             let w = out.logical_size[0].max(1) as f32;
             let h = out.logical_size[1].max(1) as f32;
             let aspect = (w / h).clamp(0.65, 2.5);
-            let card_h: f32 = 72.0;
-            let card_w = (card_h * aspect).clamp(112.0, 192.0);
+            let card_h: f32 = 64.0;
+            let card_w = (card_h * aspect).clamp(96.0, 168.0);
 
             let selected_single =
                 matches!(&app.selected_target, OutputTarget::Output(n) if n == &out.name);
@@ -302,8 +315,9 @@ pub fn render_display_dock(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> im
                     .id(SharedString::from(format!("dock-mon-{}", out.name)))
                     .relative()
                     .w(px(card_w))
+                    .min_w(px(88.0))
                     .h(px(card_h))
-                    .flex_shrink_0()
+                    .flex_shrink(1.0)
                     .rounded(px(theme::RADIUS_MD))
                     .overflow_hidden()
                     .bg(theme::bg_elevated())
@@ -409,28 +423,37 @@ pub fn render_display_dock(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> im
     };
 
     div()
-        .h_flex()
         .w_full()
-        .px_4()
-        .py_2p5()
-        .gap_4()
-        .items_center()
-        .bg(theme::bg_rail())
-        .border_t_1()
-        .border_color(theme::border_subtle())
-        .child(left_col)
-        .child(monitors_row)
+        .px(px(theme::INSPECTOR_INSET))
+        .pb(px(theme::INSPECTOR_INSET))
         .child(
-            IconButton::new(
-                "dock-collapse-btn",
-                LucideIcon::ChevronDown,
-                "Collapse Display Dock (D)",
-            )
-            .size(28.0, theme::ICON_SM)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.display_dock_expanded = false;
-                cx.notify();
-            })),
+            div()
+                .h_flex()
+                .w_full()
+                .px_4()
+                .py_2p5()
+                .gap_3()
+                .items_center()
+                .rounded(px(theme::RADIUS_INSPECTOR))
+                .bg(theme::bg_inspector())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .child(left_col)
+                .child(monitors_row)
+                .child(
+                    div().flex_shrink_0().child(
+                        IconButton::new(
+                            "dock-collapse-btn",
+                            LucideIcon::ChevronDown,
+                            "Collapse Display Dock (D)",
+                        )
+                        .size(28.0, theme::ICON_SM)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.display_dock_expanded = false;
+                            cx.notify();
+                        })),
+                    ),
+                ),
         )
         .into_any_element()
 }

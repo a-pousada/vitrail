@@ -1976,7 +1976,9 @@ impl Render for VitrailApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_hidden()
-                            .p(px(theme::GALLERY_PADDING))
+                            .px(px(theme::GALLERY_PADDING))
+                            .pt(px(theme::GALLERY_PADDING))
+                            .pb(px(theme::INSPECTOR_INSET))
                             .child(center_body),
                     )
                     .child(display_dock),
