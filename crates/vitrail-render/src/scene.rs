@@ -4004,8 +4004,14 @@ impl WallpaperInstance for SceneWallpaper {
         let surf_h = self.last_surface_size[1].max(1) as f32;
         let ortho_w = self.ortho_width.max(1) as f32;
         let ortho_h = self.ortho_height.max(1) as f32;
-        let scene_uv =
-            screen_uv_to_scene_uv(normalized, surf_w / surf_h, ortho_w / ortho_h, self.fit);
+        let scene_uv = screen_uv_to_scene_uv(
+            normalized,
+            surf_w / surf_h,
+            ortho_w / ortho_h,
+            self.fit,
+            self.align_x,
+            self.align_y,
+        );
         let world = [scene_uv[0] * ortho_w, (1.0 - scene_uv[1]) * ortho_h];
         eng.notify_cursor_click(world);
     }
