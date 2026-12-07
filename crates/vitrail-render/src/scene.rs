@@ -465,10 +465,42 @@ pub struct SceneWallpaper {
     latest_audio: AudioSpectrumFrame,
     elapsed_secs: f32,
     last_dt_secs: f32,
+    last_surface_size: [u32; 2],
     pointer_target: [f32; 2],
     pointer_smoothed: [f32; 2],
     paused: bool,
     gpu: Option<SceneGpuState>,
+}
+
+fn resolve_scheme_color(properties: &BTreeMap<String, ScenePropertyValue>) -> Option<[f32; 3]> {
+    match properties.get("schemecolor") {
+        Some(ScenePropertyValue::Color(rgb)) => Some(*rgb),
+        _ => None,
+    }
+}
+
+fn alignment_pivot_offset(alignment: Option<&str>, size: [f32; 2], scale: [f32; 3]) -> [f32; 2] {
+    let a = alignment
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let hw = (size[0] * scale[0].abs()) * 0.5;
+    let hh = (size[1] * scale[1].abs()) * 0.5;
+    let dx = if a.contains("left") {
+        hw
+    } else if a.contains("right") {
+        -hw
+    } else {
+        0.0
+    };
+    let dy = if a.contains("top") {
+        -hh
+    } else if a.contains("bottom") {
+        hh
+    } else {
+        0.0
+    };
+    [dx, dy]
 }
 
 fn shader_cache_dir() -> Option<PathBuf> {
@@ -2358,6 +2390,106 @@ impl SceneWallpaper {
                     raw_size
                 };
 
+                let pivot_off = alignment_pivot_offset(obj.alignment.as_deref(), layer_size, scale);
+                let mut text_origin = origin;
+                text_origin[0] += pivot_off[0];
+                text_origin[1] += pivot_off[1];
+
+                // Compile any effects attached to the text layer (matching image layers).
+                let mut text_effects = Vec::new();
+                for (ei, eff_ov) in obj.effects.iter().enumerate() {
+                    if eff_ov.visible.user_property.is_none()
+                        && eff_ov.visible.script.is_none()
+                        && !eff_ov.visible.resolve(true, properties)
+                    {
+                        continue;
+                    }
+                    let Some(eff_str) = vfs.read_string(&eff_ov.file) else {
+                        skipped_effects_count += 1;
+                        continue;
+                    };
+                    let Ok(eff_doc) = parse_json_lenient::<EffectDocument>(&eff_str) else {
+                        skipped_effects_count += 1;
+                        continue;
+                    };
+                    for fbo in &eff_doc.fbos {
+                        if !fbo.name.is_empty() {
+                            let s = fbo.scale.max(1.0);
+                            effect_fbo_specs
+                                .entry(fbo.name.clone())
+                                .and_modify(|cur| *cur = cur.min(s))
+                                .or_insert(s);
+                        }
+                    }
+                    for (pass_i, pass_ref) in eff_doc.passes.iter().enumerate() {
+                        let Some(mat_path) = pass_ref.material.as_deref() else {
+                            continue;
+                        };
+                        let Some(mat_str) = vfs.read_string(mat_path) else {
+                            skipped_effects_count += 1;
+                            continue;
+                        };
+                        let Ok(mat_doc) = parse_json_lenient::<MaterialDocument>(&mat_str) else {
+                            skipped_effects_count += 1;
+                            continue;
+                        };
+                        let Some(mat_pass) = mat_doc.passes.first() else {
+                            continue;
+                        };
+                        let mut combos = mat_pass.combos.clone();
+                        let mut constants = mat_pass.constantshadervalues.clone();
+                        if let Some(ov_pass) = eff_ov.passes.get(pass_i) {
+                            for (k, v) in &ov_pass.combos {
+                                combos.insert(k.clone(), *v);
+                            }
+                            for (k, v) in &ov_pass.constantshadervalues {
+                                constants.insert(k.clone(), v.clone());
+                            }
+                        }
+                        let Some((vert_src, frag_src)) = vfs.read_shader_sources(&mat_pass.shader)
+                        else {
+                            skipped_effects_count += 1;
+                            continue;
+                        };
+                        match compile_we_shader_pair(
+                            &vert_src,
+                            &frag_src,
+                            &combos,
+                            &|inc| vfs.read_string(inc),
+                            cache_dir.as_deref(),
+                        ) {
+                            Ok(program) => {
+                                if program.reflection.uses_pointer {
+                                    any_shader_uses_pointer = true;
+                                }
+                                if program.reflection.uses_audio {
+                                    any_shader_uses_audio = true;
+                                }
+                                compiled_effects_count += 1;
+                                text_effects.push(PreparedEffectPass {
+                                    effect_idx: ei,
+                                    pass_idx: pass_i,
+                                    shader_name: mat_pass.shader.clone(),
+                                    program,
+                                    constants,
+                                    aux_textures: Vec::new(),
+                                    target: pass_ref.target.clone(),
+                                    bind: pass_ref
+                                        .bind
+                                        .iter()
+                                        .map(|b| (b.index, b.name.clone()))
+                                        .collect(),
+                                    visible_prop: eff_ov.visible.clone(),
+                                    blend: BlendKind::Opaque,
+                                });
+                            }
+                            Err(_) => {
+                                skipped_effects_count += 1;
+                            }
+                        }
+                    }
+                }
+
                 let tex_key = format!("__vitrail_text_{idx}__");
                 let layer_idx = layers.len();
                 layers.push(PreparedLayer {
@@ -2369,7 +2501,7 @@ impl SceneWallpaper {
                     compose_source_rt: None,
                     target_compose_rt: find_ancestor_compose_rt(idx, &hierarchy, &compose_obj_rt),
                     capture_composite_rts: Vec::new(),
-                    origin,
+                    origin: text_origin,
                     size: layer_size,
                     scale,
                     angles_z_rad: angles[2],
@@ -2378,7 +2510,7 @@ impl SceneWallpaper {
                     color_prop: obj.color.clone(),
                     visible_prop: obj.visible.clone(),
                     blend: BlendKind::Translucent,
-                    effects: Vec::new(),
+                    effects: text_effects,
                     sprite_frames: Vec::new(),
                     sprite_time: 0.0,
                     sprite_idx: 0,
@@ -2533,7 +2665,12 @@ impl SceneWallpaper {
                 &script_specs,
                 properties,
             ) {
-                Ok(eng) if eng.has_bindings() => Some(eng),
+                Ok(mut eng) if eng.has_bindings() => {
+                    if let Some(scheme) = resolve_scheme_color(properties) {
+                        eng.set_color_scheme(scheme);
+                    }
+                    Some(eng)
+                }
                 Ok(_) => None,
                 Err(err) => {
                     warn!(%err, "failed to initialize SceneScript engine");
@@ -2632,6 +2769,7 @@ impl SceneWallpaper {
             latest_audio: AudioSpectrumFrame::default(),
             elapsed_secs: 0.0,
             last_dt_secs: 1.0 / 60.0,
+            last_surface_size: [ortho_width, ortho_height],
             pointer_target: [0.5, 0.5],
             pointer_smoothed: [0.5, 0.5],
             paused: false,
@@ -3823,6 +3961,9 @@ impl WallpaperInstance for SceneWallpaper {
             if props_changed {
                 if let Some(eng) = &mut self.script_engine {
                     eng.update_user_properties(&self.properties);
+                    if let Some(scheme) = resolve_scheme_color(&self.properties) {
+                        eng.set_color_scheme(scheme);
+                    }
                 }
                 self.refresh_text_layers();
             }
@@ -3853,6 +3994,20 @@ impl WallpaperInstance for SceneWallpaper {
                 }
             }
         }
+    }
+
+    fn on_pointer_click(&mut self, normalized: [f32; 2]) {
+        let Some(eng) = &mut self.script_engine else {
+            return;
+        };
+        let surf_w = self.last_surface_size[0].max(1) as f32;
+        let surf_h = self.last_surface_size[1].max(1) as f32;
+        let ortho_w = self.ortho_width.max(1) as f32;
+        let ortho_h = self.ortho_height.max(1) as f32;
+        let scene_uv =
+            screen_uv_to_scene_uv(normalized, surf_w / surf_h, ortho_w / ortho_h, self.fit);
+        let world = [scene_uv[0] * ortho_w, (1.0 - scene_uv[1]) * ortho_h];
+        eng.notify_cursor_click(world);
     }
 
     fn presentation_path_name(&self) -> &'static str {
@@ -3967,6 +4122,7 @@ impl WallpaperInstance for SceneWallpaper {
         physical_size: [u32; 2],
     ) -> Result<()> {
         self.ensure_gpu(gpu, format);
+        self.last_surface_size = [physical_size[0].max(1), physical_size[1].max(1)];
         self.flush_dirty_text_layers(gpu);
 
         let dt = Duration::from_secs_f32(self.last_dt_secs);
@@ -3986,11 +4142,17 @@ impl WallpaperInstance for SceneWallpaper {
             }
         }
 
-        let clear_rgb = self
-            .scene
-            .general
-            .clearcolor
-            .resolve_color([0.0, 0.0, 0.0], &self.properties);
+        let fallback_clear = resolve_scheme_color(&self.properties).unwrap_or([0.0, 0.0, 0.0]);
+        let clear_rgb = if self.scene.general.clearcolor.value.is_some()
+            || self.scene.general.clearcolor.user_property.is_some()
+        {
+            self.scene
+                .general
+                .clearcolor
+                .resolve_color(fallback_clear, &self.properties)
+        } else {
+            fallback_clear
+        };
         let parallax_on = self
             .scene
             .general

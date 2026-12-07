@@ -153,7 +153,9 @@ impl TextRasterizer {
         style: &TextLayerStyle,
         target_size: [f32; 2],
     ) -> RasterizedText {
-        let font_size = style.pointsize.clamp(4.0, 512.0);
+        // Convert typographic points (pt) to scene pixels (96/72 = 4/3) so text/clock layers
+        // match Wallpaper Engine orthographic sizing instead of rendering undersized.
+        let font_size = (style.pointsize * (96.0 / 72.0)).clamp(4.0, 512.0);
         let line_height = (font_size * 1.25).ceil();
         let padding = style.padding.clamp(0.0, 256.0);
 
@@ -399,5 +401,27 @@ mod tests {
         let out = rast.rasterize("", &style, [0.0, 0.0]);
         assert!(out.width >= 1 && out.height >= 1);
         assert_eq!(out.rgba[3], 255);
+    }
+
+    #[test]
+    fn larger_pointsize_produces_larger_rasterized_bounds() {
+        let mut rast = TextRasterizer::new();
+        let small = rast.rasterize(
+            "12:34",
+            &TextLayerStyle {
+                pointsize: 18.0,
+                ..Default::default()
+            },
+            [0.0, 0.0],
+        );
+        let large = rast.rasterize(
+            "12:34",
+            &TextLayerStyle {
+                pointsize: 54.0,
+                ..Default::default()
+            },
+            [0.0, 0.0],
+        );
+        assert!(large.height > small.height);
     }
 }
