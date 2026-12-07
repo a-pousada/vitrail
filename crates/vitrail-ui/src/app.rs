@@ -1623,8 +1623,7 @@ impl VitrailApp {
             0.0
         };
         let min_card_w = self.grid_density.min_card_width();
-        let avail_w = (vw - sidebar_w - inspector_w - theme::GALLERY_PADDING * 2.0)
-            .max(min_card_w);
+        let avail_w = (vw - sidebar_w - inspector_w - theme::GALLERY_PADDING * 2.0).max(min_card_w);
 
         let cols = (((avail_w + theme::GRID_GAP) / (min_card_w + theme::GRID_GAP)).floor()
             as usize)
@@ -1789,7 +1788,10 @@ impl VitrailApp {
                     }))
                     .into_any_element(),
             );
-            (format!("Live previewing \"{title}\" (Esc to revert)"), actions)
+            (
+                format!("Live previewing \"{title}\" (Esc to revert)"),
+                actions,
+            )
         });
 
         let app_for_dismiss = cx.entity().clone();
@@ -1797,14 +1799,11 @@ impl VitrailApp {
         let app_for_age = cx.entity().clone();
         let app_for_reset = cx.entity().clone();
         let filter_drawer = self.library_filters_open.then(|| {
-            let toggle_cb: Rc<dyn Fn(String, &mut Window, &mut App)> = Rc::new({
+            let toggle_cb: crate::components::filter_drawer::TagCallback = Rc::new({
                 let e = app_for_tags.clone();
                 move |tag, _, cx| {
                     e.update(cx, |this, cx| {
-                        if let Some(pos) = this
-                            .library_selected_tags
-                            .iter()
-                            .position(|t| t == &tag)
+                        if let Some(pos) = this.library_selected_tags.iter().position(|t| t == &tag)
                         {
                             this.library_selected_tags.remove(pos);
                         } else {
@@ -1815,7 +1814,7 @@ impl VitrailApp {
                     });
                 }
             });
-            let age_cb: Rc<dyn Fn(AgeRatingFilter, &mut Window, &mut App)> = Rc::new({
+            let age_cb: crate::components::filter_drawer::AgeCallback = Rc::new({
                 let e = app_for_age.clone();
                 move |rating, _, cx| {
                     e.update(cx, |this, cx| {
@@ -1825,7 +1824,7 @@ impl VitrailApp {
                     });
                 }
             });
-            let reset_cb: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Rc::new({
+            let reset_cb: primitives::ClickHandler = Rc::new({
                 let e = app_for_reset.clone();
                 move |_, _, cx| {
                     e.update(cx, |this, cx| {
@@ -1929,8 +1928,8 @@ impl Render for VitrailApp {
         let sidebar = render_sidebar(self, cx);
         let show_library_inspector = self.inspector_open
             && matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites);
-        let show_workshop_inspector = self.active_tab == ActiveTab::Workshop
-            && self.workshop.selected_workshop_id.is_some();
+        let show_workshop_inspector =
+            self.active_tab == ActiveTab::Workshop && self.workshop.selected_workshop_id.is_some();
 
         let center_body: AnyElement = match self.active_tab {
             ActiveTab::Library | ActiveTab::Favorites => {

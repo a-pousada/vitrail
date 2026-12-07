@@ -11,7 +11,8 @@ use vitrail_proto::ScenePropertyValue;
 
 const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STACK_BYTES: usize = 512 * 1024;
-const CALL_TIMEOUT_NANOS: u64 = 15_000_000; // 15 ms per invocation
+const CALL_TIMEOUT_NANOS: u64 = 15_000_000; // 15 ms per untrusted script invocation
+const PRELUDE_TIMEOUT_NANOS: u64 = 250_000_000; // 250 ms for trusted built-in prelude init
 
 #[derive(Debug, Clone)]
 pub struct ScriptLayerInit {
@@ -229,9 +230,13 @@ impl SceneScriptEngine {
     }
 
     fn arm_deadline(&self) {
+        self.arm_deadline_for(CALL_TIMEOUT_NANOS);
+    }
+
+    fn arm_deadline_for(&self, timeout_nanos: u64) {
         let now = self.epoch.elapsed().as_nanos() as u64;
         self.deadline_ns
-            .store(now.saturating_add(CALL_TIMEOUT_NANOS), Ordering::Relaxed);
+            .store(now.saturating_add(timeout_nanos), Ordering::Relaxed);
     }
 
     fn disarm_deadline(&self) {
@@ -244,7 +249,7 @@ impl SceneScriptEngine {
         layers: &[ScriptLayerInit],
         user_properties: &BTreeMap<String, ScenePropertyValue>,
     ) -> Result<()> {
-        self.arm_deadline();
+        self.arm_deadline_for(PRELUDE_TIMEOUT_NANOS);
         let res = self.context.with(|ctx| -> Result<()> {
             let globals = ctx.globals();
             let log_fn = Function::new(ctx.clone(), |level: String, msg: String| {

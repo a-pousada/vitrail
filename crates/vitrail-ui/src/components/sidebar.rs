@@ -79,8 +79,20 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
             .into_any_element()
     };
 
-    let nav_items: [(ActiveTab, LucideIcon, &'static str, &'static str, Option<usize>); 4] = [
-        (ActiveTab::Library, LucideIcon::LayoutGrid, "Library", "1", None),
+    let nav_items: [(
+        ActiveTab,
+        LucideIcon,
+        &'static str,
+        &'static str,
+        Option<usize>,
+    ); 4] = [
+        (
+            ActiveTab::Library,
+            LucideIcon::LayoutGrid,
+            "Library",
+            "1",
+            None,
+        ),
         (
             ActiveTab::Favorites,
             LucideIcon::Heart,
@@ -88,7 +100,13 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
             "2",
             (fav_count > 0).then_some(fav_count),
         ),
-        (ActiveTab::Workshop, LucideIcon::Compass, "Workshop", "3", None),
+        (
+            ActiveTab::Workshop,
+            LucideIcon::Compass,
+            "Workshop",
+            "3",
+            None,
+        ),
         (
             ActiveTab::Rules,
             LucideIcon::SlidersHorizontal,

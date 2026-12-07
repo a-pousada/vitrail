@@ -79,8 +79,16 @@ pub fn render_gallery_topbar(
 
     let filter_pills = [
         (None, LucideIcon::LayoutGrid, "All"),
-        (Some(WorkshopWallpaperType::Scene), LucideIcon::Layers, "Scenes"),
-        (Some(WorkshopWallpaperType::Video), LucideIcon::Film, "Videos"),
+        (
+            Some(WorkshopWallpaperType::Scene),
+            LucideIcon::Layers,
+            "Scenes",
+        ),
+        (
+            Some(WorkshopWallpaperType::Video),
+            LucideIcon::Film,
+            "Videos",
+        ),
         (Some(WorkshopWallpaperType::Web), LucideIcon::Globe, "Web"),
     ]
     .into_iter()

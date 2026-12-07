@@ -6,11 +6,14 @@ let
   inherit (pkgs) lib;
 
   wgslFilter = path: _type: builtins.match ".*\\.wgsl$" path != null;
+  brandAssetFilter = path: _type: builtins.match ".*assets/brand/.*\\.png$" path != null;
   src = lib.cleanSourceWith {
     src = ../.;
     filter =
       path: type:
-      (wgslFilter path type) || (craneLib.filterCargoSources path type);
+      (wgslFilter path type)
+      || (brandAssetFilter path type)
+      || (craneLib.filterCargoSources path type);
   };
 
   # Verified Linux runtime & link libraries for vitraild (SCTK + wgpu 30) and

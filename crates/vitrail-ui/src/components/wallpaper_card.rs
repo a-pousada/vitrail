@@ -199,144 +199,147 @@ pub fn render_wallpaper_card(
         .when(
             show_fav_btn || show_hover_preview || props.is_previewing || props.is_active_on_target,
             |d| {
-            let is_fav = entry.is_favorite;
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(8.0))
-                    .left(px(8.0))
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .when(show_fav_btn, |row| {
-                        row.child(
-                            div()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child({
-                                    let btn = IconButton::new(
-                                        SharedString::from(format!("wcard-fav-{}", entry.id)),
-                                        LucideIcon::Heart,
-                                        if is_fav {
-                                            "Remove from favorites (F)"
-                                        } else {
-                                            "Add to favorites (F)"
-                                        },
-                                    )
-                                    .size(26.0, theme::ICON_XS)
-                                    .rounded_full()
-                                    .frosted()
-                                    .on_click(move |_, _, cx| {
+                let is_fav = entry.is_favorite;
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(8.0))
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(show_fav_btn, |row| {
+                            row.child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
-                                        app_for_fav.update(cx, |this, cx| {
-                                            this.toggle_favorite(fav_id.clone(), cx);
-                                        });
-                                    });
-                                    if is_fav {
-                                        btn.accent(theme::favorite_heart())
-                                    } else {
-                                        btn
-                                    }
-                                }),
-                        )
-                    })
-                    .when(show_hover_preview, |row| {
-                        row.child(
-                            div()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    IconButton::new(
-                                        SharedString::from(format!("wcard-prev-{}", entry.id)),
-                                        if is_previewing_flag {
-                                            LucideIcon::EyeOff
-                                        } else {
-                                            LucideIcon::Eye
-                                        },
-                                        if is_previewing_flag {
-                                            "Stop live preview (Space)"
-                                        } else {
-                                            "Quick live preview (Space)"
-                                        },
-                                    )
-                                    .size(26.0, theme::ICON_XS)
-                                    .rounded_full()
-                                    .frosted()
-                                    .active(is_previewing_flag)
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        app_for_preview.update(cx, |this, cx| {
-                                            if is_previewing_flag {
-                                                this.revert_live_preview(window, cx);
+                                    })
+                                    .child({
+                                        let btn = IconButton::new(
+                                            SharedString::from(format!("wcard-fav-{}", entry.id)),
+                                            LucideIcon::Heart,
+                                            if is_fav {
+                                                "Remove from favorites (F)"
                                             } else {
-                                                this.apply_catalog_item(
-                                                    &preview_entry,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
+                                                "Add to favorites (F)"
+                                            },
+                                        )
+                                        .size(26.0, theme::ICON_XS)
+                                        .rounded_full()
+                                        .frosted()
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            app_for_fav.update(cx, |this, cx| {
+                                                this.toggle_favorite(fav_id.clone(), cx);
+                                            });
                                         });
+                                        if is_fav {
+                                            btn.accent(theme::favorite_heart())
+                                        } else {
+                                            btn
+                                        }
                                     }),
-                                ),
-                        )
-                    })
-                    .when(props.is_previewing, |row| {
-                        row.child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(theme::pill_frosted_bg())
-                                .border_1()
-                                .border_color(theme::tint_border(theme::status_preview()))
-                                .child(theme::lucide(
-                                    LucideIcon::Eye,
-                                    theme::ICON_XS,
-                                    theme::status_preview(),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(theme::FONT_CAPTION))
-                                        .font_medium()
-                                        .text_color(theme::text_primary())
-                                        .child("Preview"),
-                                ),
-                        )
-                    })
-                    .when(props.is_active_on_target && !props.is_previewing, |row| {
-                        row.child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(theme::pill_frosted_bg())
-                                .border_1()
-                                .border_color(theme::tint_border(theme::status_ok()))
-                                .child(theme::lucide(
-                                    LucideIcon::CircleCheck,
-                                    theme::ICON_XS,
-                                    theme::status_ok(),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(theme::FONT_CAPTION))
-                                        .font_medium()
-                                        .text_color(theme::text_primary())
-                                        .child("Active"),
-                                ),
-                        )
-                    }),
-            )
-        })
+                            )
+                        })
+                        .when(show_hover_preview, |row| {
+                            row.child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        IconButton::new(
+                                            SharedString::from(format!("wcard-prev-{}", entry.id)),
+                                            if is_previewing_flag {
+                                                LucideIcon::EyeOff
+                                            } else {
+                                                LucideIcon::Eye
+                                            },
+                                            if is_previewing_flag {
+                                                "Stop live preview (Space)"
+                                            } else {
+                                                "Quick live preview (Space)"
+                                            },
+                                        )
+                                        .size(26.0, theme::ICON_XS)
+                                        .rounded_full()
+                                        .frosted()
+                                        .active(is_previewing_flag)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                app_for_preview.update(cx, |this, cx| {
+                                                    if is_previewing_flag {
+                                                        this.revert_live_preview(window, cx);
+                                                    } else {
+                                                        this.apply_catalog_item(
+                                                            &preview_entry,
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        ),
+                                    ),
+                            )
+                        })
+                        .when(props.is_previewing, |row| {
+                            row.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::pill_frosted_bg())
+                                    .border_1()
+                                    .border_color(theme::tint_border(theme::status_preview()))
+                                    .child(theme::lucide(
+                                        LucideIcon::Eye,
+                                        theme::ICON_XS,
+                                        theme::status_preview(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .font_medium()
+                                            .text_color(theme::text_primary())
+                                            .child("Preview"),
+                                    ),
+                            )
+                        })
+                        .when(props.is_active_on_target && !props.is_previewing, |row| {
+                            row.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::pill_frosted_bg())
+                                    .border_1()
+                                    .border_color(theme::tint_border(theme::status_ok()))
+                                    .child(theme::lucide(
+                                        LucideIcon::CircleCheck,
+                                        theme::ICON_XS,
+                                        theme::status_ok(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .font_medium()
+                                            .text_color(theme::text_primary())
+                                            .child("Active"),
+                                    ),
+                            )
+                        }),
+                )
+            },
+        )
         // Top-right: Frosted media type badge
         .when(show_type_pill, |d| {
             d.child(

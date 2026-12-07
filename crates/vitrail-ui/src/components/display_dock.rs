@@ -12,7 +12,10 @@ use vitrail_proto::{OutputPowerPolicy, OutputStatus, OutputTarget, Request, Wall
 /// - Expanded (`display_dock_expanded == true`): generous proportional monitor silhouettes
 ///   with live wallpaper thumbnails, resolution/Hz, semantic policy dot, and clear action.
 /// - Collapsed (`display_dock_expanded == false`): slim 34px bar with inline clickable pills.
-pub fn render_display_dock(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl IntoElement + use<> {
+pub fn render_display_dock(
+    app: &VitrailApp,
+    cx: &mut Context<VitrailApp>,
+) -> impl IntoElement + use<> {
     let all_selected = app.selected_target == OutputTarget::All;
     let outputs: Vec<OutputStatus> = app
         .status
@@ -374,15 +377,19 @@ pub fn render_display_dock(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> im
                                     .size(22.0, theme::ICON_XS)
                                     .rounded_full()
                                     .frosted()
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        send_command_async(
-                                            sock_for_clear.clone(),
-                                            Request::ClearOutput {
-                                                target: OutputTarget::Output(clear_name.clone()),
-                                            },
-                                        );
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            send_command_async(
+                                                sock_for_clear.clone(),
+                                                Request::ClearOutput {
+                                                    target: OutputTarget::Output(
+                                                        clear_name.clone(),
+                                                    ),
+                                                },
+                                            );
+                                        },
+                                    ),
                                 ),
                         )
                     })

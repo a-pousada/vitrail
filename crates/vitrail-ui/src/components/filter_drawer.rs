@@ -80,14 +80,17 @@ fn facet_chip(
         .child(label.into())
 }
 
+pub type TagCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type AgeCallback = Rc<dyn Fn(AgeRatingFilter, &mut Window, &mut App)>;
+
 /// Collapsible Steam Tags & Characteristics Filter Drawer shared by Library & Workshop.
 pub fn render_filter_drawer(
     id_prefix: &'static str,
     selected_tags: &[String],
     age_rating: AgeRatingFilter,
-    on_toggle_tag: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    on_set_age: Rc<dyn Fn(AgeRatingFilter, &mut Window, &mut App)>,
-    on_reset: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    on_toggle_tag: TagCallback,
+    on_set_age: AgeCallback,
+    on_reset: primitives::ClickHandler,
 ) -> impl IntoElement {
     let age_row = [
         AgeRatingFilter::All,
@@ -96,16 +99,19 @@ pub fn render_filter_drawer(
         AgeRatingFilter::Mature,
     ]
     .into_iter()
-    .fold(div().h_flex().items_center().gap_1p5().flex_wrap(), |row, rating| {
-        let active = age_rating == rating;
-        let cb = Rc::clone(&on_set_age);
-        row.child(facet_chip(
-            SharedString::from(format!("{id_prefix}-age-{}", rating.label())),
-            rating.label(),
-            active,
-            move |_, window, cx| cb(rating, window, cx),
-        ))
-    });
+    .fold(
+        div().h_flex().items_center().gap_1p5().flex_wrap(),
+        |row, rating| {
+            let active = age_rating == rating;
+            let cb = Rc::clone(&on_set_age);
+            row.child(facet_chip(
+                SharedString::from(format!("{id_prefix}-age-{}", rating.label())),
+                rating.label(),
+                active,
+                move |_, window, cx| cb(rating, window, cx),
+            ))
+        },
+    );
 
     let res_row = RESOLUTION_FACETS.iter().fold(
         div().h_flex().items_center().gap_1p5().flex_wrap(),
@@ -217,9 +223,9 @@ pub fn render_active_filter_chips(
     id_prefix: &'static str,
     selected_tags: &[String],
     age_rating: AgeRatingFilter,
-    on_remove_tag: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    on_clear_age: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    on_reset: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    on_remove_tag: TagCallback,
+    on_clear_age: primitives::ClickHandler,
+    on_reset: primitives::ClickHandler,
 ) -> Option<AnyElement> {
     if selected_tags.is_empty() && age_rating == AgeRatingFilter::All {
         return None;
@@ -245,7 +251,11 @@ pub fn render_active_filter_chips(
                 .cursor_pointer()
                 .on_click(move |ev, window, cx| cb(ev, window, cx))
                 .child(format!("Rating: {}", age_rating.label()))
-                .child(theme::lucide(LucideIcon::X, theme::ICON_XS, theme::text_muted())),
+                .child(theme::lucide(
+                    LucideIcon::X,
+                    theme::ICON_XS,
+                    theme::text_muted(),
+                )),
         );
     }
 
@@ -269,7 +279,11 @@ pub fn render_active_filter_chips(
                 .cursor_pointer()
                 .on_click(move |_, window, cx| cb(tag_c.clone(), window, cx))
                 .child(tag.clone())
-                .child(theme::lucide(LucideIcon::X, theme::ICON_XS, theme::text_muted())),
+                .child(theme::lucide(
+                    LucideIcon::X,
+                    theme::ICON_XS,
+                    theme::text_muted(),
+                )),
         );
     }
 

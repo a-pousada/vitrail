@@ -179,11 +179,12 @@ pub fn render_inspector(
             icon: None,
         })
         .collect();
-    let fit_control = primitives::segmented_control(fit_items, &current_fit, 24.0, move |mode, _, cx| {
-        app_for_fit.update(cx, |this, cx| {
-            this.set_inspected_fit(mode, cx);
+    let fit_control =
+        primitives::segmented_control(fit_items, &current_fit, 24.0, move |mode, _, cx| {
+            app_for_fit.update(cx, |this, cx| {
+                this.set_inspected_fit(mode, cx);
+            });
         });
-    });
 
     let prop_filter_q = app
         .property_filter_input
@@ -216,7 +217,8 @@ pub fn render_inspector(
                 } else {
                     defs.iter()
                         .filter(|d| {
-                            let lbl = sanitize_property_label(&d.key, &d.label).to_ascii_lowercase();
+                            let lbl =
+                                sanitize_property_label(&d.key, &d.label).to_ascii_lowercase();
                             lbl.contains(&prop_filter_q)
                                 || d.key.to_ascii_lowercase().contains(&prop_filter_q)
                         })
@@ -308,24 +310,22 @@ pub fn render_inspector(
                                 .border_color(theme::border_medium())
                                 .child(hero_preview)
                                 .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(8.0))
-                                        .right(px(8.0))
-                                        .child(
-                                            IconButton::new(
-                                                "insp-close-btn",
-                                                LucideIcon::X,
-                                                "Close Inspector (I)",
-                                            )
-                                            .size(26.0, theme::ICON_XS)
-                                            .rounded_full()
-                                            .frosted()
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                    div().absolute().top(px(8.0)).right(px(8.0)).child(
+                                        IconButton::new(
+                                            "insp-close-btn",
+                                            LucideIcon::X,
+                                            "Close Inspector (I)",
+                                        )
+                                        .size(26.0, theme::ICON_XS)
+                                        .rounded_full()
+                                        .frosted()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.inspector_open = false;
                                                 cx.notify();
-                                            })),
+                                            }),
                                         ),
+                                    ),
                                 )
                                 .when(is_previewing, |d| {
                                     d.child(
@@ -395,9 +395,10 @@ pub fn render_inspector(
                                                     .size(28.0, theme::ICON_SM)
                                                     .rounded_full()
                                                     .on_click(move |_, _, _| {
-                                                        let _ = std::process::Command::new("xdg-open")
-                                                            .arg(&root_dir_for_open)
-                                                            .spawn();
+                                                        let _ =
+                                                            std::process::Command::new("xdg-open")
+                                                                .arg(&root_dir_for_open)
+                                                                .spawn();
                                                     }),
                                                 )
                                                 .when_some(workshop_id_for_copy, |row, wid| {
@@ -489,8 +490,9 @@ pub fn render_inspector(
                                                             .border_color(theme::border_subtle())
                                                             .text_color(theme::text_muted())
                                                             .hover(|s| {
-                                                                s.bg(theme::bg_hover())
-                                                                    .text_color(theme::text_primary())
+                                                                s.bg(theme::bg_hover()).text_color(
+                                                                    theme::text_primary(),
+                                                                )
                                                             })
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -552,11 +554,13 @@ pub fn render_inspector(
                                 .child(
                                     div().flex_1().min_w_0().child(
                                         VitrailButton::new("insp-apply-cta", apply_label)
-                                            .variant(if !is_playable || (is_applied && !is_previewing) {
-                                                ButtonVariant::Secondary
-                                            } else {
-                                                ButtonVariant::Primary
-                                            })
+                                            .variant(
+                                                if !is_playable || (is_applied && !is_previewing) {
+                                                    ButtonVariant::Secondary
+                                                } else {
+                                                    ButtonVariant::Primary
+                                                },
+                                            )
                                             .size(ButtonSize::Lg)
                                             .icon(if !is_playable {
                                                 LucideIcon::Ban
@@ -597,18 +601,20 @@ pub fn render_inspector(
                                         .size(36.0, theme::ICON_MD)
                                         .rounded_full()
                                         .active(is_previewing)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if is_previewing {
-                                                this.revert_live_preview(window, cx);
-                                            } else {
-                                                this.apply_catalog_item(
-                                                    &entry_for_preview,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                if is_previewing {
+                                                    this.revert_live_preview(window, cx);
+                                                } else {
+                                                    this.apply_catalog_item(
+                                                        &entry_for_preview,
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
                                     )
                                 }),
                         )
@@ -708,25 +714,21 @@ pub fn render_inspector(
                         .overflow_hidden()
                         .border_t_1()
                         .border_color(theme::border_subtle())
-                        .child(
-                            div().px_4().pt_3().pb_2().child(
-                                primitives::section_header(
-                                    "PROPERTIES",
-                                    Some(LucideIcon::SlidersHorizontal),
-                                    (prop_count > 0).then_some(prop_count),
-                                    (prop_count > 0).then(|| {
-                                        VitrailButton::new("insp-reset-props", "Reset")
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ButtonSize::Sm)
-                                            .icon(LucideIcon::RotateCcw)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.reset_inspected_properties(window, cx);
-                                            }))
-                                            .into_any_element()
-                                    }),
-                                ),
-                            ),
-                        )
+                        .child(div().px_4().pt_3().pb_2().child(primitives::section_header(
+                            "PROPERTIES",
+                            Some(LucideIcon::SlidersHorizontal),
+                            (prop_count > 0).then_some(prop_count),
+                            (prop_count > 0).then(|| {
+                                VitrailButton::new("insp-reset-props", "Reset")
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm)
+                                    .icon(LucideIcon::RotateCcw)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_inspected_properties(window, cx);
+                                    }))
+                                    .into_any_element()
+                            }),
+                        )))
                         .when(
                             matches!(
                                 entry.wallpaper_type,
@@ -892,24 +894,22 @@ pub fn render_workshop_inspector(
                                 .border_color(theme::border_medium())
                                 .child(hero)
                                 .child(
-                                    div()
-                                        .absolute()
-                                        .top(px(8.0))
-                                        .right(px(8.0))
-                                        .child(
-                                            IconButton::new(
-                                                "ws-insp-close",
-                                                LucideIcon::X,
-                                                "Close details",
-                                            )
-                                            .size(26.0, theme::ICON_XS)
-                                            .rounded_full()
-                                            .frosted()
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                    div().absolute().top(px(8.0)).right(px(8.0)).child(
+                                        IconButton::new(
+                                            "ws-insp-close",
+                                            LucideIcon::X,
+                                            "Close details",
+                                        )
+                                        .size(26.0, theme::ICON_XS)
+                                        .rounded_full()
+                                        .frosted()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.workshop.selected_workshop_id = None;
                                                 cx.notify();
-                                            })),
+                                            }),
                                         ),
+                                    ),
                                 ),
                         )
                         .child(
@@ -940,11 +940,13 @@ pub fn render_workshop_inspector(
                                             )
                                             .size(28.0, theme::ICON_SM)
                                             .rounded_full()
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    wid_copy.clone(),
-                                                ));
-                                            }),
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(wid_copy.clone()),
+                                                    );
+                                                },
+                                            ),
                                         ),
                                 )
                                 .child(
@@ -1029,14 +1031,16 @@ pub fn render_workshop_inspector(
                                     )
                                     .size(36.0, theme::ICON_MD)
                                     .rounded_full()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_workshop_download(
-                                            item_dl.clone(),
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.start_workshop_download(
+                                                item_dl.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                                 .into_any_element()
                         })

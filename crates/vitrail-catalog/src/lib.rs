@@ -515,6 +515,79 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogEntry> {
     })
 }
 
+fn entry_rating_kind(entry: &CatalogEntry) -> AgeRatingFilter {
+    if let Some(r) = &entry.content_rating {
+        let lower = r.trim().to_ascii_lowercase();
+        if lower == "mature" || lower == "nsfw" {
+            return AgeRatingFilter::Mature;
+        }
+        if lower == "questionable" {
+            return AgeRatingFilter::Questionable;
+        }
+    }
+    for t in &entry.tags {
+        let lower = t.trim().to_ascii_lowercase();
+        if lower == "mature" || lower == "nsfw" {
+            return AgeRatingFilter::Mature;
+        }
+        if lower == "questionable" {
+            return AgeRatingFilter::Questionable;
+        }
+    }
+    AgeRatingFilter::Everyone
+}
+
+fn tag_matches_entry(entry: &CatalogEntry, req: &str) -> bool {
+    let needle = req.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let aliases: &[&str] = match needle.as_str() {
+        "4k" | "3840 x 2160" => &["4k", "3840", "2160"],
+        "1440p" | "2560 x 1440" => &["1440", "2560", "2k"],
+        "1080p" | "1920 x 1080" => &["1080", "1920", "full hd"],
+        "ultrawide" => &["ultrawide", "3440", "2560 x 1080"],
+        _ => &[],
+    };
+
+    let check_haystack = |hay: &str| {
+        let low = hay.to_ascii_lowercase();
+        if low.contains(&needle) {
+            return true;
+        }
+        aliases.iter().any(|a| low.contains(a))
+    };
+
+    entry.tags.iter().any(|t| check_haystack(t))
+        || (!aliases.is_empty()
+            && (check_haystack(&entry.title) || check_haystack(&entry.description)))
+}
+
+fn matches_extra_filters(entry: &CatalogEntry, filter: &CatalogFilter) -> bool {
+    match filter.age_rating {
+        AgeRatingFilter::All => {}
+        AgeRatingFilter::Everyone => {
+            if entry_rating_kind(entry) != AgeRatingFilter::Everyone {
+                return false;
+            }
+        }
+        AgeRatingFilter::Questionable => {
+            if entry_rating_kind(entry) != AgeRatingFilter::Questionable {
+                return false;
+            }
+        }
+        AgeRatingFilter::Mature => {
+            if entry_rating_kind(entry) != AgeRatingFilter::Mature {
+                return false;
+            }
+        }
+    }
+    filter
+        .required_tags
+        .iter()
+        .all(|req| tag_matches_entry(entry, req))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,76 +771,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
-}
-
-fn entry_rating_kind(entry: &CatalogEntry) -> AgeRatingFilter {
-    if let Some(r) = &entry.content_rating {
-        let lower = r.trim().to_ascii_lowercase();
-        if lower == "mature" || lower == "nsfw" {
-            return AgeRatingFilter::Mature;
-        }
-        if lower == "questionable" {
-            return AgeRatingFilter::Questionable;
-        }
-    }
-    for t in &entry.tags {
-        let lower = t.trim().to_ascii_lowercase();
-        if lower == "mature" || lower == "nsfw" {
-            return AgeRatingFilter::Mature;
-        }
-        if lower == "questionable" {
-            return AgeRatingFilter::Questionable;
-        }
-    }
-    AgeRatingFilter::Everyone
-}
-
-fn tag_matches_entry(entry: &CatalogEntry, req: &str) -> bool {
-    let needle = req.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return true;
-    }
-    let aliases: &[&str] = match needle.as_str() {
-        "4k" | "3840 x 2160" => &["4k", "3840", "2160"],
-        "1440p" | "2560 x 1440" => &["1440", "2560", "2k"],
-        "1080p" | "1920 x 1080" => &["1080", "1920", "full hd"],
-        "ultrawide" => &["ultrawide", "3440", "2560 x 1080"],
-        _ => &[],
-    };
-
-    let check_haystack = |hay: &str| {
-        let low = hay.to_ascii_lowercase();
-        if low.contains(&needle) {
-            return true;
-        }
-        aliases.iter().any(|a| low.contains(a))
-    };
-
-    entry.tags.iter().any(|t| check_haystack(t))
-        || (!aliases.is_empty() && (check_haystack(&entry.title) || check_haystack(&entry.description)))
-}
-
-fn matches_extra_filters(entry: &CatalogEntry, filter: &CatalogFilter) -> bool {
-    match filter.age_rating {
-        AgeRatingFilter::All => {}
-        AgeRatingFilter::Everyone => {
-            if entry_rating_kind(entry) != AgeRatingFilter::Everyone {
-                return false;
-            }
-        }
-        AgeRatingFilter::Questionable => {
-            if entry_rating_kind(entry) != AgeRatingFilter::Questionable {
-                return false;
-            }
-        }
-        AgeRatingFilter::Mature => {
-            if entry_rating_kind(entry) != AgeRatingFilter::Mature {
-                return false;
-            }
-        }
-    }
-    filter
-        .required_tags
-        .iter()
-        .all(|req| tag_matches_entry(entry, req))
 }

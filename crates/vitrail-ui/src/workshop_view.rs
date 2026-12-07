@@ -491,7 +491,13 @@ impl VitrailApp {
     }
 
     pub(crate) fn jump_to_workshop_page(&mut self, cx: &mut Context<Self>) {
-        let raw = self.workshop.page_jump_input.read(cx).value().trim().to_string();
+        let raw = self
+            .workshop
+            .page_jump_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if let Ok(target) = raw.parse::<u32>() {
             let total_pages = self.workshop.total.max(1).div_ceil(24).max(1);
             let clamped = target.clamp(1, total_pages);

@@ -130,14 +130,18 @@ pub fn render_rules_tab(
             icon: None,
         })
         .collect();
-    let scale_segmented =
-        primitives::segmented_control(scale_items, &current_scale_bucket, 26.0, move |pct, _, cx| {
+    let scale_segmented = primitives::segmented_control(
+        scale_items,
+        &current_scale_bucket,
+        26.0,
+        move |pct, _, cx| {
             app_for_scale.update(cx, |this, cx| {
                 this.editing_assignment.render_scale = pct as f32 / 100.0;
                 this.push_assignment();
                 cx.notify();
             });
-        });
+        },
+    );
 
     let preset_cards = ProceduralPreset::ALL.into_iter().fold(
         div().h_flex().gap_2().flex_wrap(),

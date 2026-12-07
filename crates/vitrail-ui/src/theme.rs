@@ -14,11 +14,17 @@ pub const GRID_GAP: f32 = 14.0;
 pub const MIN_CARD_WIDTH: f32 = 236.0;
 
 /// Spacing scale (4px grid)
+#[allow(dead_code)]
 pub const SPACE_1: f32 = 4.0;
+#[allow(dead_code)]
 pub const SPACE_2: f32 = 8.0;
+#[allow(dead_code)]
 pub const SPACE_3: f32 = 12.0;
+#[allow(dead_code)]
 pub const SPACE_4: f32 = 16.0;
+#[allow(dead_code)]
 pub const SPACE_5: f32 = 20.0;
+#[allow(dead_code)]
 pub const SPACE_6: f32 = 24.0;
 
 /// Radii
@@ -32,6 +38,7 @@ pub const RADIUS_INSPECTOR: f32 = 16.0;
 pub const ICON_XS: f32 = 12.0;
 pub const ICON_SM: f32 = 14.0;
 pub const ICON_MD: f32 = 16.0;
+#[allow(dead_code)]
 pub const ICON_LG: f32 = 20.0;
 pub const ICON_XL: f32 = 28.0;
 
@@ -40,6 +47,7 @@ pub const FONT_CAPTION: f32 = 11.0;
 pub const FONT_BODY_SM: f32 = 12.0;
 pub const FONT_BODY: f32 = 13.0;
 pub const FONT_TITLE_SM: f32 = 15.0;
+#[allow(dead_code)]
 pub const FONT_TITLE_LG: f32 = 18.0;
 
 /// Default ambient glow accent when no dominant thumbnail color is available (Cathedral Cobalt).
@@ -102,6 +110,7 @@ pub fn border_strong() -> Hsla {
     rgba(0xFFFFFF2E).into() // ~18% white
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn border_specular() -> Hsla {
     rgba(0xFFFFFF3D).into() // ~24% white
@@ -275,6 +284,7 @@ pub fn ambient_glow_bg(dominant_rgb: Option<u32>) -> Background {
 }
 
 /// Subtle stained-glass refraction rim for top edges of floating panels.
+#[allow(dead_code)]
 pub fn specular_top_line() -> Background {
     linear_gradient(
         90.0,

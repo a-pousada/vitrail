@@ -93,30 +93,29 @@ pub fn render_shortcuts_modal(
     let groups_col = SHORTCUT_GROUPS
         .iter()
         .fold(div().v_flex().gap_4(), |col, group| {
-            let rows_col = group
-                .rows
-                .iter()
-                .fold(div().v_flex().gap_2(), |rcol, row| {
-                    let keys_row = row.keys.iter().fold(
-                        div().h_flex().items_center().gap_1(),
-                        |krow, k| krow.child(primitives::keycap(*k)),
-                    );
-                    rcol.child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .py_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(theme::FONT_BODY_SM))
-                                    .text_color(theme::text_secondary())
-                                    .child(row.description),
-                            )
-                            .child(keys_row),
-                    )
-                });
+            let rows_col = group.rows.iter().fold(div().v_flex().gap_2(), |rcol, row| {
+                let keys_row = row
+                    .keys
+                    .iter()
+                    .fold(div().h_flex().items_center().gap_1(), |krow, k| {
+                        krow.child(primitives::keycap(*k))
+                    });
+                rcol.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .py_0p5()
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
+                                .child(row.description),
+                        )
+                        .child(keys_row),
+                )
+            });
 
             col.child(
                 div()

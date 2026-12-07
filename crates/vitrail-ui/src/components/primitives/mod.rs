@@ -15,6 +15,9 @@ pub fn tooltip_fn(
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
+pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
     Primary,
@@ -61,7 +64,7 @@ pub struct VitrailButton {
     full_width: bool,
     rounded_full: bool,
     tooltip: Option<SharedString>,
-    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_click: Option<ClickHandler>,
 }
 
 impl VitrailButton {
@@ -105,11 +108,13 @@ impl VitrailButton {
         self
     }
 
+    #[allow(dead_code)]
     pub fn rounded_md(mut self) -> Self {
         self.rounded_full = false;
         self
     }
 
+    #[allow(dead_code)]
     pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tooltip.into());
         self
@@ -165,7 +170,7 @@ impl RenderOnce for VitrailButton {
 
         let variant = self.variant;
         let on_click = self.on_click;
-        let base = div()
+        div()
             .id(self.id)
             .h(px(h_px))
             .when(self.full_width, |d| d.w_full())
@@ -201,10 +206,10 @@ impl RenderOnce for VitrailButton {
                     })
             })
             .when_some(self.tooltip, |d, tip| d.tooltip(tooltip_fn(tip)))
-            .when_some(self.icon, |d, ic| d.child(theme::lucide(ic, icon_px, text_col)))
-            .child(self.label);
-
-        base
+            .when_some(self.icon, |d, ic| {
+                d.child(theme::lucide(ic, icon_px, text_col))
+            })
+            .child(self.label)
     }
 }
 
@@ -221,7 +226,7 @@ pub struct IconButton {
     rounded_full: bool,
     frosted: bool,
     accent_color: Option<Hsla>,
-    on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_click: Option<ClickHandler>,
 }
 
 impl IconButton {
@@ -437,11 +442,7 @@ pub fn media_badge(kind: WorkshopWallpaperType, frosted: bool) -> impl IntoEleme
     } else {
         theme::tint_bg(accent)
     };
-    let border = if frosted {
-        theme::tint_border(accent)
-    } else {
-        theme::tint_border(accent)
-    };
+    let border = theme::tint_border(accent);
     div()
         .h_flex()
         .items_center()
@@ -503,6 +504,7 @@ pub fn section_header(
         .when_some(right_action, |d, action| d.child(action))
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NoticeTone {
     Info,
@@ -530,7 +532,7 @@ pub fn notice_banner(
     message: impl Into<SharedString>,
     actions: Vec<AnyElement>,
     dismiss_id: Option<&'static str>,
-    on_dismiss: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    on_dismiss: Option<ClickHandler>,
 ) -> impl IntoElement {
     let (icon, accent) = tone.palette();
     let is_tinted = tone != NoticeTone::Info;
