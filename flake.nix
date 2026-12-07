@@ -66,6 +66,7 @@
         {
           default = built.vitrail;
           vitrail = built.vitrail;
+          deps = built.cargoArtifacts;
         }
       );
 

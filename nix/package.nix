@@ -136,7 +136,13 @@ let
   );
 in
 {
-  inherit vitrail runtimeLibs webHelperLibs gstPluginPath;
+  inherit
+    vitrail
+    cargoArtifacts
+    runtimeLibs
+    webHelperLibs
+    gstPluginPath
+    ;
 
   checks = {
     inherit vitrail;
