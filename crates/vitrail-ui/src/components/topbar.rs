@@ -30,7 +30,7 @@ pub fn sort_label(sort: CatalogSort) -> &'static str {
 /// - Inspector collapse/expand button
 pub fn render_gallery_topbar(
     app: &VitrailApp,
-    compact: bool,
+    _compact: bool,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
     let has_search = !app.search_input.read(cx).value().trim().is_empty();
@@ -45,8 +45,9 @@ pub fn render_gallery_topbar(
         .gap_2()
         .h(px(36.0))
         .px_3()
-        .when(compact, |d| d.w_full())
-        .when(!compact, |d| d.flex_1().min_w(px(220.0)).max_w(px(420.0)))
+        .flex_1()
+        .min_w(px(160.0))
+        .max_w(px(520.0))
         .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_input())
         .border_1()
@@ -340,40 +341,39 @@ pub fn render_gallery_topbar(
         },
     );
 
-    let right_controls = div()
+    let top_row_controls = div()
         .h_flex()
         .items_center()
         .gap_1p5()
+        .flex_shrink_0()
         .child(filters_toggle)
-        .child(density_control)
         .child(sort_popover)
         .child(nsfw_toggle)
         .child(inspector_toggle);
 
-    let filters_row = div()
+    let top_row = div()
         .h_flex()
+        .w_full()
         .items_center()
         .justify_between()
         .gap_2()
-        .when(compact, |d| d.w_full())
-        .child(filter_row_left)
-        .child(right_controls);
+        .child(search_box)
+        .child(top_row_controls);
 
-    if compact {
-        div()
-            .v_flex()
-            .w_full()
-            .gap_2p5()
-            .child(search_box)
-            .child(filters_row)
-    } else {
-        div()
-            .h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(search_box)
-            .child(filters_row)
-    }
+    let filters_row = div()
+        .h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .flex_wrap()
+        .child(filter_row_left)
+        .child(density_control);
+
+    div()
+        .v_flex()
+        .w_full()
+        .gap_2p5()
+        .child(top_row)
+        .child(filters_row)
 }

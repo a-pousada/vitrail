@@ -316,6 +316,26 @@ pub fn render_inspector(
                                 .border_1()
                                 .border_color(theme::border_medium())
                                 .child(hero_preview)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .right(px(8.0))
+                                        .child(
+                                            IconButton::new(
+                                                "insp-close-btn",
+                                                LucideIcon::X,
+                                                "Close Inspector (I)",
+                                            )
+                                            .size(26.0, theme::ICON_XS)
+                                            .rounded_full()
+                                            .frosted()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.inspector_open = false;
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
                                 .when(is_previewing, |d| {
                                     d.child(
                                         div()
