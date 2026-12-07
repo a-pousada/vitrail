@@ -66,6 +66,14 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Toggle right Inspector panel",
             },
             ShortcutRow {
+                keys: &["[", "B"],
+                description: "Collapse or expand left sidebar",
+            },
+            ShortcutRow {
+                keys: &["D"],
+                description: "Collapse or expand bottom Display Dock",
+            },
+            ShortcutRow {
                 keys: &["?"],
                 description: "Open or close keyboard shortcuts",
             },

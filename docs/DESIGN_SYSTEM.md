@@ -173,6 +173,18 @@ Every interactive element must explicitly handle:
 | `Enter` | Library / Favorites | Apply selected wallpaper to target |
 | `F` | Library / Favorites | Toggle Favorite on inspected wallpaper |
 | `I` | Library / Favorites | Toggle right Inspector panel |
+| `[` / `B` | Global | Collapse or expand left sidebar |
+| `D` | Global | Collapse or expand bottom Display Dock |
 | `P` | Global | Toggle global daemon Pause/Resume |
 | `?` | Global | Open / close Keyboard Shortcuts modal |
 | `Esc` | Global | Close modal -> blur input -> revert Live Preview |
+
+---
+
+## 7. Interactive Navigation & Display Surfaces
+
+- **Full-Color Brand Mark:** `theme::brand_logo_color` embeds the 128px rasterized Cathedral Glass mark (`assets/brand/vitrail-mark-128.png`) so the four stained-glass gradients remain intact in GPUI.
+- **Collapsible Sidebar (`220px` <-> `64px`):** Toggled via `PanelLeftClose` / `PanelLeftOpen` or `[` / `B`; collapsed mode centers icons with tooltips and stacks footer controls vertically.
+- **Bottom Display Dock (`components/display_dock.rs`):** Expanded by default along the bottom of the center column with proportional monitor silhouettes (`112px`–`192px` wide), active wallpaper previews, semantic policy dots, and per-output `ClearOutput`. Collapses to a `38px` inline pill bar (`D`).
+- **Faceted Filter Drawer (`components/filter_drawer.rs`):** Shared across Library and Workshop with Age Rating (`All`, `Everyone`, `Questionable`, `Mature`), Resolution/Layout, and Steam AppID 431960 Genre/Feature facets, plus removable active filter chips.
+- **Workshop Pagination & Pre-Download Inspector:** Sliding numbered page window (`1 ... cur ... total`) with direct `Go to` page input, plus right-side Workshop Inspector (`render_workshop_inspector`) for inspecting descriptions, tags, and size before downloading.

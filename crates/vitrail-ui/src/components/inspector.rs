@@ -4,14 +4,17 @@ use crate::components::primitives::{
 };
 use crate::components::property_controls::{render_scene_properties, render_video_properties};
 use crate::components::wallpaper_card::{format_size, is_mature_entry, wallpaper_type_label};
+use crate::property_sanitizer::sanitize_property_label;
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_catalog::CatalogEntry;
+use vitrail_format::properties::ProjectPropertyDef;
 use vitrail_proto::{OutputTarget, VideoFitMode};
 use vitrail_steam::WorkshopWallpaperType;
 
@@ -182,6 +185,14 @@ pub fn render_inspector(
         });
     });
 
+    let prop_filter_q = app
+        .property_filter_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_ascii_lowercase();
+    let total_scene_props = app.inspected_scene_prop_defs.len();
+
     let (prop_count, props_body): (usize, AnyElement) = match entry.wallpaper_type {
         WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
             let defs = &app.inspected_scene_prop_defs;
@@ -200,10 +211,32 @@ pub fn render_inspector(
                         .into_any_element(),
                 )
             } else {
-                (
-                    defs.len(),
-                    render_scene_properties(app, defs, &vals, cx).into_any_element(),
-                )
+                let filtered_defs: Vec<ProjectPropertyDef> = if prop_filter_q.is_empty() {
+                    defs.clone()
+                } else {
+                    defs.iter()
+                        .filter(|d| {
+                            let lbl = sanitize_property_label(&d.key, &d.label).to_ascii_lowercase();
+                            lbl.contains(&prop_filter_q)
+                                || d.key.to_ascii_lowercase().contains(&prop_filter_q)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let body = if filtered_defs.is_empty() {
+                    div()
+                        .py_6()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("No matching properties")
+                        .into_any_element()
+                } else {
+                    render_scene_properties(app, &filtered_defs, &vals, cx).into_any_element()
+                };
+                (defs.len(), body)
             }
         }
         WorkshopWallpaperType::Video => {
@@ -402,7 +435,73 @@ pub fn render_inspector(
                                         .text_xs()
                                         .text_color(theme::text_secondary())
                                         .child(subtitle),
-                                ),
+                                )
+                                .when(!entry.description.trim().is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .text_color(theme::text_muted())
+                                            .line_clamp(2)
+                                            .child(entry.description.clone()),
+                                    )
+                                })
+                                .when(!entry.tags.is_empty(), |d| {
+                                    let tags_row = entry.tags.iter().take(6).fold(
+                                        div().h_flex().items_center().gap_1().flex_wrap().pt_0p5(),
+                                        |row, tag| {
+                                            let tag_c = tag.clone();
+                                            let is_active_tag = app
+                                                .library_selected_tags
+                                                .iter()
+                                                .any(|t| t.eq_ignore_ascii_case(&tag_c));
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "insp-tag-{tag}"
+                                                    )))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .text_size(px(10.0))
+                                                    .cursor_pointer()
+                                                    .when(is_active_tag, |c| {
+                                                        c.bg(theme::tint_bg(theme::accent_cobalt()))
+                                                            .border_1()
+                                                            .border_color(theme::tint_border(
+                                                                theme::accent_cobalt(),
+                                                            ))
+                                                            .text_color(theme::text_primary())
+                                                    })
+                                                    .when(!is_active_tag, |c| {
+                                                        c.bg(theme::bg_elevated())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .text_color(theme::text_muted())
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_hover())
+                                                                    .text_color(theme::text_primary())
+                                                            })
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(pos) = this
+                                                            .library_selected_tags
+                                                            .iter()
+                                                            .position(|t| t == &tag_c)
+                                                        {
+                                                            this.library_selected_tags.remove(pos);
+                                                        } else {
+                                                            this.library_selected_tags
+                                                                .push(tag_c.clone());
+                                                        }
+                                                        this.reload_catalog_view(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(tag.clone()),
+                                            )
+                                        },
+                                    );
+                                    d.child(tags_row)
+                                }),
                         )
                         .when(is_previewing, |d| {
                             d.child(primitives::notice_banner(
@@ -617,6 +716,40 @@ pub fn render_inspector(
                                 ),
                             ),
                         )
+                        .when(
+                            matches!(
+                                entry.wallpaper_type,
+                                WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web
+                            ) && total_scene_props > 8,
+                            |d| {
+                                d.child(
+                                    div().px_4().pb_2().child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .h(px(28.0))
+                                            .px_2()
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .child(theme::lucide(
+                                                LucideIcon::Search,
+                                                theme::ICON_XS,
+                                                theme::text_muted(),
+                                            ))
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    Input::new(&app.property_filter_input)
+                                                        .small()
+                                                        .appearance(false),
+                                                ),
+                                            ),
+                                    ),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .relative()
@@ -636,6 +769,317 @@ pub fn render_inspector(
                                 )
                                 .vertical_scrollbar(&app.inspector_scroll),
                         ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders Zone C when a Steam Workshop card is selected (preview before downloading).
+pub fn render_workshop_inspector(
+    app: &VitrailApp,
+    cx: &mut Context<VitrailApp>,
+) -> impl IntoElement + use<> {
+    let Some(wid) = app.workshop.selected_workshop_id else {
+        return div().into_any_element();
+    };
+    let Some(item) = app
+        .workshop
+        .items
+        .iter()
+        .find(|i| i.published_file_id == wid)
+        .cloned()
+    else {
+        return div().into_any_element();
+    };
+
+    let wid_str = wid.to_string();
+    let installed_entry = app
+        .all_catalog_entries
+        .iter()
+        .find(|e| e.workshop_id.as_deref() == Some(wid_str.as_str()))
+        .cloned();
+    let dl_progress = app.workshop.active_downloads.get(&wid).cloned();
+
+    let hero: AnyElement = if let Some(path) = app.workshop.preview_paths.get(&wid) {
+        img(path.clone())
+            .image_cache(&app.thumb_cache)
+            .id(SharedString::from(format!("ws-insp-hero-{wid}")))
+            .size_full()
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        div()
+            .size_full()
+            .bg(theme::bg_elevated())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(theme::lucide(LucideIcon::Image, 24.0, theme::text_muted()))
+            .into_any_element()
+    };
+
+    let subtitle = format!(
+        "{} · {} · {} subs",
+        wallpaper_type_label(item.inferred_type),
+        format_size(item.file_size_bytes),
+        item.subscriptions
+    );
+
+    let tags_row = item.tags.iter().take(10).fold(
+        div().h_flex().items_center().gap_1().flex_wrap(),
+        |row, tag| {
+            row.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .text_size(px(10.0))
+                    .text_color(theme::text_secondary())
+                    .child(tag.clone()),
+            )
+        },
+    );
+
+    let wid_copy = wid_str.clone();
+    let item_dl = item.clone();
+    let item_dl_apply = item.clone();
+
+    div()
+        .h_full()
+        .w(px(theme::INSPECTOR_WIDTH + theme::INSPECTOR_INSET))
+        .flex_shrink_0()
+        .py(px(theme::INSPECTOR_INSET))
+        .pr(px(theme::INSPECTOR_INSET))
+        .child(
+            div()
+                .relative()
+                .v_flex()
+                .size_full()
+                .min_h_0()
+                .rounded(px(theme::RADIUS_INSPECTOR))
+                .bg(theme::bg_inspector())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.0))
+                        .bg(theme::specular_top_line()),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .p_4()
+                        .gap_3p5()
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(168.0))
+                                .rounded(px(theme::RADIUS_CARD))
+                                .overflow_hidden()
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_medium())
+                                .child(hero)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .right(px(8.0))
+                                        .child(
+                                            IconButton::new(
+                                                "ws-insp-close",
+                                                LucideIcon::X,
+                                                "Close details",
+                                            )
+                                            .size(26.0, theme::ICON_XS)
+                                            .rounded_full()
+                                            .frosted()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workshop.selected_workshop_id = None;
+                                                cx.notify();
+                                            })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_base()
+                                                .font_semibold()
+                                                .text_color(theme::text_primary())
+                                                .line_clamp(2)
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "ws-insp-copy",
+                                                LucideIcon::Copy,
+                                                format!("Copy Workshop ID ({wid_copy})"),
+                                            )
+                                            .size(28.0, theme::ICON_SM)
+                                            .rounded_full()
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    wid_copy.clone(),
+                                                ));
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(if let Some(prog) = dl_progress {
+                            let pct = prog.percent.unwrap_or(0);
+                            let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                            div()
+                                .v_flex()
+                                .gap_1p5()
+                                .p_2p5()
+                                .rounded(px(theme::RADIUS_MD))
+                                .bg(theme::bg_elevated())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(prog.status)
+                                        .child(format!("{pct}%")),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::bg_canvas())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio))
+                                                .bg(theme::accent_cobalt()),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else if let Some(entry) = installed_entry {
+                            VitrailButton::new("ws-insp-apply", "Apply Installed Wallpaper")
+                                .variant(ButtonVariant::Primary)
+                                .size(ButtonSize::Lg)
+                                .icon(LucideIcon::Sparkles)
+                                .full_width(true)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_catalog_item(&entry, false, window, cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        VitrailButton::new("ws-insp-get-apply", "Get & Apply")
+                                            .variant(ButtonVariant::Primary)
+                                            .size(ButtonSize::Lg)
+                                            .icon(LucideIcon::Download)
+                                            .full_width(true)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.start_workshop_download(
+                                                    item_dl_apply.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                                )
+                                .child(
+                                    IconButton::new(
+                                        "ws-insp-dl",
+                                        LucideIcon::Download,
+                                        "Download to library only",
+                                    )
+                                    .size(36.0, theme::ICON_MD)
+                                    .rounded_full()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_workshop_download(
+                                            item_dl.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .into_any_element()
+                        })
+                        .when(!item.short_description.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .v_flex()
+                                    .gap_1()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .font_semibold()
+                                            .text_color(theme::text_muted())
+                                            .child("DESCRIPTION"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FONT_BODY_SM))
+                                            .text_color(theme::text_secondary())
+                                            .line_clamp(6)
+                                            .child(item.short_description.clone()),
+                                    ),
+                            )
+                        })
+                        .when(!item.tags.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .v_flex()
+                                    .gap_1p5()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .font_semibold()
+                                            .text_color(theme::text_muted())
+                                            .child("TAGS"),
+                                    )
+                                    .child(tags_row),
+                            )
+                        }),
                 ),
         )
         .into_any_element()

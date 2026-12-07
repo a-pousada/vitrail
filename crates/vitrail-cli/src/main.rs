@@ -479,6 +479,7 @@ fn main() -> Result<()> {
                         wallpaper_type: parse_type_filter(&r#type)?,
                         favorites_only: false,
                         sort: CatalogSort::TitleAsc,
+                        ..Default::default()
                     };
                     let entries = catalog.query(&filter)?;
                     if json {

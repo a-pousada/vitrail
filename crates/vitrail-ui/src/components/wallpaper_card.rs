@@ -75,8 +75,13 @@ pub fn render_wallpaper_card(
 ) -> impl IntoElement + use<> {
     let is_mature = is_mature_entry(entry);
     let veil_mature = props.blur_nsfw && is_mature;
+    let is_playable = matches!(
+        entry.wallpaper_type,
+        WorkshopWallpaperType::Scene | WorkshopWallpaperType::Video | WorkshopWallpaperType::Web
+    );
     let show_type_pill = props.show_type_badge_always || props.is_hovered || props.is_selected;
     let show_fav_btn = entry.is_favorite || props.is_hovered || props.is_selected;
+    let show_hover_preview = is_playable && (props.is_hovered || props.is_previewing);
 
     let artwork: AnyElement = if veil_mature {
         div()
@@ -141,7 +146,10 @@ pub fn render_wallpaper_card(
     let app_for_click = app_entity.clone();
 
     let fav_id = entry.id.clone();
-    let app_for_fav = app_entity;
+    let app_for_fav = app_entity.clone();
+    let preview_entry = entry.clone();
+    let app_for_preview = app_entity;
+    let is_previewing_flag = props.is_previewing;
 
     let border_col = if props.is_previewing {
         theme::status_preview()
@@ -187,8 +195,10 @@ pub fn render_wallpaper_card(
             });
         })
         .child(artwork)
-        // Top-left: Favorite toggle + state badge (Previewing / Active)
-        .when(show_fav_btn || props.is_previewing || props.is_active_on_target, |d| {
+        // Top-left: Favorite toggle + quick preview button + state badge (Previewing / Active)
+        .when(
+            show_fav_btn || show_hover_preview || props.is_previewing || props.is_active_on_target,
+            |d| {
             let is_fav = entry.is_favorite;
             d.child(
                 div()
@@ -229,6 +239,48 @@ pub fn render_wallpaper_card(
                                         btn
                                     }
                                 }),
+                        )
+                    })
+                    .when(show_hover_preview, |row| {
+                        row.child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    IconButton::new(
+                                        SharedString::from(format!("wcard-prev-{}", entry.id)),
+                                        if is_previewing_flag {
+                                            LucideIcon::EyeOff
+                                        } else {
+                                            LucideIcon::Eye
+                                        },
+                                        if is_previewing_flag {
+                                            "Stop live preview (Space)"
+                                        } else {
+                                            "Quick live preview (Space)"
+                                        },
+                                    )
+                                    .size(26.0, theme::ICON_XS)
+                                    .rounded_full()
+                                    .frosted()
+                                    .active(is_previewing_flag)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        app_for_preview.update(cx, |this, cx| {
+                                            if is_previewing_flag {
+                                                this.revert_live_preview(window, cx);
+                                            } else {
+                                                this.apply_catalog_item(
+                                                    &preview_entry,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                                ),
                         )
                     })
                     .when(props.is_previewing, |row| {

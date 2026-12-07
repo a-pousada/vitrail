@@ -1,6 +1,8 @@
-use crate::app::VitrailApp;
+use crate::app::{GridDensity, VitrailApp};
 use crate::components::PopoverTrigger;
-use crate::components::primitives::{self, ButtonSize, ButtonVariant, IconButton, VitrailButton};
+use crate::components::primitives::{
+    self, ButtonSize, ButtonVariant, IconButton, SegmentedItem, VitrailButton,
+};
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::StyledExt as _;
@@ -8,7 +10,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use vitrail_catalog::CatalogSort;
+use vitrail_catalog::{AgeRatingFilter, CatalogSort};
 use vitrail_steam::WorkshopWallpaperType;
 
 pub fn sort_label(sort: CatalogSort) -> &'static str {
@@ -32,7 +34,9 @@ pub fn render_gallery_topbar(
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
     let has_search = !app.search_input.read(cx).value().trim().is_empty();
-    let has_filters = app.type_filter.is_some() || has_search;
+    let active_facet_count = app.library_selected_tags.len()
+        + usize::from(app.library_age_rating != AgeRatingFilter::All);
+    let has_filters = app.type_filter.is_some() || has_search || active_facet_count > 0;
     let item_count = app.catalog_entries.len();
 
     let search_box = div()
@@ -144,6 +148,8 @@ pub fn render_gallery_topbar(
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.type_filter = None;
+                        this.library_selected_tags.clear();
+                        this.library_age_rating = AgeRatingFilter::All;
                         this.search_input
                             .update(cx, |inp, cx| inp.set_value("", window, cx));
                         this.reload_catalog_view(cx);
@@ -290,10 +296,56 @@ pub fn render_gallery_topbar(
         cx.notify();
     }));
 
+    let filters_btn_label = if active_facet_count > 0 {
+        format!("Filters ({active_facet_count})")
+    } else {
+        "Filters".to_string()
+    };
+    let filters_toggle = VitrailButton::new("gal-filters-drawer-toggle", filters_btn_label)
+        .variant(if app.library_filters_open || active_facet_count > 0 {
+            ButtonVariant::Accent
+        } else {
+            ButtonVariant::Secondary
+        })
+        .size(ButtonSize::Sm)
+        .icon(LucideIcon::SlidersHorizontal)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.library_filters_open = !this.library_filters_open;
+            cx.notify();
+        }));
+
+    let app_for_density = cx.entity().clone();
+    let density_items = [
+        GridDensity::Compact,
+        GridDensity::Comfortable,
+        GridDensity::Large,
+    ]
+    .into_iter()
+    .map(|d| SegmentedItem {
+        id: SharedString::from(format!("gal-density-{}", d.label())),
+        value: d,
+        label: SharedString::from(d.label()),
+        icon: None,
+    })
+    .collect();
+    let density_control = primitives::segmented_control(
+        density_items,
+        &app.grid_density,
+        24.0,
+        move |density, _, cx| {
+            app_for_density.update(cx, |this, cx| {
+                this.grid_density = density;
+                cx.notify();
+            });
+        },
+    );
+
     let right_controls = div()
         .h_flex()
         .items_center()
         .gap_1p5()
+        .child(filters_toggle)
+        .child(density_control)
         .child(sort_popover)
         .child(nsfw_toggle)
         .child(inspector_toggle);

@@ -1,10 +1,12 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, Theme, ThemeMode};
 use gpui_kit::*;
+use std::sync::{Arc, OnceLock};
 use vitrail_steam::WorkshopWallpaperType;
 
 /// Layout dimensions
 pub const SIDEBAR_WIDTH: f32 = 220.0;
+pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.0;
 pub const INSPECTOR_WIDTH: f32 = 330.0;
 pub const INSPECTOR_INSET: f32 = 12.0;
 pub const GALLERY_PADDING: f32 = 20.0;
@@ -292,6 +294,22 @@ pub fn lucide(name: LucideIcon, size_px: f32, color: Hsla) -> Icon {
 /// Faceted stained-glass prism "V" ("Vitrail") brand mark SVG (optical small-size mono variant).
 pub const VITRAIL_LOGO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none"><path d="M 60 104 L 166 104 L 242 235.6 L 189 327.4 Z" fill="currentColor" fill-opacity="0.90"/><path d="M 346 104 L 452 104 L 323 327.4 L 270 235.6 Z" fill="currentColor" fill-opacity="0.64"/><path d="M 256 247.4 L 309 339.2 L 256 431.0 L 203 339.2 Z" fill="currentColor" fill-opacity="0.78"/><path d="M 256 73.5 L 311 128.5 L 256 223.8 L 201 128.5 Z" fill="currentColor"/></svg>"#;
 
+/// Full-color Cathedral Glass brand mark rasterized from `assets/brand/vitrail-mark.svg`.
+pub fn brand_logo_color(size_px: f32) -> impl IntoElement {
+    static MARK_IMG: OnceLock<Arc<Image>> = OnceLock::new();
+    let image = MARK_IMG.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/brand/vitrail-mark-128.png").to_vec(),
+        ))
+    });
+    img(Arc::clone(image))
+        .w(px(size_px))
+        .h(px(size_px))
+        .object_fit(ObjectFit::Contain)
+}
+
+#[allow(dead_code)]
 pub fn brand_logo(size_px: f32, color: Hsla) -> Icon {
     Icon::default()
         .data(VITRAIL_LOGO_SVG)
