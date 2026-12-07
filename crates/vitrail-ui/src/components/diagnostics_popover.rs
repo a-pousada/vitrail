@@ -1,4 +1,5 @@
 use crate::app::VitrailApp;
+use crate::components::primitives::{self, ButtonSize, ButtonVariant, VitrailButton};
 use crate::ipc_client::{send_command_async, spawn_daemon_process};
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -92,7 +93,7 @@ pub fn render_diagnostics_content(
                                             .child(active_title),
                                     ),
                             )
-                            .child(div().text_xs().text_color(policy_color).child(policy_label)),
+                            .child(primitives::status_indicator(policy_color, policy_label)),
                     )
                     .child(
                         div()
@@ -188,98 +189,48 @@ pub fn render_diagnostics_content(
                 .border_t_1()
                 .border_color(theme::border_subtle())
                 .child(
-                    div()
-                        .id("diag-rescan-steam")
-                        .h_flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .h(px(30.0))
-                        .px_2p5()
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .text_xs()
-                        .text_color(theme::text_primary())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .on_click(move |_, _, cx| {
-                            app_for_rescan.update(cx, |this, cx| {
-                                this.trigger_steam_scan(cx);
-                            });
-                        })
-                        .child(theme::lucide(
-                            LucideIcon::RefreshCw,
-                            12.0,
-                            theme::text_secondary(),
-                        ))
-                        .child(if scanning {
+                    VitrailButton::new(
+                        "diag-rescan-steam",
+                        if scanning {
                             "Scanning..."
                         } else {
                             "Rescan Steam"
-                        }),
+                        },
+                    )
+                    .variant(ButtonVariant::Secondary)
+                    .size(ButtonSize::Sm)
+                    .icon(LucideIcon::RefreshCw)
+                    .full_width(true)
+                    .on_click(move |_, _, cx| {
+                        app_for_rescan.update(cx, |this, cx| {
+                            this.trigger_steam_scan(cx);
+                        });
+                    }),
                 )
                 .when(status.is_some(), |d| {
                     d.child(
-                        div()
-                            .id("diag-reload-daemon")
-                            .h_flex()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .h(px(30.0))
-                            .px_2p5()
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .text_xs()
-                            .text_color(theme::text_primary())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_hover()))
+                        VitrailButton::new("diag-reload-daemon", "Reload Daemon")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Sm)
+                            .icon(LucideIcon::RotateCcw)
+                            .full_width(true)
                             .on_click(move |_, _, _| {
                                 send_command_async(sock_for_reload.clone(), Request::ReloadConfig);
-                            })
-                            .child(theme::lucide(
-                                LucideIcon::RotateCcw,
-                                12.0,
-                                theme::text_secondary(),
-                            ))
-                            .child("Reload Daemon"),
+                            }),
                     )
                 })
                 .when(status.is_none(), |d| {
                     d.child(
-                        div()
-                            .id("diag-start-daemon")
-                            .h_flex()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .h(px(30.0))
-                            .px_2p5()
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(theme::cta_primary_bg())
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme::cta_primary_text())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::cta_primary_hover()))
+                        VitrailButton::new("diag-start-daemon", "Start vitraild")
+                            .variant(ButtonVariant::Primary)
+                            .size(ButtonSize::Sm)
+                            .icon(LucideIcon::Power)
+                            .full_width(true)
                             .on_click(|_, _, _| {
                                 if let Err(err) = spawn_daemon_process() {
                                     tracing::error!(%err, "failed to launch vitraild");
                                 }
-                            })
-                            .child(theme::lucide(
-                                LucideIcon::Power,
-                                12.0,
-                                theme::cta_primary_text(),
-                            ))
-                            .child("Start vitraild"),
+                            }),
                     )
                 }),
         )

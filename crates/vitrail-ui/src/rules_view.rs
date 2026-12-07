@@ -1,4 +1,5 @@
 use crate::app::VitrailApp;
+use crate::components::primitives::{self, SegmentedItem};
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -18,18 +19,18 @@ struct ColorThemePreset {
 const COLOR_THEMES: [ColorThemePreset; 4] = [
     ColorThemePreset {
         name: "Cathedral Cobalt",
-        primary: [0.14, 0.36, 0.78],
-        accent: [0.95, 0.62, 0.18],
+        primary: [0.25, 0.44, 0.86],
+        accent: [0.95, 0.77, 0.35],
     },
     ColorThemePreset {
-        name: "Emerald Gold",
-        primary: [0.07, 0.46, 0.38],
-        accent: [0.92, 0.76, 0.24],
+        name: "Cathedral Ruby",
+        primary: [0.82, 0.20, 0.32],
+        accent: [0.95, 0.77, 0.35],
     },
     ColorThemePreset {
-        name: "Neon Amethyst",
-        primary: [0.56, 0.16, 0.84],
-        accent: [0.14, 0.84, 0.94],
+        name: "Cathedral Amethyst",
+        primary: [0.52, 0.34, 0.76],
+        accent: [0.43, 0.61, 1.00],
     },
     ColorThemePreset {
         name: "Obsidian Slate",
@@ -82,91 +83,61 @@ pub fn render_rules_tab(
     let rules_maximize = rules.clone();
     let rules_parallax = rules.clone();
 
-    let throttle_segmented = [0u16, 10, 15, 30].into_iter().fold(
-        div()
-            .h_flex()
-            .p(px(2.0))
-            .gap_0p5()
-            .rounded_full()
-            .bg(theme::bg_canvas())
-            .border_1()
-            .border_color(theme::border_subtle()),
-        |row, fps| {
-            let active = rules.throttle_occupied_fps == fps;
-            let mut next_rules = rules.clone();
+    let app_for_throttle = cx.entity().clone();
+    let rules_for_throttle = rules.clone();
+    let throttle_items = [0u16, 10, 15, 30]
+        .into_iter()
+        .map(|fps| SegmentedItem {
+            id: SharedString::from(format!("rules-throttle-{fps}")),
+            value: fps,
+            label: SharedString::from(if fps == 0 {
+                "Off".to_string()
+            } else {
+                format!("{fps} FPS")
+            }),
+            icon: None,
+        })
+        .collect();
+    let throttle_segmented = primitives::segmented_control(
+        throttle_items,
+        &rules.throttle_occupied_fps,
+        26.0,
+        move |fps, _, cx| {
+            let mut next_rules = rules_for_throttle.clone();
             next_rules.throttle_occupied_fps = fps;
-            row.child(
-                div()
-                    .id(SharedString::from(format!("rules-throttle-{fps}")))
-                    .h(px(26.0))
-                    .px_3()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme::bg_elevated())
-                            .font_medium()
-                            .text_color(theme::text_primary())
-                    })
-                    .when(!active, |d| {
-                        d.text_color(theme::text_secondary())
-                            .hover(|s| s.text_color(theme::text_primary()))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.push_rules(next_rules.clone());
-                        cx.notify();
-                    }))
-                    .child(if fps == 0 {
-                        "Off".to_string()
-                    } else {
-                        format!("{fps} FPS")
-                    }),
-            )
+            app_for_throttle.update(cx, |this, cx| {
+                this.push_rules(next_rules.clone());
+                cx.notify();
+            });
         },
     );
 
-    let scale_segmented = [0.5_f32, 0.75_f32, 1.0_f32].into_iter().fold(
-        div()
-            .h_flex()
-            .p(px(2.0))
-            .gap_0p5()
-            .rounded_full()
-            .bg(theme::bg_canvas())
-            .border_1()
-            .border_color(theme::border_subtle()),
-        |row, scale| {
-            let active = (app.editing_assignment.render_scale - scale).abs() < 0.02;
-            let pct = (scale * 100.0).round() as u32;
-            row.child(
-                div()
-                    .id(SharedString::from(format!("rules-scale-{pct}")))
-                    .h(px(26.0))
-                    .px_3()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme::bg_elevated())
-                            .font_medium()
-                            .text_color(theme::text_primary())
-                    })
-                    .when(!active, |d| {
-                        d.text_color(theme::text_secondary())
-                            .hover(|s| s.text_color(theme::text_primary()))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.editing_assignment.render_scale = scale;
-                        this.push_assignment();
-                        cx.notify();
-                    }))
-                    .child(format!("{pct}%")),
-            )
-        },
-    );
+    let app_for_scale = cx.entity().clone();
+    let current_scale_pct = (app.editing_assignment.render_scale * 100.0).round() as u32;
+    let current_scale_bucket = if current_scale_pct <= 60 {
+        50u32
+    } else if current_scale_pct <= 88 {
+        75u32
+    } else {
+        100u32
+    };
+    let scale_items = [50u32, 75u32, 100u32]
+        .into_iter()
+        .map(|pct| SegmentedItem {
+            id: SharedString::from(format!("rules-scale-{pct}")),
+            value: pct,
+            label: SharedString::from(format!("{pct}%")),
+            icon: None,
+        })
+        .collect();
+    let scale_segmented =
+        primitives::segmented_control(scale_items, &current_scale_bucket, 26.0, move |pct, _, cx| {
+            app_for_scale.update(cx, |this, cx| {
+                this.editing_assignment.render_scale = pct as f32 / 100.0;
+                this.push_assignment();
+                cx.notify();
+            });
+        });
 
     let preset_cards = ProceduralPreset::ALL.into_iter().fold(
         div().h_flex().gap_2().flex_wrap(),
@@ -298,24 +269,12 @@ pub fn render_rules_tab(
         .bg(theme::bg_rail())
         .border_1()
         .border_color(theme::border_subtle())
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(theme::lucide(
-                    LucideIcon::ShieldAlert,
-                    15.0,
-                    theme::text_secondary(),
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme::text_primary())
-                        .child("Hyprland & Power Policy"),
-                ),
-        )
+        .child(primitives::section_header(
+            "HYPRLAND & POWER POLICY",
+            Some(LucideIcon::Shield),
+            None,
+            None,
+        ))
         .child(rule_switch_row(
             "rule-fullscreen",
             "Pause on Fullscreen",
@@ -415,26 +374,25 @@ pub fn render_rules_tab(
         .bg(theme::bg_rail())
         .border_1()
         .border_color(theme::border_subtle())
+        .child(primitives::section_header(
+            "BUILT-IN PROCEDURAL SHADERS",
+            Some(LucideIcon::Gem),
+            None,
+            None,
+        ))
+        .child(preset_cards)
         .child(
             div()
-                .h_flex()
-                .items_center()
+                .v_flex()
                 .gap_2()
-                .child(theme::lucide(
-                    LucideIcon::Sparkles,
-                    15.0,
-                    theme::text_secondary(),
+                .child(primitives::section_header(
+                    "CATHEDRAL PALETTE",
+                    Some(LucideIcon::Palette),
+                    None,
+                    None,
                 ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme::text_primary())
-                        .child("Built-in Procedural Shaders"),
-                ),
+                .child(palette_pills),
         )
-        .child(preset_cards)
-        .child(palette_pills)
         .child(
             div()
                 .v_flex()

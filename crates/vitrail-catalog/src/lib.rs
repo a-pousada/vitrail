@@ -43,12 +43,34 @@ pub enum CatalogSort {
     FavoritesFirst,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgeRatingFilter {
+    #[default]
+    All,
+    Everyone,
+    Questionable,
+    Mature,
+}
+
+impl AgeRatingFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Everyone => "Everyone",
+            Self::Questionable => "Questionable",
+            Self::Mature => "Mature",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CatalogFilter {
     pub search: String,
     pub wallpaper_type: Option<WorkshopWallpaperType>,
     pub favorites_only: bool,
     pub sort: CatalogSort,
+    pub required_tags: Vec<String>,
+    pub age_rating: AgeRatingFilter,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -341,7 +363,10 @@ impl Catalog {
         )?;
         let mut results = Vec::new();
         for r in rows {
-            results.push(r?);
+            let entry = r?;
+            if matches_extra_filters(&entry, filter) {
+                results.push(entry);
+            }
         }
         Ok(results)
     }
@@ -546,6 +571,7 @@ mod tests {
                 wallpaper_type: Some(WorkshopWallpaperType::Video),
                 favorites_only: false,
                 sort: CatalogSort::TitleAsc,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(vids.len(), 1);
@@ -607,4 +633,141 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn query_filters_by_required_tags_and_age_rating() {
+        let tmp = std::env::temp_dir().join(format!("vitrail-tags-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let db = tmp.join("catalog.db");
+        let thumbs = tmp.join("thumbs");
+        let mut cat = Catalog::open(db, thumbs).unwrap();
+
+        let items = vec![
+            DiscoveredWallpaper {
+                id: "steam:2001".to_string(),
+                workshop_id: Some("2001".to_string()),
+                title: "Cyberpunk Rain 3840x2160".to_string(),
+                description: "Audio responsive skyline".to_string(),
+                wallpaper_type: WorkshopWallpaperType::Scene,
+                root_dir: tmp.join("2001"),
+                entry_path: tmp.join("2001/scene.json"),
+                preview_path: None,
+                has_animated_preview: false,
+                tags: vec!["Cyberpunk".to_string(), "Audio Responsive".to_string()],
+                content_rating: Some("Everyone".to_string()),
+                file_size_bytes: 1_000_000,
+                mtime_secs: 100,
+            },
+            DiscoveredWallpaper {
+                id: "steam:2002".to_string(),
+                workshop_id: Some("2002".to_string()),
+                title: "Dark Fantasy".to_string(),
+                description: String::new(),
+                wallpaper_type: WorkshopWallpaperType::Scene,
+                root_dir: tmp.join("2002"),
+                entry_path: tmp.join("2002/scene.json"),
+                preview_path: None,
+                has_animated_preview: false,
+                tags: vec!["Fantasy".to_string(), "Mature".to_string()],
+                content_rating: Some("Mature".to_string()),
+                file_size_bytes: 2_000_000,
+                mtime_secs: 200,
+            },
+        ];
+
+        cat.sync_discovered(&items).unwrap();
+
+        let res_4k = cat
+            .query(&CatalogFilter {
+                required_tags: vec!["4K".to_string(), "Cyberpunk".to_string()],
+                age_rating: AgeRatingFilter::Everyone,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res_4k.len(), 1);
+        assert_eq!(res_4k[0].id, "steam:2001");
+
+        let mature_only = cat
+            .query(&CatalogFilter {
+                age_rating: AgeRatingFilter::Mature,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(mature_only.len(), 1);
+        assert_eq!(mature_only[0].id, "steam:2002");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+fn entry_rating_kind(entry: &CatalogEntry) -> AgeRatingFilter {
+    if let Some(r) = &entry.content_rating {
+        let lower = r.trim().to_ascii_lowercase();
+        if lower == "mature" || lower == "nsfw" {
+            return AgeRatingFilter::Mature;
+        }
+        if lower == "questionable" {
+            return AgeRatingFilter::Questionable;
+        }
+    }
+    for t in &entry.tags {
+        let lower = t.trim().to_ascii_lowercase();
+        if lower == "mature" || lower == "nsfw" {
+            return AgeRatingFilter::Mature;
+        }
+        if lower == "questionable" {
+            return AgeRatingFilter::Questionable;
+        }
+    }
+    AgeRatingFilter::Everyone
+}
+
+fn tag_matches_entry(entry: &CatalogEntry, req: &str) -> bool {
+    let needle = req.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let aliases: &[&str] = match needle.as_str() {
+        "4k" | "3840 x 2160" => &["4k", "3840", "2160"],
+        "1440p" | "2560 x 1440" => &["1440", "2560", "2k"],
+        "1080p" | "1920 x 1080" => &["1080", "1920", "full hd"],
+        "ultrawide" => &["ultrawide", "3440", "2560 x 1080"],
+        _ => &[],
+    };
+
+    let check_haystack = |hay: &str| {
+        let low = hay.to_ascii_lowercase();
+        if low.contains(&needle) {
+            return true;
+        }
+        aliases.iter().any(|a| low.contains(a))
+    };
+
+    entry.tags.iter().any(|t| check_haystack(t))
+        || (!aliases.is_empty() && (check_haystack(&entry.title) || check_haystack(&entry.description)))
+}
+
+fn matches_extra_filters(entry: &CatalogEntry, filter: &CatalogFilter) -> bool {
+    match filter.age_rating {
+        AgeRatingFilter::All => {}
+        AgeRatingFilter::Everyone => {
+            if entry_rating_kind(entry) != AgeRatingFilter::Everyone {
+                return false;
+            }
+        }
+        AgeRatingFilter::Questionable => {
+            if entry_rating_kind(entry) != AgeRatingFilter::Questionable {
+                return false;
+            }
+        }
+        AgeRatingFilter::Mature => {
+            if entry_rating_kind(entry) != AgeRatingFilter::Mature {
+                return false;
+            }
+        }
+    }
+    filter
+        .required_tags
+        .iter()
+        .all(|req| tag_matches_entry(entry, req))
 }

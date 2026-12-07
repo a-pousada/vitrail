@@ -1,4 +1,8 @@
-use crate::components::inspector::render_inspector;
+use crate::components::display_dock::render_display_dock;
+use crate::components::filter_drawer::{render_active_filter_chips, render_filter_drawer};
+use crate::components::inspector::{render_inspector, render_workshop_inspector};
+use crate::components::primitives::{self, ButtonSize, ButtonVariant, NoticeTone, VitrailButton};
+use crate::components::shortcuts_modal::render_shortcuts_modal;
 use crate::components::sidebar::render_sidebar;
 use crate::components::topbar::render_gallery_topbar;
 use crate::components::wallpaper_card::{CardRenderProps, render_wallpaper_card};
@@ -16,8 +20,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
-use vitrail_catalog::{Catalog, CatalogEntry, CatalogFilter, CatalogSort, SyncSummary};
+use vitrail_catalog::{
+    AgeRatingFilter, Catalog, CatalogEntry, CatalogFilter, CatalogSort, SyncSummary,
+};
 use vitrail_format::properties::{
     ProjectPropertyDef, ProjectPropertyKind, default_property_map, parse_project_properties,
 };
@@ -33,6 +40,32 @@ pub(crate) enum ActiveTab {
     Favorites,
     Workshop,
     Rules,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GridDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Large,
+}
+
+impl GridDensity {
+    pub fn min_card_width(self) -> f32 {
+        match self {
+            Self::Compact => 185.0,
+            Self::Comfortable => theme::MIN_CARD_WIDTH,
+            Self::Large => 305.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "S",
+            Self::Comfortable => "M",
+            Self::Large => "L",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +96,14 @@ pub struct VitrailApp {
     pub(crate) catalog_sort: CatalogSort,
     pub(crate) blur_nsfw: bool,
     pub(crate) inspector_open: bool,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) display_dock_expanded: bool,
+    pub(crate) shortcuts_modal_open: bool,
+    pub(crate) grid_density: GridDensity,
+    pub(crate) library_filters_open: bool,
+    pub(crate) library_selected_tags: Vec<String>,
+    pub(crate) library_age_rating: AgeRatingFilter,
+    pub(crate) property_filter_input: Entity<InputState>,
     pub(crate) last_grid_columns: usize,
 
     // Local Steam Library + 3-Tier Preview state (VRAM-bounded)
@@ -134,6 +175,8 @@ impl VitrailApp {
         });
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search wallpapers..."));
+        let property_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter properties..."));
 
         let thumb_cache = BoundedLruImageCache::new(96, cx);
         let hover_gif_cache = SingleHoverGifCache::new(cx);
@@ -293,6 +336,14 @@ impl VitrailApp {
             catalog_sort: CatalogSort::NewestFirst,
             blur_nsfw: true,
             inspector_open: true,
+            sidebar_collapsed: false,
+            display_dock_expanded: true,
+            shortcuts_modal_open: false,
+            grid_density: GridDensity::Comfortable,
+            library_filters_open: false,
+            library_selected_tags: Vec::new(),
+            library_age_rating: AgeRatingFilter::All,
+            property_filter_input,
             last_grid_columns: 3,
             all_catalog_entries: Vec::new(),
             catalog_entries: Vec::new(),
@@ -570,6 +621,8 @@ impl VitrailApp {
             return;
         }
         self.selected_entry_id = Some(entry_id);
+        self.property_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
         self.rebuild_inspected_controls(window, cx);
         cx.notify();
@@ -963,6 +1016,8 @@ impl VitrailApp {
         let wp_type = self.type_filter;
         let favorites_only = self.active_tab == ActiveTab::Favorites;
         let sort = self.catalog_sort;
+        let required_tags = self.library_selected_tags.clone();
+        let age_rating = self.library_age_rating;
         let window_handle = window.window_handle();
 
         self._scan_task = Some(cx.spawn(async move |this, cx| {
@@ -975,6 +1030,8 @@ impl VitrailApp {
                     wallpaper_type: wp_type,
                     favorites_only,
                     sort,
+                    required_tags,
+                    age_rating,
                 })?;
                 anyhow::Ok((summary, all_entries, entries))
             })
@@ -1017,6 +1074,8 @@ impl VitrailApp {
         let wp_type = self.type_filter;
         let favorites_only = self.active_tab == ActiveTab::Favorites;
         let sort = self.catalog_sort;
+        let required_tags = self.library_selected_tags.clone();
+        let age_rating = self.library_age_rating;
 
         self._scan_task = Some(cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || {
@@ -1028,6 +1087,8 @@ impl VitrailApp {
                     wallpaper_type: wp_type,
                     favorites_only,
                     sort,
+                    required_tags,
+                    age_rating,
                 })?;
                 anyhow::Ok((summary, all_entries, entries))
             })
@@ -1057,6 +1118,8 @@ impl VitrailApp {
         let wp_type = self.type_filter;
         let favorites_only = self.active_tab == ActiveTab::Favorites;
         let sort = self.catalog_sort;
+        let required_tags = self.library_selected_tags.clone();
+        let age_rating = self.library_age_rating;
 
         self._scan_task = Some(cx.spawn(async move |this, cx| {
             let entries = smol::unblock(move || {
@@ -1067,6 +1130,8 @@ impl VitrailApp {
                     wallpaper_type: wp_type,
                     favorites_only,
                     sort,
+                    required_tags,
+                    age_rating,
                 })?;
                 anyhow::Ok((all_entries, filtered))
             })
@@ -1366,8 +1431,19 @@ impl VitrailApp {
             .focus_handle(cx)
             .is_focused(window)
             || self
+                .property_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .workshop
                 .workshop_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .workshop
+                .page_jump_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -1407,6 +1483,11 @@ impl VitrailApp {
         let mods = event.keystroke.modifiers;
 
         if key == "escape" {
+            if self.shortcuts_modal_open {
+                self.shortcuts_modal_open = false;
+                cx.notify();
+                return;
+            }
             if self.is_any_text_input_focused(window, cx) {
                 self.root_focus.focus(window, cx);
                 return;
@@ -1425,7 +1506,45 @@ impl VitrailApp {
             return;
         }
 
+        if key == "?" || (key == "/" && mods.shift) {
+            self.shortcuts_modal_open = !self.shortcuts_modal_open;
+            cx.notify();
+            return;
+        }
+
         match key {
+            "1" => self.switch_tab(ActiveTab::Library, window, cx),
+            "2" => self.switch_tab(ActiveTab::Favorites, window, cx),
+            "3" => self.switch_tab(ActiveTab::Workshop, window, cx),
+            "4" => self.switch_tab(ActiveTab::Rules, window, cx),
+            "i" => {
+                self.inspector_open = !self.inspector_open;
+                cx.notify();
+            }
+            "[" | "b" => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                cx.notify();
+            }
+            "d" => {
+                self.display_dock_expanded = !self.display_dock_expanded;
+                cx.notify();
+            }
+            "f" => {
+                if let Some(entry_id) = self.inspected_entry().map(|e| e.id.clone()) {
+                    self.toggle_favorite(entry_id, cx);
+                }
+            }
+            "p" => {
+                if let Some(status) = &self.status {
+                    let paused = status.global_paused_override.unwrap_or(false);
+                    send_command_async(
+                        self.socket_path.clone(),
+                        Request::SetGlobalOverride {
+                            paused: if paused { None } else { Some(true) },
+                        },
+                    );
+                }
+            }
             "/" => match self.active_tab {
                 ActiveTab::Library | ActiveTab::Favorites => {
                     self.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -1493,19 +1612,25 @@ impl VitrailApp {
         has_inspector: bool,
     ) -> (usize, f32) {
         let vw: f32 = window.viewport_size().width.into();
+        let sidebar_w = if self.sidebar_collapsed {
+            theme::SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            theme::SIDEBAR_WIDTH
+        };
         let inspector_w = if has_inspector {
             theme::INSPECTOR_WIDTH + theme::INSPECTOR_INSET
         } else {
             0.0
         };
-        let avail_w = (vw - theme::SIDEBAR_WIDTH - inspector_w - theme::GALLERY_PADDING * 2.0)
-            .max(theme::MIN_CARD_WIDTH);
+        let min_card_w = self.grid_density.min_card_width();
+        let avail_w = (vw - sidebar_w - inspector_w - theme::GALLERY_PADDING * 2.0)
+            .max(min_card_w);
 
-        let cols = (((avail_w + theme::GRID_GAP) / (theme::MIN_CARD_WIDTH + theme::GRID_GAP))
-            .floor() as usize)
-            .clamp(2, 4);
+        let cols = (((avail_w + theme::GRID_GAP) / (min_card_w + theme::GRID_GAP)).floor()
+            as usize)
+            .clamp(2, 5);
         let card_w = (avail_w - theme::GRID_GAP * (cols.saturating_sub(1) as f32)) / cols as f32;
-        let card_h = (card_w * 9.0 / 16.0).round().clamp(118.0, 240.0);
+        let card_h = (card_w * 9.0 / 16.0).round().clamp(112.0, 260.0);
         (cols, card_h)
     }
 
@@ -1518,13 +1643,18 @@ impl VitrailApp {
         self.last_grid_columns = cols;
 
         let vw: f32 = window.viewport_size().width.into();
+        let sidebar_w = if self.sidebar_collapsed {
+            theme::SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            theme::SIDEBAR_WIDTH
+        };
         let inspector_w = if self.inspector_open {
             theme::INSPECTOR_WIDTH + theme::INSPECTOR_INSET
         } else {
             0.0
         };
-        let gallery_w = vw - theme::SIDEBAR_WIDTH - inspector_w;
-        let compact_topbar = gallery_w < 780.0;
+        let gallery_w = vw - sidebar_w - inspector_w;
+        let compact_topbar = gallery_w < 840.0;
 
         let topbar = render_gallery_topbar(self, compact_topbar, cx);
 
@@ -1534,46 +1664,27 @@ impl VitrailApp {
         let scanning = self.scanning_catalog;
 
         let grid: AnyElement = if row_count == 0 {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(theme::lucide(
-                    if is_favorites_tab {
-                        LucideIcon::Heart
-                    } else {
-                        LucideIcon::LayoutGrid
-                    },
-                    26.0,
-                    theme::text_muted(),
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme::text_secondary())
-                        .child(if scanning {
-                            "Scanning local Steam Workshop library..."
-                        } else if is_favorites_tab {
-                            "No favorite wallpapers yet"
-                        } else {
-                            "No wallpapers match your filter"
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(if is_favorites_tab {
-                            "Click the heart on any wallpaper card to pin it here."
-                        } else {
-                            "Try clearing the search query or switch filters above."
-                        }),
-                )
-                .into_any_element()
+            primitives::empty_state(
+                if is_favorites_tab {
+                    LucideIcon::Heart
+                } else {
+                    LucideIcon::LayoutGrid
+                },
+                if scanning {
+                    "Scanning local Steam Workshop library..."
+                } else if is_favorites_tab {
+                    "No favorite wallpapers yet"
+                } else {
+                    "No wallpapers match your filter"
+                },
+                if is_favorites_tab {
+                    "Click the heart on any wallpaper card to pin it here."
+                } else {
+                    "Try clearing the search query or switch filters above."
+                },
+                Vec::new(),
+            )
+            .into_any_element()
         } else {
             uniform_list(
                 "vitrail-library-grid",
@@ -1610,6 +1721,7 @@ impl VitrailApp {
                                     .as_ref()
                                     .map(|p| *p == entry.entry_path || *p == entry.root_dir)
                                     .unwrap_or(false);
+                                let is_previewing = app.is_entry_in_live_preview(entry);
                                 let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
                                 let is_hovered = hovered_id.as_deref() == Some(entry.id.as_str());
                                 let hover_gif = active_hover_gif
@@ -1623,6 +1735,7 @@ impl VitrailApp {
                                         card_height: card_h,
                                         is_selected,
                                         is_active_on_target,
+                                        is_previewing,
                                         is_hovered,
                                         show_type_badge_always: show_type_always,
                                         blur_nsfw,
@@ -1648,38 +1761,158 @@ impl VitrailApp {
             .into_any_element()
         };
 
+        let preview_banner = self.live_preview.as_ref().map(|lp| {
+            let preview_entry = self
+                .all_catalog_entries
+                .iter()
+                .find(|e| e.id == lp.entry_id)
+                .cloned();
+            let title = lp.title.clone();
+            let mut actions = Vec::new();
+            if let Some(entry) = preview_entry {
+                actions.push(
+                    VitrailButton::new("lib-preview-apply", "Apply")
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_catalog_item(&entry, false, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            actions.push(
+                VitrailButton::new("lib-preview-revert", "Revert")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.revert_live_preview(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            (format!("Live previewing \"{title}\" (Esc to revert)"), actions)
+        });
+
+        let app_for_dismiss = cx.entity().clone();
+        let app_for_tags = cx.entity().clone();
+        let app_for_age = cx.entity().clone();
+        let app_for_reset = cx.entity().clone();
+        let filter_drawer = self.library_filters_open.then(|| {
+            let toggle_cb: Rc<dyn Fn(String, &mut Window, &mut App)> = Rc::new({
+                let e = app_for_tags.clone();
+                move |tag, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if let Some(pos) = this
+                            .library_selected_tags
+                            .iter()
+                            .position(|t| t == &tag)
+                        {
+                            this.library_selected_tags.remove(pos);
+                        } else {
+                            this.library_selected_tags.push(tag);
+                        }
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                }
+            });
+            let age_cb: Rc<dyn Fn(AgeRatingFilter, &mut Window, &mut App)> = Rc::new({
+                let e = app_for_age.clone();
+                move |rating, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.library_age_rating = rating;
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                }
+            });
+            let reset_cb: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Rc::new({
+                let e = app_for_reset.clone();
+                move |_, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.library_selected_tags.clear();
+                        this.library_age_rating = AgeRatingFilter::All;
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                }
+            });
+            render_filter_drawer(
+                "lib",
+                &self.library_selected_tags,
+                self.library_age_rating,
+                toggle_cb,
+                age_cb,
+                reset_cb,
+            )
+        });
+
+        let active_chips = render_active_filter_chips(
+            "lib",
+            &self.library_selected_tags,
+            self.library_age_rating,
+            Rc::new({
+                let e = cx.entity().clone();
+                move |tag, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.library_selected_tags.retain(|t| t != &tag);
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            Rc::new({
+                let e = cx.entity().clone();
+                move |_, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.library_age_rating = AgeRatingFilter::All;
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+            Rc::new({
+                let e = cx.entity().clone();
+                move |_, _, cx| {
+                    e.update(cx, |this, cx| {
+                        this.library_selected_tags.clear();
+                        this.library_age_rating = AgeRatingFilter::All;
+                        this.reload_catalog_view(cx);
+                        cx.notify();
+                    });
+                }
+            }),
+        );
+
         div()
             .v_flex()
             .flex_1()
             .min_h_0()
-            .gap_4()
+            .gap_3p5()
             .child(topbar)
+            .when_some(filter_drawer, |d, drawer| d.child(drawer))
+            .when_some(active_chips, |d, chips| d.child(chips))
+            .when_some(preview_banner, |d, (msg, actions)| {
+                d.child(primitives::notice_banner(
+                    NoticeTone::Preview,
+                    msg,
+                    actions,
+                    None,
+                    None,
+                ))
+            })
             .when_some(self.info_notice.clone(), |d, notice| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(theme::RADIUS_MD))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_medium())
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(notice)
-                        .child(
-                            div()
-                                .id("dismiss-notice")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.info_notice = None;
-                                    cx.notify();
-                                }))
-                                .child(theme::lucide(LucideIcon::X, 13.0, theme::text_muted())),
-                        ),
-                )
+                d.child(primitives::notice_banner(
+                    NoticeTone::Info,
+                    notice,
+                    Vec::new(),
+                    Some("dismiss-notice"),
+                    Some(Rc::new(move |_, _, cx| {
+                        app_for_dismiss.update(cx, |this, cx| {
+                            this.info_notice = None;
+                            cx.notify();
+                        });
+                    })),
+                ))
             })
             .child(grid)
     }
@@ -1694,8 +1927,10 @@ impl Render for VitrailApp {
             .unwrap_or_default();
 
         let sidebar = render_sidebar(self, cx);
-        let show_inspector = self.inspector_open
+        let show_library_inspector = self.inspector_open
             && matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites);
+        let show_workshop_inspector = self.active_tab == ActiveTab::Workshop
+            && self.workshop.selected_workshop_id.is_some();
 
         let center_body: AnyElement = match self.active_tab {
             ActiveTab::Library | ActiveTab::Favorites => {
@@ -1705,10 +1940,19 @@ impl Render for VitrailApp {
             ActiveTab::Rules => render_rules_tab(self, rules, cx).into_any_element(),
         };
 
-        let inspector = show_inspector.then(|| render_inspector(self, cx));
+        let inspector: Option<AnyElement> = if show_library_inspector {
+            Some(render_inspector(self, cx).into_any_element())
+        } else if show_workshop_inspector {
+            Some(render_workshop_inspector(self, cx).into_any_element())
+        } else {
+            None
+        };
+
+        let display_dock = render_display_dock(self, cx);
 
         div()
             .id("vitrail-root")
+            .relative()
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
@@ -1726,9 +1970,22 @@ impl Render for VitrailApp {
                     .min_h_0()
                     .h_full()
                     .overflow_hidden()
-                    .p(px(theme::GALLERY_PADDING))
-                    .child(center_body),
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .px(px(theme::GALLERY_PADDING))
+                            .pt(px(theme::GALLERY_PADDING))
+                            .pb(px(theme::INSPECTOR_INSET))
+                            .child(center_body),
+                    )
+                    .child(display_dock),
             )
             .when_some(inspector, |d, insp| d.child(insp))
+            .when(self.shortcuts_modal_open, |d| {
+                d.child(render_shortcuts_modal(self, cx))
+            })
     }
 }

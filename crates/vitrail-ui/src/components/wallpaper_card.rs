@@ -1,4 +1,5 @@
 use crate::app::VitrailApp;
+use crate::components::primitives::{self, IconButton};
 use crate::image_caches::{BoundedLruImageCache, SingleHoverGifCache};
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -51,6 +52,7 @@ pub struct CardRenderProps {
     pub card_height: f32,
     pub is_selected: bool,
     pub is_active_on_target: bool,
+    pub is_previewing: bool,
     pub is_hovered: bool,
     pub show_type_badge_always: bool,
     pub blur_nsfw: bool,
@@ -73,8 +75,13 @@ pub fn render_wallpaper_card(
 ) -> impl IntoElement + use<> {
     let is_mature = is_mature_entry(entry);
     let veil_mature = props.blur_nsfw && is_mature;
+    let is_playable = matches!(
+        entry.wallpaper_type,
+        WorkshopWallpaperType::Scene | WorkshopWallpaperType::Video | WorkshopWallpaperType::Web
+    );
     let show_type_pill = props.show_type_badge_always || props.is_hovered || props.is_selected;
     let show_fav_btn = entry.is_favorite || props.is_hovered || props.is_selected;
+    let show_hover_preview = is_playable && (props.is_hovered || props.is_previewing);
 
     let artwork: AnyElement = if veil_mature {
         div()
@@ -139,14 +146,24 @@ pub fn render_wallpaper_card(
     let app_for_click = app_entity.clone();
 
     let fav_id = entry.id.clone();
-    let app_for_fav = app_entity;
+    let app_for_fav = app_entity.clone();
+    let preview_entry = entry.clone();
+    let app_for_preview = app_entity;
+    let is_previewing_flag = props.is_previewing;
 
-    let border_col = if props.is_selected {
+    let border_col = if props.is_previewing {
+        theme::status_preview()
+    } else if props.is_selected {
         theme::selection_ring()
     } else if props.is_hovered {
         theme::border_strong()
     } else {
         theme::border_subtle()
+    };
+    let border_w = if props.is_previewing || props.is_selected {
+        px(1.5)
+    } else {
+        px(1.0)
     };
 
     let vignette_h = (props.card_height * 0.42).max(58.0);
@@ -160,7 +177,7 @@ pub fn render_wallpaper_card(
         .rounded(px(theme::RADIUS_CARD))
         .overflow_hidden()
         .bg(theme::bg_elevated())
-        .border(if props.is_selected { px(1.5) } else { px(1.0) })
+        .border(border_w)
         .border_color(border_col)
         .cursor_pointer()
         .on_hover(move |hovered, window, cx| {
@@ -178,57 +195,95 @@ pub fn render_wallpaper_card(
             });
         })
         .child(artwork)
-        // Top-left: Favorite toggle (shown on hover, selected, or favorited)
-        .when(show_fav_btn, |d| {
+        // Top-left: Favorite toggle + quick preview button + state badge (Previewing / Active)
+        .when(
+            show_fav_btn || show_hover_preview || props.is_previewing || props.is_active_on_target,
+            |d| {
             let is_fav = entry.is_favorite;
             d.child(
                 div()
-                    .id(SharedString::from(format!("wcard-fav-{}", entry.id)))
                     .absolute()
                     .top(px(8.0))
                     .left(px(8.0))
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded_full()
-                    .bg(theme::pill_frosted_bg())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        app_for_fav.update(cx, |this, cx| {
-                            this.toggle_favorite(fav_id.clone(), cx);
-                        });
-                    })
-                    .child(theme::lucide(
-                        LucideIcon::Heart,
-                        12.0,
-                        if is_fav {
-                            theme::favorite_heart()
-                        } else {
-                            theme::text_secondary()
-                        },
-                    )),
-            )
-        })
-        // Top-right: Frosted type pill (+ active dot when applied on current target)
-        .when(show_type_pill || props.is_active_on_target, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(8.0))
                     .h_flex()
                     .items_center()
                     .gap_1p5()
-                    .when(props.is_active_on_target, |row| {
+                    .when(show_fav_btn, |row| {
+                        row.child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child({
+                                    let btn = IconButton::new(
+                                        SharedString::from(format!("wcard-fav-{}", entry.id)),
+                                        LucideIcon::Heart,
+                                        if is_fav {
+                                            "Remove from favorites (F)"
+                                        } else {
+                                            "Add to favorites (F)"
+                                        },
+                                    )
+                                    .size(26.0, theme::ICON_XS)
+                                    .rounded_full()
+                                    .frosted()
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        app_for_fav.update(cx, |this, cx| {
+                                            this.toggle_favorite(fav_id.clone(), cx);
+                                        });
+                                    });
+                                    if is_fav {
+                                        btn.accent(theme::favorite_heart())
+                                    } else {
+                                        btn
+                                    }
+                                }),
+                        )
+                    })
+                    .when(show_hover_preview, |row| {
+                        row.child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    IconButton::new(
+                                        SharedString::from(format!("wcard-prev-{}", entry.id)),
+                                        if is_previewing_flag {
+                                            LucideIcon::EyeOff
+                                        } else {
+                                            LucideIcon::Eye
+                                        },
+                                        if is_previewing_flag {
+                                            "Stop live preview (Space)"
+                                        } else {
+                                            "Quick live preview (Space)"
+                                        },
+                                    )
+                                    .size(26.0, theme::ICON_XS)
+                                    .rounded_full()
+                                    .frosted()
+                                    .active(is_previewing_flag)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        app_for_preview.update(cx, |this, cx| {
+                                            if is_previewing_flag {
+                                                this.revert_live_preview(window, cx);
+                                            } else {
+                                                this.apply_catalog_item(
+                                                    &preview_entry,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                                ),
+                        )
+                    })
+                    .when(props.is_previewing, |row| {
                         row.child(
                             div()
                                 .h_flex()
@@ -239,38 +294,57 @@ pub fn render_wallpaper_card(
                                 .rounded_full()
                                 .bg(theme::pill_frosted_bg())
                                 .border_1()
-                                .border_color(theme::border_subtle())
+                                .border_color(theme::tint_border(theme::status_preview()))
+                                .child(theme::lucide(
+                                    LucideIcon::Eye,
+                                    theme::ICON_XS,
+                                    theme::status_preview(),
+                                ))
                                 .child(
                                     div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(theme::status_ok()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
+                                        .text_size(px(theme::FONT_CAPTION))
                                         .font_medium()
                                         .text_color(theme::text_primary())
-                                        .child("Active"),
+                                        .child("Preview"),
                                 ),
                         )
                     })
-                    .when(show_type_pill, |row| {
+                    .when(props.is_active_on_target && !props.is_previewing, |row| {
                         row.child(
                             div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
                                 .px_2()
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(theme::pill_frosted_bg())
                                 .border_1()
-                                .border_color(theme::border_subtle())
-                                .text_size(px(10.0))
-                                .font_medium()
-                                .text_color(theme::text_secondary())
-                                .child(wallpaper_type_label(entry.wallpaper_type)),
+                                .border_color(theme::tint_border(theme::status_ok()))
+                                .child(theme::lucide(
+                                    LucideIcon::CircleCheck,
+                                    theme::ICON_XS,
+                                    theme::status_ok(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::FONT_CAPTION))
+                                        .font_medium()
+                                        .text_color(theme::text_primary())
+                                        .child("Active"),
+                                ),
                         )
                     }),
+            )
+        })
+        // Top-right: Frosted media type badge
+        .when(show_type_pill, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .child(primitives::media_badge(entry.wallpaper_type, true)),
             )
         })
         // Bottom ~38% smooth vignette with 1-line title + discreet metadata

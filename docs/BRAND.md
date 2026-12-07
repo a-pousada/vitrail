@@ -1,6 +1,8 @@
 # Vitrail Brand & Visual Identity
 
-**Vitrail** (French for *stained glass*) is a native Rust live wallpaper engine for Wayland and Linux. Its visual identity translates the craft of stained glass into modern GPU-native desktop software: luminous faceted prisms suspended on deep obsidian glass.
+**Vitrail** (French for *stained glass*) is a native Rust live wallpaper engine for Wayland and Linux. Its visual identity translates the craft of stained glass into modern GPU-native desktop software: luminous Cathedral Glass prisms suspended on deep obsidian glass.
+
+For the complete UI component specification, spacing/typography scales, and interactive rules, see [`docs/DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) and [`AGENTS.md`](../AGENTS.md).
 
 ---
 
@@ -26,7 +28,7 @@
 
 - **Monogram + Metaphor:** Four glass shards compose an unmistakable geometric **`V`** while evoking light refracting through leaded glass (*vitrail*).
 - **60° Isometric Facet Grid:** Both wings and the lower crystal follow exact `60°` / `-60°` angles with uniform `12px` lead-came negative-space channels (`512×512` viewBox).
-- **Crown Prism:** The upper kite facet uses a `45°` upper bevel transitioning into `60°` lower edges, anchoring optical weight at the top of the `V` with bright ice-white specular light.
+- **Crown Prism:** The upper kite facet uses a `45°` upper bevel transitioning into `60°` lower edges, anchoring optical weight at the top of the `V` with luminous Cathedral Gold specular light.
 - **Optical Small-Size Variant (`vitrail-mono.svg`):** Widens the lead-came channels to `18px` (`~0.75px` at `20px` UI size) and steps opacity across `1.00 / 0.90 / 0.78 / 0.64` so all four shards stay cleanly separated at `16px–24px`.
 
 ### Clear Space & Minimum Sizes
@@ -39,7 +41,7 @@
 
 ---
 
-## 2. Color Palette
+## 2. Color Palette (*Cathedral Glass*)
 
 All brand tokens are synchronized directly with the GPUI desktop theme in [`crates/vitrail-ui/src/theme.rs`](../crates/vitrail-ui/src/theme.rs).
 
@@ -47,31 +49,29 @@ All brand tokens are synchronized directly with the GPUI desktop theme in [`crat
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
-| **Canvas Obsidian** | `#0A0B0E` | Primary app canvas & dark banner base |
-| **Rail Deep** | `#0F1116` | Sidebar rail & icon midtone |
-| **Inspector Glass** | `#13151B` | Floating translucent panels (`96%` alpha) |
-| **Elevated Slate** | `#1B1E26` | Cards, controls, icon top highlight |
-| **Hover Slate** | `#232732` | Interactive hover surface |
+| **Canvas Obsidian** | `#090A0E` | Primary app canvas & dark banner base |
+| **Rail Deep** | `#0E1016` | Sidebar rail & icon midtone |
+| **Inspector Glass** | `#12151C` | Floating translucent panels (`96%` alpha) |
+| **Elevated Slate** | `#1A1E28` | Cards, controls, icon top highlight |
+| **Hover Slate** | `#232836` | Interactive hover surface |
 
-### Prism Spectrum (Brand Accents)
+### Cathedral Glass Spectrum (Brand & Media Accents)
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
-| **Refraction Cyan** | `#38BDF8` | Left wing highlight, GPU/Vulkan accents |
-| **Periwinkle Indigo** | `#6366F1` | Left wing shadow, structural gradient bridge |
-| **Crown Lavender** | `#818CF8` | Lower crystal core & specular light |
-| **Vitrail Violet** | `#7C3AED` | Primary ambient glow fallback (`AMBIENT_FALLBACK_RGB`) |
-| **Orchid Glow** | `#C084FC` | Right wing midtone |
-| **Rose Prism** | `#F472B6` | Right wing highlight |
+| **Cathedral Cobalt** | `#6E9BFF` (shard `#7FA8FF` → `#3F6FDB` → `#1C3D8F`) | Left wing, 2D Scene badge, focus ring, Live Preview, `AMBIENT_FALLBACK_RGB` |
+| **Crown Gold** | `#F2C45A` (shard `#FFF6DA` → `#F2C45A` → `#B07A1A`) | Upper crown kite, Web wallpaper badge |
+| **Cathedral Ruby** | `#F06A7E` (shard `#FF7F8F` → `#D23452` → `#8E1430`) | Right wing, Video wallpaper badge |
+| **Murrey Amethyst** | `#A887E6` (shard `#C3A6F2` → `#8456C2` → `#4A2370`) | Lower crystal, Procedural shader badge |
 
 ### Typography & Semantic Status
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
 | **Text Primary** | `#F2F4F8` | Headings, labels, high-contrast UI copy |
-| **Text Secondary** | `#8E95A5` | Descriptions, metadata, subtitles |
-| **Text Muted** | `#5B6270` | Hints, inactive captions |
-| **Active / OK** | `#34D399` | Active output status, zero-idle badges |
+| **Text Secondary** | `#949CAD` | Descriptions, metadata, subtitles |
+| **Text Muted** | `#7A8294` | Hints, keycaps, section headers (WCAG AA `>= 4.5:1`) |
+| **Active / OK** | `#34D399` | Active output status, zero-idle badges, Applied state |
 | **Warning / Throttled** | `#F59E0B` | Throttled FPS or partial shader fallback |
 | **Error / Offline** | `#F87171` | Daemon offline or validation errors |
 
@@ -86,10 +86,10 @@ All brand tokens are synchronized directly with the GPUI desktop theme in [`crat
 
 ---
 
-## 4. Usage Guidelines
+## 4. Usage & Zero-Emoji Guidelines
 
 | Do | Don't |
 | :--- | :--- |
 | Use `vitrail-icon.svg` on dark, light, or photo backgrounds (the squircle guarantees contrast). | Stretch, skew, rotate, or alter the `60°` angles between shards. |
-| Use `vitrail-mono.svg` with `currentColor` at `16px–24px` in UI chrome and monochrome docs. | Use the detailed full-color icon below `24px` where rims and glows muddy. |
-| Pair dark/light banners via `<picture>` `prefers-color-scheme` in Markdown. | Recolor individual shards outside the Cyan → Indigo → Violet → Rose spectrum. |
+| Use `vitrail-mono.svg` with `currentColor` at `16px–24px` in UI chrome and monochrome docs. | Use Unicode emojis in UI, CLI, README, or docs — always use Lucide vector icons or clean typography. |
+| Pair dark/light banners via `<picture>` `prefers-color-scheme` in Markdown. | Recolor individual shards outside the Cathedral Glass spectrum (Cobalt, Gold, Ruby, Amethyst). |

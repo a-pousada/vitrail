@@ -1,6 +1,10 @@
 pub mod diagnostics_popover;
+pub mod display_dock;
+pub mod filter_drawer;
 pub mod inspector;
+pub mod primitives;
 pub mod property_controls;
+pub mod shortcuts_modal;
 pub mod sidebar;
 pub mod topbar;
 pub mod wallpaper_card;

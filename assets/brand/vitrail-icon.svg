@@ -1,64 +1,64 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
   <defs>
-    <!-- Obsidian plate aligned with Vitrail UI (#0A0B0E / #0F1116 / #1B1E26) -->
+    <!-- Obsidian plate aligned with Vitrail UI (#090A0E / #0E1016 / #1A1E28) -->
     <linearGradient id="bg-grad" x1="44" y1="20" x2="468" y2="496" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A1E2A" />
+      <stop offset="0%" stop-color="#1A1E28" />
       <stop offset="52%" stop-color="#0E1016" />
       <stop offset="100%" stop-color="#07080B" />
     </linearGradient>
 
     <linearGradient id="bg-border" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24" />
-      <stop offset="42%" stop-color="#C4B5FD" stop-opacity="0.08" />
+      <stop offset="42%" stop-color="#93B4FF" stop-opacity="0.10" />
       <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03" />
     </linearGradient>
 
-    <!-- Stained-glass backlit caustics -->
-    <radialGradient id="glow-cyan" cx="30%" cy="38%" r="48%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22" />
-      <stop offset="65%" stop-color="#6366F1" stop-opacity="0.05" />
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    <!-- Cathedral Glass backlit caustics -->
+    <radialGradient id="glow-cobalt" cx="30%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#6E9BFF" stop-opacity="0.22" />
+      <stop offset="65%" stop-color="#3F6FDB" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#6E9BFF" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="glow-magenta" cx="72%" cy="42%" r="48%">
-      <stop offset="0%" stop-color="#F472B6" stop-opacity="0.20" />
-      <stop offset="65%" stop-color="#7C3AED" stop-opacity="0.05" />
-      <stop offset="100%" stop-color="#E879F9" stop-opacity="0" />
+    <radialGradient id="glow-ruby" cx="72%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#F06A7E" stop-opacity="0.20" />
+      <stop offset="65%" stop-color="#8E1430" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#F06A7E" stop-opacity="0" />
     </radialGradient>
-    <radialGradient id="glow-violet" cx="50%" cy="68%" r="42%">
-      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.20" />
-      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0" />
+    <radialGradient id="glow-amethyst" cx="50%" cy="68%" r="42%">
+      <stop offset="0%" stop-color="#8456C2" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#4A2370" stop-opacity="0" />
     </radialGradient>
 
-    <!-- Faceted glass shard gradients -->
+    <!-- Cathedral Glass shard gradients -->
     <linearGradient id="wing-left" x1="98" y1="130" x2="248" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" />
-      <stop offset="54%" stop-color="#6E8BFF" />
-      <stop offset="100%" stop-color="#6366F1" />
+      <stop offset="0%" stop-color="#7FA8FF" />
+      <stop offset="52%" stop-color="#3F6FDB" />
+      <stop offset="100%" stop-color="#1C3D8F" />
     </linearGradient>
 
     <linearGradient id="wing-right" x1="414" y1="130" x2="264" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F472B6" />
-      <stop offset="50%" stop-color="#C084FC" />
-      <stop offset="100%" stop-color="#7C3AED" />
+      <stop offset="0%" stop-color="#FF7F8F" />
+      <stop offset="52%" stop-color="#D23452" />
+      <stop offset="100%" stop-color="#8E1430" />
     </linearGradient>
 
     <linearGradient id="prism-bottom" x1="256" y1="258" x2="256" y2="404" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C4B5FD" />
-      <stop offset="46%" stop-color="#818CF8" />
-      <stop offset="100%" stop-color="#7C3AED" />
+      <stop offset="0%" stop-color="#C3A6F2" />
+      <stop offset="50%" stop-color="#8456C2" />
+      <stop offset="100%" stop-color="#4A2370" />
     </linearGradient>
 
     <linearGradient id="prism-top" x1="256" y1="112" x2="256" y2="234" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="46%" stop-color="#DCE4FF" />
-      <stop offset="100%" stop-color="#818CF8" />
+      <stop offset="0%" stop-color="#FFF6DA" />
+      <stop offset="50%" stop-color="#F2C45A" />
+      <stop offset="100%" stop-color="#B07A1A" />
     </linearGradient>
 
     <!-- Specular bevel rim -->
     <linearGradient id="glass-rim" x1="256" y1="112" x2="256" y2="404" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65" />
-      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.20" />
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
+      <stop offset="0%" stop-color="#93B4FF" stop-opacity="0.38" />
+      <stop offset="55%" stop-color="#C3A6F2" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#4A2370" stop-opacity="0.18" />
     </linearGradient>
 
     <!-- Subtle floating glass shadow -->
@@ -69,27 +69,27 @@
 
   <!-- Squircle obsidian container -->
   <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg-grad)" />
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-cyan)" />
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-magenta)" />
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-violet)" />
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-cobalt)" />
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-ruby)" />
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-amethyst)" />
   <rect x="17" y="17" width="478" height="478" rx="111" stroke="url(#bg-border)" stroke-width="2" />
 
   <g filter="url(#shard-shadow)">
-    <!-- Left cyan-indigo wing (60° isometric cuts, uniform 12px lead-came gap) -->
+    <!-- Left Cobalt wing (60° isometric cuts, uniform 12px lead-came gap) -->
     <g>
       <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" fill="url(#wing-left)" />
       <path d="M 98 130 L 182 130 L 215.5 188 L 152.5 224.4 Z" fill="#FFFFFF" fill-opacity="0.18" />
       <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
     </g>
 
-    <!-- Right rose-violet wing -->
+    <!-- Right Ruby wing -->
     <g>
       <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" fill="url(#wing-right)" />
       <path d="M 330 130 L 414 130 L 359.5 224.4 L 296.5 188 Z" fill="#FFFFFF" fill-opacity="0.15" />
       <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
     </g>
 
-    <!-- Lower crystal diamond (aligned at exact 12px gap to wings) -->
+    <!-- Lower Amethyst crystal diamond -->
     <g>
       <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" fill="url(#prism-bottom)" />
       <path d="M 256 259 L 256 404.5 L 214 331.7 Z" fill="#FFFFFF" fill-opacity="0.20" />
@@ -97,10 +97,10 @@
       <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
     </g>
 
-    <!-- Upper crown prism kite -->
+    <!-- Upper Gold crown prism kite -->
     <g>
       <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" fill="url(#prism-top)" />
-      <path d="M 256 112 L 256 232.2 L 212 156 Z" fill="#FFFFFF" fill-opacity="0.32" />
+      <path d="M 256 112 L 256 232.2 L 212 156 Z" fill="#FFFFFF" fill-opacity="0.24" />
       <path d="M 256 112 L 300 156 L 256 232.2 Z" fill="#1E1B4B" fill-opacity="0.11" />
       <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
     </g>
