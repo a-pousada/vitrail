@@ -4,9 +4,165 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use vitrail_proto::ScenePropertyValue;
 
+/// A single keyframe inside a Wallpaper Engine timeline `animation` channel (`c0`..`c3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneKeyframe {
+    pub frame: f32,
+    pub value: f32,
+}
+
+/// Playback mode for Wallpaper Engine timeline animations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineMode {
+    #[default]
+    Loop,
+    Single,
+    Mirror,
+}
+
+/// Keyframe timeline animation attached to a `SceneValue` or shader constant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneTimelineAnimation {
+    pub channels: Vec<Vec<SceneKeyframe>>,
+    pub fps: f32,
+    pub length: f32,
+    pub mode: TimelineMode,
+    pub start_paused: bool,
+    pub relative: bool,
+}
+
+impl SceneTimelineAnimation {
+    /// Returns `true` if this timeline automatically animates over time.
+    pub fn is_active(&self) -> bool {
+        !self.start_paused && self.channels.iter().any(|c| c.len() >= 2)
+    }
+
+    /// Evaluates channel `ch` (`0 = c0`, `1 = c1`, `2 = c2`, `3 = c3`) at `elapsed_secs`.
+    /// Returns `None` if paused or if the channel has no keyframes.
+    pub fn sample_channel(&self, ch: usize, elapsed_secs: f32) -> Option<f32> {
+        if self.start_paused {
+            return None;
+        }
+        let keys = self.channels.get(ch)?;
+        if keys.is_empty() {
+            return None;
+        }
+        if keys.len() == 1 {
+            return Some(keys[0].value);
+        }
+
+        let raw_frame = elapsed_secs.max(0.0) * self.fps.max(0.001);
+        let len = if self.length > 0.0 {
+            self.length
+        } else {
+            keys.last().map(|k| k.frame).unwrap_or(0.0)
+        };
+        let frame = if len <= 0.0 {
+            0.0
+        } else {
+            match self.mode {
+                TimelineMode::Single => raw_frame.min(len),
+                TimelineMode::Loop => raw_frame % len,
+                TimelineMode::Mirror => {
+                    let period = len * 2.0;
+                    let p = raw_frame % period;
+                    if p <= len { p } else { period - p }
+                }
+            }
+        };
+
+        if frame <= keys[0].frame {
+            return Some(keys[0].value);
+        }
+        for pair in keys.windows(2) {
+            let (k0, k1) = (&pair[0], &pair[1]);
+            if frame <= k1.frame {
+                let span = (k1.frame - k0.frame).max(1e-6);
+                let t = ((frame - k0.frame) / span).clamp(0.0, 1.0);
+                // Smooth Hermite ease matches WE's default flat-tangent Bezier handles.
+                let s = t * t * (3.0 - 2.0 * t);
+                return Some(k0.value + (k1.value - k0.value) * s);
+            }
+        }
+        keys.last().map(|k| k.value)
+    }
+}
+
+/// Parses a Wallpaper Engine `"animation": { "c0": [...], "options": { ... }, "relative": ... }`
+/// object into a `SceneTimelineAnimation`.
+pub fn parse_timeline_animation(raw: &Value) -> Option<SceneTimelineAnimation> {
+    let obj = raw.as_object()?;
+    let mut channels = Vec::new();
+    for key in ["c0", "c1", "c2", "c3"] {
+        let Some(arr) = obj.get(key).and_then(Value::as_array) else {
+            break;
+        };
+        let mut keys: Vec<SceneKeyframe> = arr
+            .iter()
+            .filter_map(|item| {
+                let m = item.as_object()?;
+                let frame = m.get("frame").and_then(Value::as_f64)? as f32;
+                let value = m.get("value").and_then(Value::as_f64)? as f32;
+                if frame.is_finite() && value.is_finite() {
+                    Some(SceneKeyframe { frame, value })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        channels.push(keys);
+    }
+    if channels.is_empty() || channels.iter().all(Vec::is_empty) {
+        return None;
+    }
+
+    let opts = obj.get("options").and_then(Value::as_object);
+    let fps = opts
+        .and_then(|o| o.get("fps"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(30.0);
+    let length = opts
+        .and_then(|o| o.get("length"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let mode = match opts
+        .and_then(|o| o.get("mode"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("single") => TimelineMode::Single,
+        Some("mirror") => TimelineMode::Mirror,
+        _ => TimelineMode::Loop,
+    };
+    let start_paused = opts
+        .and_then(|o| o.get("startpaused"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let relative = obj
+        .get("relative")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Some(SceneTimelineAnimation {
+        channels,
+        fps,
+        length,
+        mode,
+        start_paused,
+        relative,
+    })
+}
+
 /// Polymorphic value used throughout Wallpaper Engine JSON manifests:
 /// accepts either a plain JSON value (`0.5`, `true`, `"1 0 0"`) OR a property-bound
-/// object `{ "value": ..., "user": "prop_name" }` / `{ "value": ..., "script": "..." }`.
+/// object `{ "value": ..., "user": "prop_name" }` / `{ "value": ..., "script": "..." }` /
+/// `{ "value": ..., "animation": { ... } }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneValue<T> {
     pub value: Option<T>,
@@ -14,6 +170,7 @@ pub struct SceneValue<T> {
     pub user_condition: Option<String>,
     pub script: Option<String>,
     pub script_properties: BTreeMap<String, Value>,
+    pub animation: Option<SceneTimelineAnimation>,
 }
 
 impl<T> Default for SceneValue<T> {
@@ -24,6 +181,7 @@ impl<T> Default for SceneValue<T> {
             user_condition: None,
             script: None,
             script_properties: BTreeMap::new(),
+            animation: None,
         }
     }
 }
@@ -71,6 +229,10 @@ where
                     _ => (None, None),
                 };
                 let (script, script_properties) = extract_script_fields(&mut map);
+                let animation = map
+                    .remove("animation")
+                    .as_ref()
+                    .and_then(parse_timeline_animation);
                 let value = map
                     .remove("value")
                     .and_then(|v| serde_json::from_value::<T>(v).ok());
@@ -80,6 +242,7 @@ where
                     user_condition,
                     script,
                     script_properties,
+                    animation,
                 })
             }
             other => {
@@ -90,6 +253,7 @@ where
                     user_condition: None,
                     script: None,
                     script_properties: BTreeMap::new(),
+                    animation: None,
                 })
             }
         }
@@ -135,6 +299,21 @@ impl SceneValue<f32> {
         }
         self.value.unwrap_or(default)
     }
+
+    pub fn resolve_animated(
+        &self,
+        default: f32,
+        overrides: &BTreeMap<String, ScenePropertyValue>,
+        elapsed_secs: f32,
+    ) -> f32 {
+        let base = self.resolve(default, overrides);
+        if let Some(anim) = &self.animation
+            && let Some(v) = anim.sample_channel(0, elapsed_secs)
+        {
+            return if anim.relative { base + v } else { v };
+        }
+        base
+    }
 }
 
 impl SceneValue<String> {
@@ -170,6 +349,26 @@ impl SceneValue<String> {
             };
         }
         self.value.as_deref().unwrap_or(default).to_string()
+    }
+
+    pub fn resolve_vec3_animated(&self, default: [f32; 3], elapsed_secs: f32) -> [f32; 3] {
+        let mut base = self
+            .value
+            .as_deref()
+            .map(|s| parse_vec3(s, default))
+            .unwrap_or(default);
+        if let Some(anim) = &self.animation {
+            for (ch, slot) in base.iter_mut().enumerate() {
+                if let Some(v) = anim.sample_channel(ch, elapsed_secs) {
+                    if anim.relative {
+                        *slot += v;
+                    } else {
+                        *slot = v;
+                    }
+                }
+            }
+        }
+        base
     }
 }
 
@@ -252,6 +451,10 @@ where
                 _ => (None, None),
             };
             let (script, script_properties) = extract_script_fields(&mut map);
+            let animation = map
+                .remove("animation")
+                .as_ref()
+                .and_then(parse_timeline_animation);
             let value = map.get("value").and_then(extract_f32);
             Ok(SceneValue {
                 value,
@@ -259,6 +462,7 @@ where
                 user_condition,
                 script,
                 script_properties,
+                animation,
             })
         }
         other => Ok(SceneValue {
@@ -267,6 +471,7 @@ where
             user_condition: None,
             script: None,
             script_properties: BTreeMap::new(),
+            animation: None,
         }),
     }
 }
@@ -387,6 +592,7 @@ pub struct TextDropShadowDef {
 pub struct SceneObject {
     pub id: Option<i64>,
     pub parent: Option<i64>,
+    pub attachment: Option<String>,
     pub name: Option<String>,
     pub image: Option<String>,
     pub particle: Option<String>,
@@ -604,6 +810,40 @@ pub fn resolve_shader_constant(
     }
 }
 
+/// Resolves a `constantshadervalues` JSON entry, evaluating any attached timeline `animation`
+/// at `elapsed_secs` when present (falling back to static/user-overridden values).
+pub fn resolve_shader_constant_animated(
+    raw: &Value,
+    overrides: &BTreeMap<String, ScenePropertyValue>,
+    elapsed_secs: f32,
+) -> Option<Vec<f32>> {
+    let mut base = resolve_shader_constant(raw, overrides);
+    if let Some(anim) = raw
+        .as_object()
+        .and_then(|m| m.get("animation"))
+        .and_then(parse_timeline_animation)
+        && anim.is_active()
+    {
+        let mut out = base
+            .take()
+            .unwrap_or_else(|| vec![0.0; anim.channels.len()]);
+        if out.len() < anim.channels.len() {
+            out.resize(anim.channels.len(), 0.0);
+        }
+        for (ch, slot) in out.iter_mut().enumerate() {
+            if let Some(v) = anim.sample_channel(ch, elapsed_secs) {
+                if anim.relative {
+                    *slot += v;
+                } else {
+                    *slot = v;
+                }
+            }
+        }
+        return Some(out);
+    }
+    base
+}
+
 /// Extracts an embedded SceneScript source + `scriptproperties` from a raw JSON
 /// `constantshadervalues` value object (`{ "value": ..., "script": "...", "scriptproperties": {...} }`).
 pub fn extract_shader_constant_script(raw: &Value) -> Option<(String, BTreeMap<String, Value>)> {
@@ -740,5 +980,76 @@ mod tests {
 
         let plain = &doc.objects[1];
         assert!(plain.parsed_dropshadow().is_none());
+    }
+
+    #[test]
+    fn evaluates_timeline_animations_single_relative_mirror_and_paused() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "FadeCover",
+                    "alpha": {
+                        "animation": {
+                            "c0": [
+                                { "frame": 0, "value": 1.0 },
+                                { "frame": 120, "value": 0.0 }
+                            ],
+                            "options": { "fps": 30, "length": 120, "mode": "single" }
+                        },
+                        "value": 1.0
+                    },
+                    "origin": {
+                        "animation": {
+                            "c0": [ { "frame": 0, "value": 0.0 }, { "frame": 60, "value": 0.0 } ],
+                            "c1": [ { "frame": 0, "value": -200.0 }, { "frame": 60, "value": 0.0 } ],
+                            "c2": [ { "frame": 0, "value": 0.0 }, { "frame": 60, "value": 0.0 } ],
+                            "options": { "fps": 30, "length": 60, "mode": "single" },
+                            "relative": true
+                        },
+                        "value": "500 300 0"
+                    }
+                },
+                {
+                    "id": 2,
+                    "name": "Paused",
+                    "alpha": {
+                        "animation": {
+                            "c0": [ { "frame": 0, "value": 0.0 }, { "frame": 30, "value": 1.0 } ],
+                            "options": { "fps": 30, "length": 30, "mode": "single", "startpaused": true }
+                        },
+                        "value": 0.75
+                    }
+                }
+            ]
+        }"#;
+        let doc: SceneDocument = parse_json_lenient(json).expect("anim parse");
+        let props = BTreeMap::new();
+        let o0 = &doc.objects[0];
+        assert!((o0.alpha.resolve_animated(1.0, &props, 0.0) - 1.0).abs() < 1e-4);
+        assert!((o0.alpha.resolve_animated(1.0, &props, 2.0) - 0.5).abs() < 1e-4);
+        assert!((o0.alpha.resolve_animated(1.0, &props, 5.0) - 0.0).abs() < 1e-4);
+
+        let pos0 = o0.origin.resolve_vec3_animated([0.0; 3], 0.0);
+        assert!((pos0[0] - 500.0).abs() < 1e-3 && (pos0[1] - 100.0).abs() < 1e-3);
+        let pos_done = o0.origin.resolve_vec3_animated([0.0; 3], 3.0);
+        assert!((pos_done[0] - 500.0).abs() < 1e-3 && (pos_done[1] - 300.0).abs() < 1e-3);
+
+        // startpaused stays at static value
+        let o1 = &doc.objects[1];
+        assert!((o1.alpha.resolve_animated(1.0, &props, 2.0) - 0.75).abs() < 1e-4);
+
+        // mirror mode shader constant
+        let raw_const: Value = serde_json::json!({
+            "animation": {
+                "c0": [ { "frame": 0, "value": 0.2 }, { "frame": 10, "value": 0.8 } ],
+                "options": { "fps": 10, "length": 10, "mode": "mirror" }
+            },
+            "value": 1.0
+        });
+        let mid = resolve_shader_constant_animated(&raw_const, &props, 1.0).unwrap();
+        let back = resolve_shader_constant_animated(&raw_const, &props, 2.0).unwrap();
+        assert!((mid[0] - 0.8).abs() < 1e-4);
+        assert!((back[0] - 0.2).abs() < 1e-4);
     }
 }

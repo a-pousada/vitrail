@@ -24,8 +24,9 @@ use vitrail_format::particle::ParticleDocument;
 use vitrail_format::properties::{default_property_map, parse_project_properties_str};
 use vitrail_format::scene::{
     AnimationLayerDef, EffectDocument, MaterialDocument, ModelDocument, ParticleInstanceOverride,
-    SceneDocument, SceneValue, extract_shader_constant_script, parse_json_lenient, parse_vec2,
-    parse_vec3, resolve_shader_constant,
+    SceneDocument, SceneTimelineAnimation, SceneValue, extract_shader_constant_script,
+    parse_json_lenient, parse_vec2, parse_vec3, resolve_shader_constant,
+    resolve_shader_constant_animated,
 };
 use vitrail_format::tex::{TexFlags, TexFormat, TexImage, TexPayload, decode_bc_to_rgba8};
 use vitrail_format::vfs::SceneVfs;
@@ -224,6 +225,8 @@ struct PreparedLayer {
     base_tex_path: String,
     is_fullscreen_post: bool,
     is_compose_copy_bg: bool,
+    /// `_rt_imageLayerComposite_<id>_*` targets that must capture this layer's rendered output.
+    capture_composite_rts: Vec<String>,
     origin: [f32; 3],
     size: [f32; 2],
     scale: [f32; 3],
@@ -266,9 +269,13 @@ enum DrawItem {
 
 struct ObjectHierarchyNode {
     parent_idx: Option<usize>,
+    attachment: Option<String>,
     origin: [f32; 3],
     scale: [f32; 3],
     angles: [f32; 3],
+    origin_prop: vitrail_format::SceneValue<String>,
+    scale_prop: vitrail_format::SceneValue<String>,
+    angles_prop: vitrail_format::SceneValue<String>,
     visible_prop: vitrail_format::SceneValue<bool>,
     alpha_prop: vitrail_format::SceneValue<f32>,
 }
@@ -365,6 +372,7 @@ pub struct SceneWallpaper {
     sound_lease: Option<SceneAudioLease>,
     raw_textures: HashMap<String, TexImage>,
     effect_fbo_specs: BTreeMap<String, f32>,
+    composite_rt_dims: BTreeMap<String, (u32, u32)>,
     any_shader_uses_pointer: bool,
     any_shader_uses_audio: bool,
     any_particle_uses_pointer: bool,
@@ -1288,6 +1296,25 @@ impl SceneWallpaper {
         let mut particles = Vec::new();
         let mut draw_order = Vec::new();
         let mut effect_fbo_specs: BTreeMap<String, f32> = BTreeMap::new();
+        let mut composite_rt_dims: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        let mut composite_rt_by_obj_id: HashMap<i64, Vec<String>> = HashMap::new();
+        for o in &scene.objects {
+            for eff in &o.effects {
+                for ov_p in &eff.passes {
+                    for rt_name in ov_p.textures.iter().flatten() {
+                        if let Some(rest) = rt_name.strip_prefix("_rt_imageLayerComposite_")
+                            && let Some(src_id) =
+                                rest.split('_').next().and_then(|s| s.parse::<i64>().ok())
+                        {
+                            let list = composite_rt_by_obj_id.entry(src_id).or_default();
+                            if !list.iter().any(|existing| existing == rt_name) {
+                                list.push(rt_name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut any_shader_uses_pointer = false;
         let mut any_shader_uses_audio = false;
         let mut any_particle_uses_pointer = false;
@@ -1310,12 +1337,19 @@ impl SceneWallpaper {
         let mut script_specs: Vec<ScriptBindingSpec> = Vec::new();
 
         for (idx, obj) in scene.objects.iter().enumerate() {
+            // Child objects store a local offset relative to their parent; an omitted `origin`
+            // means `(0, 0, 0)` (coincident with parent), NOT the canvas center.
+            let default_origin = if obj.parent.is_some() {
+                [0.0, 0.0, 0.0]
+            } else {
+                default_center
+            };
             let origin = obj
                 .origin
                 .value
                 .as_deref()
-                .map(|s| parse_vec3(s, default_center))
-                .unwrap_or(default_center);
+                .map(|s| parse_vec3(s, default_origin))
+                .unwrap_or(default_origin);
             let scale = obj
                 .scale
                 .value
@@ -1346,9 +1380,13 @@ impl SceneWallpaper {
 
             hierarchy.push(ObjectHierarchyNode {
                 parent_idx: obj.parent.and_then(|pid| id_to_obj_idx.get(&pid).copied()),
+                attachment: obj.attachment.clone(),
                 origin,
                 scale,
                 angles,
+                origin_prop: obj.origin.clone(),
+                scale_prop: obj.scale.clone(),
+                angles_prop: obj.angles.clone(),
                 visible_prop: obj.visible.clone(),
                 alpha_prop: obj.alpha.clone(),
             });
@@ -1734,6 +1772,11 @@ impl SceneWallpaper {
                                         .unwrap_or(0),
                                 );
                                 let mut aux_textures = Vec::with_capacity(max_slot);
+                                let mut pass_binds: Vec<(usize, String)> = pass_ref
+                                    .bind
+                                    .iter()
+                                    .map(|b| (b.index, b.name.clone()))
+                                    .collect();
                                 for slot in 0..max_slot {
                                     if slot == 0 {
                                         aux_textures.push(None);
@@ -1746,11 +1789,20 @@ impl SceneWallpaper {
                                             .iter()
                                             .find(|tb| tb.slot as usize == slot)
                                             .and_then(|tb| tb.default_texture.as_deref());
-                                        aux_textures.push(
-                                            explicit_ref
-                                                .or(default_ref)
-                                                .and_then(|r| load_tex(&vfs, &mut raw_textures, r)),
-                                        );
+                                        let chosen_ref = explicit_ref.or(default_ref);
+                                        if let Some(rt_ref) = chosen_ref
+                                            && (rt_ref.eq_ignore_ascii_case("_rt_FullFrameBuffer")
+                                                || rt_ref.starts_with("_rt_imageLayerComposite_"))
+                                        {
+                                            if !pass_binds.iter().any(|(idx, _)| *idx == slot) {
+                                                pass_binds.push((slot, rt_ref.to_string()));
+                                            }
+                                            aux_textures.push(None);
+                                        } else {
+                                            aux_textures.push(chosen_ref.and_then(|r| {
+                                                load_tex(&vfs, &mut raw_textures, r)
+                                            }));
+                                        }
                                     }
                                 }
                                 compiled_effects_count += 1;
@@ -1762,11 +1814,7 @@ impl SceneWallpaper {
                                     constants,
                                     aux_textures,
                                     target: pass_ref.target.clone(),
-                                    bind: pass_ref
-                                        .bind
-                                        .iter()
-                                        .map(|b| (b.index, b.name.clone()))
-                                        .collect(),
+                                    bind: pass_binds,
                                     visible_prop: eff_ov.visible.clone(),
                                     blend: BlendKind::Opaque,
                                 });
@@ -1783,6 +1831,18 @@ impl SceneWallpaper {
                     }
                 }
 
+                let capture_composite_rts = obj
+                    .id
+                    .and_then(|id| composite_rt_by_obj_id.get(&id).cloned())
+                    .unwrap_or_default();
+                for rt_name in &capture_composite_rts {
+                    let rw = (size[0] * scale[0].abs()).round().max(1.0) as u32;
+                    let rh = (size[1] * scale[1].abs()).round().max(1.0) as u32;
+                    composite_rt_dims
+                        .entry(rt_name.clone())
+                        .or_insert_with(|| scaled_fbo_dims(rw, rh, MAX_EFFECT_FBO_DIM));
+                }
+
                 let layer_idx = layers.len();
                 layers.push(PreparedLayer {
                     obj_idx: idx,
@@ -1790,6 +1850,7 @@ impl SceneWallpaper {
                     base_tex_path,
                     is_fullscreen_post,
                     is_compose_copy_bg,
+                    capture_composite_rts,
                     origin: if is_fullscreen_post {
                         [ortho_width as f32 * 0.5, ortho_height as f32 * 0.5, 0.0]
                     } else {
@@ -1886,6 +1947,7 @@ impl SceneWallpaper {
                     base_tex_path: tex_key.clone(),
                     is_fullscreen_post: false,
                     is_compose_copy_bg: false,
+                    capture_composite_rts: Vec::new(),
                     origin,
                     size: layer_size,
                     scale,
@@ -2112,6 +2174,7 @@ impl SceneWallpaper {
             sound_lease,
             raw_textures,
             effect_fbo_specs,
+            composite_rt_dims,
             any_shader_uses_pointer,
             any_shader_uses_audio,
             any_particle_uses_pointer,
@@ -2680,6 +2743,12 @@ impl SceneWallpaper {
                 create_render_target(gpu, &format!("vitrail-effect-fbo-{name}"), fw, fh),
             );
         }
+        for (name, &(rw, rh)) in &self.composite_rt_dims {
+            named_effect_fbos.insert(
+                name.clone(),
+                create_render_target(gpu, &format!("vitrail-composite-rt-{name}"), rw, rh),
+            );
+        }
 
         let mut effect_pipelines = HashMap::new();
         for (li, layer) in self.layers.iter().enumerate() {
@@ -2806,6 +2875,17 @@ impl SceneWallpaper {
                     write_uniform_value(&mut buf, field, &[0.0, 0.0]);
                     true
                 }
+                "g_TexelSize" => {
+                    write_uniform_value(
+                        &mut buf,
+                        field,
+                        &[
+                            1.0 / tex_resolutions[0][0].max(1.0),
+                            1.0 / tex_resolutions[0][1].max(1.0),
+                        ],
+                    );
+                    true
+                }
                 "g_AudioSpectrum16Left" => {
                     write_uniform_value(&mut buf, field, &self.latest_audio.left16);
                     true
@@ -2862,7 +2942,8 @@ impl SceneWallpaper {
                 .and_then(|k| constants.get(k))
                 .or_else(|| constants.get(&field.name));
             if let Some(raw) = raw_const
-                && let Some(vals) = resolve_shader_constant(raw, &self.properties)
+                && let Some(vals) =
+                    resolve_shader_constant_animated(raw, &self.properties, self.elapsed_secs)
             {
                 write_uniform_value(&mut buf, field, &vals);
                 continue;
@@ -2887,23 +2968,67 @@ impl SceneWallpaper {
         default_visible: bool,
         default_alpha: f32,
         default_color: [f32; 3],
+        attachment_transforms: &HashMap<(usize, String), ([f32; 3], f32)>,
     ) -> (bool, f32, [f32; 3], [f32; 3], f32, [f32; 3]) {
         let script_layer = self
             .script_engine
             .as_ref()
             .and_then(|e| e.last_output().layers.get(obj_idx));
+        let node = self.hierarchy.get(obj_idx);
+        let has_anim_f32 = |sv: &SceneValue<f32>| {
+            sv.script.is_none()
+                && sv
+                    .animation
+                    .as_ref()
+                    .is_some_and(SceneTimelineAnimation::is_active)
+        };
+        let has_anim_str = |sv: &SceneValue<String>| {
+            sv.script.is_none()
+                && sv
+                    .animation
+                    .as_ref()
+                    .is_some_and(SceneTimelineAnimation::is_active)
+        };
 
         let mut visible = script_layer.map(|s| s.visible).unwrap_or(default_visible);
-        let mut alpha = script_layer.map(|s| s.alpha).unwrap_or(default_alpha);
-        let mut origin = script_layer.map(|s| s.origin).unwrap_or(default_origin);
-        let mut scale = script_layer.map(|s| s.scale).unwrap_or(default_scale);
-        let mut angles_z = script_layer
-            .map(|s| s.angles[2])
-            .unwrap_or(default_angles_z);
+        let alpha = if node.is_some_and(|n| has_anim_f32(&n.alpha_prop)) {
+            default_alpha
+        } else {
+            script_layer.map(|s| s.alpha).unwrap_or(default_alpha)
+        };
+        let mut origin = if let Some(n) = node
+            && has_anim_str(&n.origin_prop)
+        {
+            n.origin_prop
+                .resolve_vec3_animated(default_origin, self.elapsed_secs)
+        } else {
+            script_layer.map(|s| s.origin).unwrap_or(default_origin)
+        };
+        let mut scale = if let Some(n) = node
+            && has_anim_str(&n.scale_prop)
+        {
+            n.scale_prop
+                .resolve_vec3_animated(default_scale, self.elapsed_secs)
+        } else {
+            script_layer.map(|s| s.scale).unwrap_or(default_scale)
+        };
+        let mut angles_z = if let Some(n) = node
+            && has_anim_str(&n.angles_prop)
+        {
+            n.angles_prop
+                .resolve_vec3_animated([0.0, 0.0, default_angles_z], self.elapsed_secs)[2]
+        } else {
+            script_layer
+                .map(|s| s.angles[2])
+                .unwrap_or(default_angles_z)
+        };
         let color = script_layer.map(|s| s.color).unwrap_or(default_color);
 
-        // Walk parent chain (up to 16 levels, cycle-safe)
-        let mut cur_parent = self.hierarchy.get(obj_idx).and_then(|n| n.parent_idx);
+        // Walk parent chain (up to 16 levels, cycle-safe).
+        // Note: In Wallpaper Engine, `visible` and spatial transforms inherit from parent
+        // to child, whereas `alpha` is strictly per-layer and NEVER multiplies into children.
+        let mut child_idx = obj_idx;
+        let mut cur_parent = node.and_then(|n| n.parent_idx);
         let mut depth = 0;
         while let Some(pidx) = cur_parent {
             if depth >= 16 || pidx == obj_idx {
@@ -2913,6 +3038,25 @@ impl SceneWallpaper {
             let Some(pnode) = self.hierarchy.get(pidx) else {
                 break;
             };
+            // If this child is bound to a named puppet attachment on `pidx`, compose the
+            // animated attachment transform in `pidx`'s local space before applying `pidx`'s transform.
+            if let Some(att_name) = self
+                .hierarchy
+                .get(child_idx)
+                .and_then(|c| c.attachment.as_deref())
+                && let Some(&(att_pos, att_ang_z)) = attachment_transforms
+                    .iter()
+                    .find(|((owner, name), _)| *owner == pidx && name == att_name)
+                    .map(|(_, v)| v)
+            {
+                let (as_, ac) = att_ang_z.sin_cos();
+                origin = [
+                    att_pos[0] + origin[0] * ac - origin[1] * as_,
+                    att_pos[1] + origin[0] * as_ + origin[1] * ac,
+                    att_pos[2] + origin[2],
+                ];
+                angles_z += att_ang_z;
+            }
             let p_script = self
                 .script_engine
                 .as_ref()
@@ -2920,15 +3064,29 @@ impl SceneWallpaper {
             let p_vis = p_script
                 .map(|s| s.visible)
                 .unwrap_or_else(|| pnode.visible_prop.resolve(true, &self.properties));
-            let p_alpha = p_script
-                .map(|s| s.alpha)
-                .unwrap_or_else(|| pnode.alpha_prop.resolve(1.0, &self.properties));
-            let p_origin = p_script.map(|s| s.origin).unwrap_or(pnode.origin);
-            let p_scale = p_script.map(|s| s.scale).unwrap_or(pnode.scale);
-            let p_ang_z = p_script.map(|s| s.angles[2]).unwrap_or(pnode.angles[2]);
+            let p_origin = if has_anim_str(&pnode.origin_prop) {
+                pnode
+                    .origin_prop
+                    .resolve_vec3_animated(pnode.origin, self.elapsed_secs)
+            } else {
+                p_script.map(|s| s.origin).unwrap_or(pnode.origin)
+            };
+            let p_scale = if has_anim_str(&pnode.scale_prop) {
+                pnode
+                    .scale_prop
+                    .resolve_vec3_animated(pnode.scale, self.elapsed_secs)
+            } else {
+                p_script.map(|s| s.scale).unwrap_or(pnode.scale)
+            };
+            let p_ang_z = if has_anim_str(&pnode.angles_prop) {
+                pnode
+                    .angles_prop
+                    .resolve_vec3_animated(pnode.angles, self.elapsed_secs)[2]
+            } else {
+                p_script.map(|s| s.angles[2]).unwrap_or(pnode.angles[2])
+            };
 
             visible = visible && p_vis;
-            alpha *= p_alpha;
             let (s, c) = p_ang_z.sin_cos();
             let lx = origin[0] * p_scale[0];
             let ly = origin[1] * p_scale[1];
@@ -2943,6 +3101,7 @@ impl SceneWallpaper {
                 scale[2] * p_scale[2],
             ];
             angles_z += p_ang_z;
+            child_idx = pidx;
             cur_parent = pnode.parent_idx;
         }
 
@@ -3256,6 +3415,7 @@ impl WallpaperInstance for SceneWallpaper {
 
         // Pre-upload dynamic puppet vertex buffers & batched particle vertices before encoding passes
         let mut particle_ranges: Vec<(u32, u32)> = vec![(0, 0); self.particles.len()];
+        let mut attachment_transforms: HashMap<(usize, String), ([f32; 3], f32)> = HashMap::new();
         let mut all_particle_verts: Vec<ParticleVertex> = Vec::new();
         {
             let mut scratch_part: Vec<ParticleVertex> = Vec::new();
@@ -3311,9 +3471,12 @@ impl WallpaperInstance for SceneWallpaper {
                         additive: al.additive,
                     })
                     .collect();
-                let positions = puppet
+                let (positions, resolved_atts) = puppet
                     .mesh
-                    .evaluate_skinned_positions(&playbacks, self.elapsed_secs);
+                    .evaluate_skinned_positions_and_attachments(&playbacks, self.elapsed_secs);
+                for att in resolved_atts {
+                    attachment_transforms.insert((layer.obj_idx, att.name), (att.pos, att.angle_z));
+                }
                 let inv_w = 1.0 / layer.size[0].max(1.0);
                 let inv_h = 1.0 / layer.size[1].max(1.0);
                 skinned_verts.clear();
@@ -3408,6 +3571,7 @@ impl WallpaperInstance for SceneWallpaper {
                             default_vis,
                             default_alpha,
                             default_color,
+                            &attachment_transforms,
                         );
                     if !visible || alpha <= 0.001 {
                         continue;
@@ -3517,7 +3681,10 @@ impl WallpaperInstance for SceneWallpaper {
                 DrawItem::ImageLayer(li) => {
                     let layer = &self.layers[li];
                     let default_vis = layer.visible_prop.resolve(true, &self.properties);
-                    let default_alpha = layer.alpha_prop.resolve(1.0, &self.properties);
+                    let default_alpha =
+                        layer
+                            .alpha_prop
+                            .resolve_animated(1.0, &self.properties, self.elapsed_secs);
                     let default_color = layer
                         .color_prop
                         .resolve_color([1.0, 1.0, 1.0], &self.properties);
@@ -3530,6 +3697,7 @@ impl WallpaperInstance for SceneWallpaper {
                             default_vis,
                             default_alpha,
                             default_color,
+                            &attachment_transforms,
                         );
                     if !visible || alpha <= 0.001 {
                         continue;
@@ -3620,6 +3788,106 @@ impl WallpaperInstance for SceneWallpaper {
                     if (layer.is_fullscreen_post || layer.is_compose_copy_bg)
                         && active_effect_indices.is_empty()
                     {
+                        // Still capture background snapshot into any `_rt_imageLayerComposite_<id>_*`
+                        // referenced by downstream layers (e.g. clipping masks).
+                        if !layer.capture_composite_rts.is_empty()
+                            && quad_draw_slot < MAX_QUAD_DRAWS
+                        {
+                            let cap_uv = if layer.is_fullscreen_post {
+                                [0.0, 0.0, 1.0, 1.0]
+                            } else {
+                                let w = layer_w.abs().max(1.0);
+                                let h = layer_h.abs().max(1.0);
+                                [
+                                    (layer_cx - w * 0.5) / ortho_w.max(1.0),
+                                    1.0 - (layer_cy + h * 0.5) / ortho_h.max(1.0),
+                                    w / ortho_w.max(1.0),
+                                    h / ortho_h.max(1.0),
+                                ]
+                            };
+                            let cap_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
+                            quad_draw_slot += 1;
+                            let cap_u = QuadUniforms {
+                                mvp: [
+                                    [2.0, 0.0, 0.0, 0.0],
+                                    [0.0, 2.0, 0.0, 0.0],
+                                    [0.0, 0.0, 1.0, 0.0],
+                                    [0.0, 0.0, 0.0, 1.0],
+                                ],
+                                uv_rect: cap_uv,
+                                color_alpha: [1.0, 1.0, 1.0, 1.0],
+                                tex_format: 0,
+                                _pad: [0; 3],
+                            };
+                            gpu.queue.write_buffer(
+                                &state.quad_uniform_buf,
+                                cap_offset,
+                                bytemuck::bytes_of(&cap_u),
+                            );
+                            let cap_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("vitrail-scene-composite-rt-cap-bg"),
+                                layout: &state.quad_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: &state.quad_uniform_buf,
+                                                offset: 0,
+                                                size: std::num::NonZeroU64::new(
+                                                    std::mem::size_of::<QuadUniforms>() as u64,
+                                                ),
+                                            },
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            &state.scene_fbo.view,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &state.sampler_linear_clamp,
+                                        ),
+                                    },
+                                ],
+                            });
+                            for rt_name in &layer.capture_composite_rts {
+                                if let Some(dst) = state.named_effect_fbos.get(rt_name) {
+                                    let mut rp =
+                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("vitrail-scene-capture-compose-rt"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: &dst.view,
+                                                    depth_slice: None,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Clear(
+                                                            wgpu::Color::TRANSPARENT,
+                                                        ),
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            occlusion_query_set: None,
+                                            timestamp_writes: None,
+                                            multiview_mask: None,
+                                        });
+                                    rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
+                                    rp.set_bind_group(0, &cap_bg, &[cap_offset as u32]);
+                                    rp.set_vertex_buffer(0, state.quad_vb.slice(..));
+                                    rp.set_index_buffer(
+                                        state.quad_ib.slice(..),
+                                        wgpu::IndexFormat::Uint16,
+                                    );
+                                    rp.draw_indexed(0..6, 0, 0..1);
+                                }
+                            }
+                        }
                         continue;
                     }
 
@@ -3756,34 +4024,51 @@ impl WallpaperInstance for SceneWallpaper {
                                 (pong_rt, false)
                             };
 
-                            let resolve_bound_rt = |slot: usize| -> Option<&RenderTargetTex> {
-                                if let Some((_, bname)) =
-                                    pass.bind.iter().find(|(idx, _)| *idx == slot)
-                                {
-                                    if bname.eq_ignore_ascii_case("previous") {
-                                        return Some(prev_rt);
+                            let resolve_bound_rt =
+                                |slot: usize| -> Option<(&RenderTargetTex, bool)> {
+                                    if let Some((_, bname)) =
+                                        pass.bind.iter().find(|(idx, _)| *idx == slot)
+                                    {
+                                        if bname.eq_ignore_ascii_case("previous") {
+                                            return Some((prev_rt, true));
+                                        }
+                                        if bname.eq_ignore_ascii_case("_rt_FullFrameBuffer") {
+                                            return Some((&state.scene_fbo, false));
+                                        }
+                                        // Guard against read+write hazard on the same named FBO
+                                        if pass.target.as_deref() == Some(bname.as_str()) {
+                                            return Some((prev_rt, true));
+                                        }
+                                        if let Some(named) = state.named_effect_fbos.get(bname) {
+                                            return Some((named, false));
+                                        }
+                                        return Some((prev_rt, true));
                                     }
-                                    // Guard against read+write hazard on the same named FBO
-                                    if pass.target.as_deref() == Some(bname.as_str()) {
-                                        return Some(prev_rt);
+                                    if slot == 0 {
+                                        Some((prev_rt, true))
+                                    } else {
+                                        None
                                     }
-                                    if let Some(named) = state.named_effect_fbos.get(bname) {
-                                        return Some(named);
-                                    }
-                                    return Some(prev_rt);
-                                }
-                                if slot == 0 { Some(prev_rt) } else { None }
-                            };
+                                };
 
+                            let (layer_eff_w, layer_eff_h) = if layer.is_fullscreen_post {
+                                (ortho_w.max(1.0), ortho_h.max(1.0))
+                            } else {
+                                (layer_w.abs().max(1.0), layer_h.abs().max(1.0))
+                            };
                             let mut tex_res = [[1.0f32; 4]; 8];
                             for (slot, res) in tex_res.iter_mut().enumerate() {
-                                if let Some(bound_rt) = resolve_bound_rt(slot) {
-                                    *res = [
-                                        bound_rt.width as f32,
-                                        bound_rt.height as f32,
-                                        bound_rt.width as f32,
-                                        bound_rt.height as f32,
-                                    ];
+                                if let Some((bound_rt, is_layer_ping)) = resolve_bound_rt(slot) {
+                                    if is_layer_ping {
+                                        *res = [layer_eff_w, layer_eff_h, layer_eff_w, layer_eff_h];
+                                    } else {
+                                        *res = [
+                                            bound_rt.width as f32,
+                                            bound_rt.height as f32,
+                                            bound_rt.width as f32,
+                                            bound_rt.height as f32,
+                                        ];
+                                    }
                                 } else if let Some(Some(p)) = pass.aux_textures.get(slot)
                                     && let Some(t) = state.textures.get(p)
                                 {
@@ -3820,7 +4105,8 @@ impl WallpaperInstance for SceneWallpaper {
                             }
                             for tb in &pass.program.reflection.textures {
                                 let (tview, tsamp): (&wgpu::TextureView, &wgpu::Sampler) =
-                                    if let Some(bound_rt) = resolve_bound_rt(tb.slot as usize) {
+                                    if let Some((bound_rt, _)) = resolve_bound_rt(tb.slot as usize)
+                                    {
                                         (&bound_rt.view, &state.sampler_linear_clamp)
                                     } else if let Some(aux_path) = pass
                                         .aux_textures
@@ -3919,6 +4205,87 @@ impl WallpaperInstance for SceneWallpaper {
                         };
                         (&base_tex.view, base_uv_rect, samp, base_tex.tex0_format)
                     };
+
+                    if !layer.capture_composite_rts.is_empty() && quad_draw_slot < MAX_QUAD_DRAWS {
+                        let cap_offset = (quad_draw_slot as u64) * QUAD_UBO_STRIDE;
+                        quad_draw_slot += 1;
+                        let cap_u = QuadUniforms {
+                            mvp: [
+                                [2.0, 0.0, 0.0, 0.0],
+                                [0.0, 2.0, 0.0, 0.0],
+                                [0.0, 0.0, 1.0, 0.0],
+                                [0.0, 0.0, 0.0, 1.0],
+                            ],
+                            uv_rect: final_uv_rect,
+                            color_alpha: [color[0], color[1], color[2], alpha],
+                            tex_format: final_tex_format,
+                            _pad: [0; 3],
+                        };
+                        gpu.queue.write_buffer(
+                            &state.quad_uniform_buf,
+                            cap_offset,
+                            bytemuck::bytes_of(&cap_u),
+                        );
+                        let cap_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("vitrail-scene-layer-rt-cap-bg"),
+                            layout: &state.quad_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &state.quad_uniform_buf,
+                                        offset: 0,
+                                        size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                            QuadUniforms,
+                                        >(
+                                        )
+                                            as u64),
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(final_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(final_sampler),
+                                },
+                            ],
+                        });
+                        for rt_name in &layer.capture_composite_rts {
+                            if let Some(dst) = state.named_effect_fbos.get(rt_name) {
+                                let mut rp =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("vitrail-scene-capture-layer-rt"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: &dst.view,
+                                                depth_slice: None,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        occlusion_query_set: None,
+                                        timestamp_writes: None,
+                                        multiview_mask: None,
+                                    });
+                                rp.set_pipeline(&state.quad_pipelines[&BlendKind::Opaque]);
+                                rp.set_bind_group(0, &cap_bg, &[cap_offset as u32]);
+                                rp.set_vertex_buffer(0, state.quad_vb.slice(..));
+                                rp.set_index_buffer(
+                                    state.quad_ib.slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                rp.draw_indexed(0..6, 0, 0..1);
+                            }
+                        }
+                    }
 
                     let mvp = ortho_quad_mvp(
                         ortho_w,

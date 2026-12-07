@@ -1,4 +1,5 @@
 pub mod cache;
+mod naga_fixup;
 pub mod preprocess;
 pub mod rewrite;
 pub mod stdlib;
@@ -46,7 +47,7 @@ fn compile_glsl_stage_to_wgsl(
     stage_name: &'static str,
 ) -> Result<String, ShaderCompileError> {
     let mut frontend = Frontend::default();
-    let module = frontend
+    let mut module = frontend
         .parse(&Options::from(stage), glsl)
         .map_err(|errors| {
             let msg = errors
@@ -75,6 +76,8 @@ fn compile_glsl_stage_to_wgsl(
                 message: msg,
             }
         })?;
+
+    naga_fixup::normalize_hlsl_ir(&mut module);
 
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
@@ -219,5 +222,37 @@ void main() {
                 .iter()
                 .any(|u| u.name == "u_Invert" && u.ty == UniformGlslType::Bool)
         );
+    }
+
+    #[test]
+    fn compiles_hlsl_bool_mul_and_vec_to_float_truncation() {
+        let vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let frag = r#"
+uniform sampler2D g_Texture0;
+uniform vec2 g_PointerPosition;
+uniform float u_Speed;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 albedo = texSample2D(g_Texture0, v_TexCoord);
+    float d = albedo.r;
+    d *= (d < 0.6) * 6.0;
+    d = clamp(0, 0.15, d);
+    float ptr = g_PointerPosition.xy * u_Speed;
+    albedo.rgb /= 2 + 2 + 2.0;
+    gl_FragColor = vec4(vec3(d + ptr) + albedo.rgb, albedo.a);
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile HLSL bool*float and vec2->float shader");
+        assert!(compiled.frag_wgsl.contains("@fragment"));
     }
 }

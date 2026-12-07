@@ -7,8 +7,8 @@ pub mod tex;
 pub mod vfs;
 
 pub use mdl::{
-    MdlAnimMode, MdlAnimPlayback, MdlAnimTrack, MdlAnimation, MdlBone, MdlError, MdlKeyframe,
-    MdlMesh, MdlVertex,
+    EvaluatedAttachment, MdlAnimMode, MdlAnimPlayback, MdlAnimTrack, MdlAnimation, MdlAttachment,
+    MdlBone, MdlError, MdlKeyframe, MdlMesh, MdlVertex,
 };
 pub use particle::{
     ParticleChild, ParticleControlPoint, ParticleDocument, ParticleEmitter, ParticleInitializer,
@@ -18,8 +18,9 @@ pub use pkg::{PkgArchive, PkgEntry, PkgError};
 pub use properties::{ProjectPropertyDef, ProjectPropertyKind, parse_project_properties};
 pub use scene::{
     AnimationLayerDef, EffectDocument, EffectPassRef, LayerEffectOverride, MaterialDocument,
-    MaterialPass, ModelDocument, ParticleInstanceOverride, SceneDocument, SceneObject, SceneValue,
-    extract_shader_constant_script, parse_vec2, parse_vec3, parse_vec4,
+    MaterialPass, ModelDocument, ParticleInstanceOverride, SceneDocument, SceneKeyframe,
+    SceneObject, SceneTimelineAnimation, SceneValue, TimelineMode, extract_shader_constant_script,
+    parse_timeline_animation, parse_vec2, parse_vec3, parse_vec4, resolve_shader_constant_animated,
 };
 pub use tex::{TexError, TexFlags, TexFormat, TexImage, TexMipmap, TexPayload, TexSpriteFrame};
 pub use vfs::SceneVfs;

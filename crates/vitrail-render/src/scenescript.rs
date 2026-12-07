@@ -108,6 +108,7 @@ struct CompiledBinding {
     has_update: bool,
     has_apply_user_props: bool,
     has_cursor_click: bool,
+    has_media_playback_changed: bool,
     disabled: bool,
     last_val: ScriptVal,
 }
@@ -306,6 +307,8 @@ impl SceneScriptEngine {
                 let has_update = ns.get::<_, Function>("update").is_ok();
                 let has_apply_user_props = ns.get::<_, Function>("applyUserProperties").is_ok();
                 let has_cursor_click = ns.get::<_, Function>("cursorClick").is_ok();
+                let has_media_playback_changed =
+                    ns.get::<_, Function>("mediaPlaybackChanged").is_ok();
 
                 if let Ok(reg_fn) = globals.get::<_, Function>("__vitrail_register_module")
                     && let Err(err) = reg_fn.call::<_, ()>((idx as i32, ns))
@@ -322,6 +325,7 @@ impl SceneScriptEngine {
                     has_update,
                     has_apply_user_props,
                     has_cursor_click,
+                    has_media_playback_changed,
                     disabled: false,
                     last_val: spec.initial_value.clone(),
                 })
@@ -442,6 +446,20 @@ impl SceneScriptEngine {
                             .get::<_, Function>("__vitrail_call_apply_user_props")
                         {
                             let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32));
+                        }
+                    });
+                    self.disarm_deadline();
+                }
+                if !self.bindings[idx].disabled && self.bindings[idx].has_media_playback_changed {
+                    let id = self.bindings[idx].id;
+                    let layer_idx = self.bindings[idx].layer_index;
+                    self.arm_deadline();
+                    self.context.with(|ctx| {
+                        if let Ok(call_fn) = ctx
+                            .globals()
+                            .get::<_, Function>("__vitrail_call_media_playback")
+                        {
+                            let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, 0i32));
                         }
                     });
                     self.disarm_deadline();
@@ -749,10 +767,19 @@ fn js_to_script_val(val: &Value<'_>, target: &ScriptTarget) -> Option<ScriptVal>
                     .map(|b| ScriptVal::Float(if b { 1.0 } else { 0.0 }))
             }
         }
-        ScriptTarget::LayerOrigin
-        | ScriptTarget::LayerScale
-        | ScriptTarget::LayerAngles
-        | ScriptTarget::LayerColor => extract_vec3_from_js(val).map(ScriptVal::Vec3),
+        ScriptTarget::LayerScale => {
+            if let Some(n) = val.as_number()
+                && n.is_finite()
+            {
+                let f = n as f32;
+                Some(ScriptVal::Vec3([f, f, f]))
+            } else {
+                extract_vec3_from_js(val).map(ScriptVal::Vec3)
+            }
+        }
+        ScriptTarget::LayerOrigin | ScriptTarget::LayerAngles | ScriptTarget::LayerColor => {
+            extract_vec3_from_js(val).map(ScriptVal::Vec3)
+        }
         ScriptTarget::LayerText => {
             if let Some(s) = val.as_string().and_then(|s| s.to_string().ok()) {
                 Some(ScriptVal::String(s))
@@ -1100,6 +1127,11 @@ globalThis.console = {
 };
 
 globalThis.shared = {};
+globalThis.MediaPlaybackEvent = {
+    PLAYBACK_STOPPED: 0,
+    PLAYBACK_PLAYING: 1,
+    PLAYBACK_PAUSED: 2,
+};
 globalThis.__vitrail_uses_audio = false;
 globalThis.__vitrail_audio_buffers = [];
 globalThis.__vitrail_layers = [];
@@ -1159,6 +1191,10 @@ globalThis.engine = {
     userProperties: {},
     runtime: 0,
     frametime: 1 / 60,
+    get timeOfDay() {
+        const d = new Date();
+        return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
+    },
     canvasSize: new Vec2(1920, 1080),
     isDesktopDevice: () => true,
     isPortrait: () => false,
@@ -1393,6 +1429,14 @@ globalThis.__vitrail_call_cursor_click = function(id, layerIdx, x, y) {
     mod.cursorClick({ worldPosition: new Vec3(x, y, 0) });
 };
 
+globalThis.__vitrail_call_media_playback = function(id, layerIdx, state) {
+    const mod = globalThis.__vitrail_modules[id];
+    if (!mod || typeof mod.mediaPlaybackChanged !== 'function') return;
+    globalThis.thisLayer = globalThis.__vitrail_layers[layerIdx] || null;
+    globalThis.thisObject = globalThis.thisLayer;
+    mod.mediaPlaybackChanged({ state: state });
+};
+
 globalThis.__vitrail_apply_target = function(layerIdx, prop, val) {
     const layer = globalThis.__vitrail_layers[layerIdx];
     if (!layer) return;
@@ -1406,13 +1450,17 @@ globalThis.__vitrail_apply_effect_visible = function(layerIdx, effectIdx, vis) {
 };
 
 globalThis.__vitrail_dump_layers = function() {
+    const finiteOr = (v, fb) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : fb;
+    };
     const out = globalThis.__vitrail_layers.map((l) => ({
         visible: typeof l.visible === 'number' ? l.visible > 0 : !!l.visible,
-        alpha: Number.isFinite(Number(l.alpha)) ? Number(l.alpha) : 1.0,
-        origin: [Number(l.origin.x) || 0, Number(l.origin.y) || 0, Number(l.origin.z) || 0],
-        scale: [Number(l.scale.x) || 1, Number(l.scale.y) || 1, Number(l.scale.z) || 1],
-        angles: [Number(l.angles.x) || 0, Number(l.angles.y) || 0, Number(l.angles.z) || 0],
-        color: [Number(l.color.x) || 1, Number(l.color.y) || 1, Number(l.color.z) || 1],
+        alpha: finiteOr(l.alpha, 1.0),
+        origin: [finiteOr(l.origin.x, 0), finiteOr(l.origin.y, 0), finiteOr(l.origin.z, 0)],
+        scale: [finiteOr(l.scale.x, 1), finiteOr(l.scale.y, 1), finiteOr(l.scale.z, 1)],
+        angles: [finiteOr(l.angles.x, 0), finiteOr(l.angles.y, 0), finiteOr(l.angles.z, 0)],
+        color: [finiteOr(l.color.x, 1), finiteOr(l.color.y, 1), finiteOr(l.color.z, 1)],
         text: typeof l.text === 'string' ? l.text : null,
         effects: l._effects.map((e) => (typeof e.visible === 'number' ? e.visible > 0 : !!e.visible)),
     }));
@@ -1638,5 +1686,83 @@ mod tests {
             &AudioSpectrumFrame::default(),
         );
         assert!(start2.elapsed().as_millis() < 20);
+    }
+
+    #[test]
+    fn dispatches_initial_media_stopped_and_coerces_scalar_scale() {
+        let vis_script = r#"
+            export function mediaPlaybackChanged(event) {
+                thisLayer.visible = event.state !== MediaPlaybackEvent.PLAYBACK_STOPPED;
+            }
+        "#;
+        let scale_script = r#"
+            export function update(value) {
+                return value.x * 1.25;
+            }
+        "#;
+        let specs = vec![
+            ScriptBindingSpec {
+                layer_index: 0,
+                target: ScriptTarget::LayerVisible,
+                source: vis_script.to_string(),
+                script_properties: BTreeMap::new(),
+                initial_value: ScriptVal::Bool(true),
+            },
+            ScriptBindingSpec {
+                layer_index: 1,
+                target: ScriptTarget::LayerScale,
+                source: scale_script.to_string(),
+                script_properties: BTreeMap::new(),
+                initial_value: ScriptVal::Vec3([1.0, 1.0, 1.0]),
+            },
+        ];
+        let mut eng =
+            SceneScriptEngine::new([1920.0, 1080.0], &sample_layers(), &specs, &BTreeMap::new())
+                .expect("init engine");
+        let out = eng.step(
+            0.016,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!(
+            !out.layers[0].visible,
+            "mediaPlaybackChanged(PLAYBACK_STOPPED) should hide media-only layers at startup"
+        );
+        assert!(
+            (out.layers[1].scale[0] - 1.25).abs() < 1e-4
+                && (out.layers[1].scale[1] - 1.25).abs() < 1e-4
+                && (out.layers[1].scale[2] - 1.25).abs() < 1e-4,
+            "scalar scale return should broadcast uniformly to Vec3, got {:?}",
+            out.layers[1].scale
+        );
+    }
+
+    #[test]
+    fn preserves_zero_color_and_scale_channels_during_dump() {
+        let mut layers = sample_layers();
+        layers[0].color = [0.0, 0.0, 0.0];
+        layers[1].color = [1.0, 0.0, 0.0];
+        layers[1].scale = [0.0, 1.0, 1.0];
+        let specs = vec![ScriptBindingSpec {
+            layer_index: 0,
+            target: ScriptTarget::LayerAlpha,
+            source: "export function update(v) { return v; }".to_string(),
+            script_properties: BTreeMap::new(),
+            initial_value: ScriptVal::Float(0.35),
+        }];
+        let mut eng = SceneScriptEngine::new([1920.0, 1080.0], &layers, &specs, &BTreeMap::new())
+            .expect("init engine");
+        let out = eng.step(
+            0.016,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert_eq!(out.layers[0].color, [0.0, 0.0, 0.0]);
+        assert_eq!(out.layers[1].color, [1.0, 0.0, 0.0]);
+        assert_eq!(out.layers[1].scale, [0.0, 1.0, 1.0]);
     }
 }

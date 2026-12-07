@@ -69,6 +69,20 @@ pub struct MdlAnimPlayback {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MdlAttachment {
+    pub name: String,
+    pub bone_idx: usize,
+    pub local_mat: [f32; 16],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedAttachment {
+    pub name: String,
+    pub pos: [f32; 3],
+    pub angle_z: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MdlMesh {
     pub magic: String,
     pub material: String,
@@ -76,6 +90,7 @@ pub struct MdlMesh {
     pub vertices: Vec<MdlVertex>,
     pub indices: Vec<u16>,
     pub bones: Vec<MdlBone>,
+    pub attachments: Vec<MdlAttachment>,
     pub animations: Vec<MdlAnimation>,
 }
 
@@ -104,6 +119,11 @@ impl<'a> Cursor<'a> {
         let slice = &self.data[self.pos..end];
         self.pos = end;
         Ok(slice)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, MdlError> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
     fn read_u32(&mut self) -> Result<u32, MdlError> {
@@ -241,9 +261,36 @@ impl MdlMesh {
             mdls_end = cur.pos;
         }
 
+        // Parse optional MDAT attachment section (between MDLS and MDLA)
+        let mut attachments = Vec::new();
+        let mut mdat_end = mdls_end;
+        if let Some(mdat_pos) = cur.find_magic_from(mdls_end, b"MDAT00") {
+            cur.pos = mdat_pos;
+            let _sec_magic = cur.read_cstr()?;
+            let end_off = cur.read_u32()? as usize;
+            let count = cur.read_u16()? as usize;
+            if count <= cur.remaining() / 67 {
+                attachments.reserve(count);
+                for _ in 0..count {
+                    let bone_idx = cur.read_u16()? as usize;
+                    let name = cur.read_cstr()?;
+                    let mut local_mat = MAT4_IDENTITY;
+                    for slot in &mut local_mat {
+                        *slot = cur.read_f32()?;
+                    }
+                    attachments.push(MdlAttachment {
+                        name,
+                        bone_idx,
+                        local_mat,
+                    });
+                }
+            }
+            mdat_end = cur.pos.max(end_off.min(data.len()));
+        }
+
         // Parse optional MDLA animation section
         let mut animations = Vec::new();
-        if let Some(mdla_pos) = cur.find_magic_from(mdls_end, b"MDLA00") {
+        if let Some(mdla_pos) = cur.find_magic_from(mdat_end, b"MDLA00") {
             cur.pos = mdla_pos;
             let _sec_magic = cur.read_cstr()?;
             let _end_off = cur.read_u32()?;
@@ -330,6 +377,7 @@ impl MdlMesh {
             vertices,
             indices,
             bones,
+            attachments,
             animations,
         })
     }
@@ -341,28 +389,44 @@ impl MdlMesh {
         layers: &[MdlAnimPlayback],
         time_sec: f32,
     ) -> Vec<[f32; 3]> {
-        if self.bones.is_empty() || self.animations.is_empty() {
-            return self.vertices.iter().map(|v| v.pos).collect();
+        self.evaluate_skinned_positions_and_attachments(layers, time_sec)
+            .0
+    }
+
+    /// Evaluates both skinned 3D vertex positions and animated `MDAT` attachment world
+    /// transforms in the puppet's local coordinate space.
+    pub fn evaluate_skinned_positions_and_attachments(
+        &self,
+        layers: &[MdlAnimPlayback],
+        time_sec: f32,
+    ) -> (Vec<[f32; 3]>, Vec<EvaluatedAttachment>) {
+        if self.bones.is_empty() {
+            return (self.vertices.iter().map(|v| v.pos).collect(), Vec::new());
         }
 
         let num_bones = self.bones.len();
         let mut active: Vec<(&MdlAnimation, f32, f32, bool)> = Vec::new();
-        for layer in layers {
-            if layer.blend <= 0.0001 {
-                continue;
+        if !self.animations.is_empty() {
+            for layer in layers {
+                if layer.blend <= 0.0001 {
+                    continue;
+                }
+                if let Some(anim) = self.animations.iter().find(|a| a.id == layer.anim_id) {
+                    active.push((anim, layer.rate, layer.blend, layer.additive));
+                } else if self.animations.len() == 1 {
+                    active.push((&self.animations[0], layer.rate, layer.blend, layer.additive));
+                }
             }
-            if let Some(anim) = self.animations.iter().find(|a| a.id == layer.anim_id) {
-                active.push((anim, layer.rate, layer.blend, layer.additive));
-            } else if self.animations.len() == 1 {
-                active.push((&self.animations[0], layer.rate, layer.blend, layer.additive));
+            if active.is_empty() && layers.is_empty() {
+                active.push((&self.animations[0], 1.0, 1.0, false));
             }
-        }
-        if active.is_empty() && layers.is_empty() {
-            active.push((&self.animations[0], 1.0, 1.0, false));
         }
 
         if active.is_empty() {
-            return self.vertices.iter().map(|v| v.pos).collect();
+            let bind_locals: Vec<[f32; 16]> = self.bones.iter().map(|b| b.bind_local).collect();
+            let world_bind = compute_world_matrices(&self.bones, &bind_locals);
+            let atts = evaluate_attachments(&self.attachments, &world_bind);
+            return (self.vertices.iter().map(|v| v.pos).collect(), atts);
         }
 
         let mut local_mats = Vec::with_capacity(num_bones);
@@ -469,6 +533,7 @@ impl MdlMesh {
         }
 
         let world_anim = compute_world_matrices(&self.bones, &local_mats);
+        let resolved_attachments = evaluate_attachments(&self.attachments, &world_anim);
         let mut skin_mats = Vec::with_capacity(num_bones);
         for i in 0..num_bones {
             skin_mats.push(mat4_mul(&world_anim[i], &self.bones[i].inv_world_bind));
@@ -499,8 +564,30 @@ impl MdlMesh {
                 out.push(v.pos);
             }
         }
-        out
+        (out, resolved_attachments)
     }
+}
+
+fn evaluate_attachments(
+    attachments: &[MdlAttachment],
+    world_bones: &[[f32; 16]],
+) -> Vec<EvaluatedAttachment> {
+    let mut out = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let m = if let Some(bm) = world_bones.get(att.bone_idx) {
+            mat4_mul(bm, &att.local_mat)
+        } else {
+            att.local_mat
+        };
+        let pos = [m[12], m[13], m[14]];
+        let angle_z = m[1].atan2(m[0]);
+        out.push(EvaluatedAttachment {
+            name: att.name.clone(),
+            pos,
+            angle_z,
+        });
+    }
+    out
 }
 
 fn sample_track(
@@ -1133,5 +1220,37 @@ mod tests {
         assert_eq!(m23.vertices.len(), 1);
         assert!((m23.vertices[0].pos[0] - 7.25).abs() < 1e-6);
         assert!((m23.vertices[0].uv[0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_and_evaluates_mdat_bone_attachments() {
+        let mut raw = build_synthetic_two_bone_mdl("loop");
+        let mdla_idx = raw
+            .windows(6)
+            .position(|w| w == b"MDLA00")
+            .expect("MDLA section");
+        let mut mdat = Vec::new();
+        mdat.extend_from_slice(b"MDAT0001\0");
+        let end_off = (mdla_idx + 9 + 4 + 2 + 2 + 5 + 64) as u32;
+        mdat.extend_from_slice(&end_off.to_le_bytes());
+        mdat.extend_from_slice(&1u16.to_le_bytes()); // 1 attachment
+        mdat.extend_from_slice(&1u16.to_le_bytes()); // attached to child bone 1
+        mdat.extend_from_slice(b"head\0");
+        let att_mat = mat4_from_trs([-5.0, 12.0, 0.0], [0.0; 3], [1.0; 3]);
+        for f in att_mat {
+            mdat.extend_from_slice(&f.to_le_bytes());
+        }
+        raw.splice(mdla_idx..mdla_idx, mdat);
+
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse MDL with MDAT");
+        assert_eq!(mdl.attachments.len(), 1);
+        assert_eq!(mdl.attachments[0].name, "head");
+        assert_eq!(mdl.attachments[0].bone_idx, 1);
+
+        // Bind pose: bone 0 at (0,0), bone 1 at (10,0), attachment offset (-5, 12) => (5, 12)
+        let (_, atts0) = mdl.evaluate_skinned_positions_and_attachments(&[], 0.0);
+        assert_eq!(atts0.len(), 1);
+        assert!((atts0[0].pos[0] - 5.0).abs() < 1e-3);
+        assert!((atts0[0].pos[1] - 12.0).abs() < 1e-3);
     }
 }

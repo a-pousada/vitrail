@@ -83,6 +83,14 @@ fn categorize_shader_error(err: &ShaderCompileError) -> String {
         .chars()
         .take(120)
         .collect();
+    if let Some(cause) = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("= "))
+    {
+        return format!("{short} ({})", cause.trim_start_matches("= ").trim());
+    }
     // Strip exact byte spans like `span: 123..130` for better Pareto aggregation.
     if let Some(idx) = short.find("meta: Span") {
         let head = short[..idx].trim();

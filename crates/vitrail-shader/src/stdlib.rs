@@ -191,7 +191,7 @@ vec3 ApplyBlending(int mode, vec3 bg, vec3 fg, float opacity) {
     else if (mode == 6) { res = max(bg, fg); }
     else if (mode == 7) { res = 1.0 - (1.0 - bg) * (1.0 - fg); }
     else if (mode == 8) { res = clamp(bg / max(1.0 - fg, vec3(0.0001)), 0.0, 1.0); }
-    else if (mode == 9) { res = clamp(bg + fg, 0.0, 1.0); }
+    else if (mode == 9 || mode == 31 || mode == 32) { res = clamp(bg + fg, 0.0, 1.0); }
     else if (mode == 11) { res = _vitrail_blend_overlay(bg, fg); }
     else if (mode == 12) { res = _vitrail_blend_softlight(bg, fg); }
     else if (mode == 13) { res = _vitrail_blend_overlay(fg, bg); }
