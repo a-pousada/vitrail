@@ -58,14 +58,25 @@ pub enum Response {
 }
 
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    #[cfg(unix)]
+    let uid = {
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
+        unsafe { libc::geteuid() }
+    };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+
+    socket_path_from_runtime_dir(runtime_dir.as_deref(), uid)
+}
+
+fn socket_path_from_runtime_dir(runtime_dir: Option<&str>, uid: u32) -> PathBuf {
+    if let Some(dir) = runtime_dir
+        && !dir.is_empty()
     {
-        return PathBuf::from(runtime_dir)
-            .join("vitrail")
-            .join("daemon.sock");
+        return PathBuf::from(dir).join("vitrail").join("daemon.sock");
     }
-    PathBuf::from("/tmp/vitrail-daemon.sock")
+    PathBuf::from(format!("/tmp/vitrail-{uid}")).join("daemon.sock")
 }
 
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), IpcError> {
@@ -129,5 +140,21 @@ mod tests {
         let mut cursor = Cursor::new(huge_len.to_le_bytes().to_vec());
         let err = read_frame::<_, Request>(&mut cursor).unwrap_err();
         assert!(matches!(err, IpcError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn socket_path_uses_uid_scoped_fallback_without_xdg_runtime_dir() {
+        assert_eq!(
+            socket_path_from_runtime_dir(Some("/run/user/1000"), 1000),
+            PathBuf::from("/run/user/1000/vitrail/daemon.sock")
+        );
+        assert_eq!(
+            socket_path_from_runtime_dir(None, 1000),
+            PathBuf::from("/tmp/vitrail-1000/daemon.sock")
+        );
+        assert_eq!(
+            socket_path_from_runtime_dir(Some(""), 1000),
+            PathBuf::from("/tmp/vitrail-1000/daemon.sock")
+        );
     }
 }
