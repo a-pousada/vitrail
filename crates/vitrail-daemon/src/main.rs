@@ -1061,6 +1061,10 @@ impl DaemonState {
     }
 
     fn handle_ipc_connection(&mut self, mut stream: UnixStream) {
+        if !verify_peer_same_uid(&stream) {
+            warn!("rejecting IPC connection from unauthorized peer UID");
+            return;
+        }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
@@ -1074,6 +1078,16 @@ impl DaemonState {
 
         match request {
             Request::SubscribeEvents => {
+                self.subscribers.retain(|s| s.peer_addr().is_ok());
+                if self.subscribers.len() >= MAX_IPC_SUBSCRIBERS {
+                    let _ = write_frame(
+                        &mut stream,
+                        &Response::Error {
+                            message: "too many active IPC subscribers".to_string(),
+                        },
+                    );
+                    return;
+                }
                 let initial = Response::Event(DaemonEvent::StatusUpdated(self.build_status()));
                 if write_frame(&mut stream, &initial).is_ok() {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
@@ -1256,11 +1270,46 @@ impl DaemonState {
     }
 }
 
+const MAX_IPC_SUBSCRIBERS: usize = 32;
+const MAX_IPC_ACCEPTS_PER_TICK: usize = 64;
+
+#[cfg(target_os = "linux")]
+fn verify_peer_same_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is a valid open Unix socket FD, `cred` is properly aligned and sized,
+    // and `len` is initialized to `size_of::<libc::ucred>()`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    rc == 0 && (len as usize) == std::mem::size_of::<libc::ucred>() && cred.uid == euid
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_peer_same_uid(_stream: &UnixStream) -> bool {
+    true
+}
+
 fn bind_ipc_socket(socket_path: &Path) -> Result<UnixListener> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating IPC directory {}", parent.display()))?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", parent.display()))?;
     }
 
     if socket_path.exists() {
@@ -1278,6 +1327,8 @@ fn bind_ipc_socket(socket_path: &Path) -> Result<UnixListener> {
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding IPC socket {}", socket_path.display()))?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting 0600 permissions on {}", socket_path.display()))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
@@ -1390,7 +1441,7 @@ fn main() -> Result<()> {
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
             |_, listener, state: &mut DaemonState| {
-                loop {
+                for _ in 0..MAX_IPC_ACCEPTS_PER_TICK {
                     match listener.accept() {
                         Ok((stream, _)) => state.handle_ipc_connection(stream),
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1485,4 +1536,31 @@ fn main() -> Result<()> {
 
     state.shutdown_cleanly();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_peer_same_uid_accepts_same_process_pair() {
+        let (a, _b) = UnixStream::pair().expect("unix stream pair");
+        assert!(verify_peer_same_uid(&a));
+    }
+
+    #[test]
+    fn bind_ipc_socket_sets_restrictive_permissions() {
+        let tmp_dir = std::env::temp_dir().join(format!("vitrail_ipc_perm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let sock_path = tmp_dir.join("daemon.sock");
+
+        let listener = bind_ipc_socket(&sock_path).expect("bind ipc socket");
+        let dir_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+        let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(sock_mode, 0o600);
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

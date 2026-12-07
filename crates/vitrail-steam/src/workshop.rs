@@ -864,16 +864,50 @@ where
     Ok((files_written, bytes_done))
 }
 
+const MAX_ZIP_ENTRIES: usize = 8_192;
+const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 fn extract_zip_confined(zip_path: &Path, target_dir: &Path) -> Result<u64> {
+    extract_zip_confined_with_limits(
+        zip_path,
+        target_dir,
+        MAX_ZIP_ENTRIES,
+        MAX_ZIP_ENTRY_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+    )
+}
+
+fn extract_zip_confined_with_limits(
+    zip_path: &Path,
+    target_dir: &Path,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<u64> {
+    use std::io::Read as _;
+
     let reader = std::fs::File::open(zip_path)
         .with_context(|| format!("opening ZIP archive {}", zip_path.display()))?;
     let mut archive =
         zip::ZipArchive::new(reader).context("reading legacy Workshop ZIP archive")?;
+    if archive.len() > max_entries {
+        anyhow::bail!(
+            "Workshop ZIP entry count {} exceeds safety limit {max_entries}",
+            archive.len()
+        );
+    }
+
     let mut written = 0u64;
+    let mut total_bytes = 0u64;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("reading ZIP entry")?;
         let raw_name = entry.name().to_string();
+        if entry.is_symlink() {
+            warn!(entry = %raw_name, "rejecting symlink entry inside Workshop ZIP");
+            continue;
+        }
         if entry.is_dir() {
             if let Some(dir_path) = resolve_confined_path(target_dir, &raw_name) {
                 std::fs::create_dir_all(dir_path)?;
@@ -888,9 +922,23 @@ fn extract_zip_confined(zip_path: &Path, target_dir: &Path) -> Result<u64> {
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+
+        let remaining_total = max_total_bytes.saturating_sub(total_bytes);
+        let max_for_entry = max_entry_bytes.min(remaining_total);
         let mut out = std::fs::File::create(&dest_path)
             .with_context(|| format!("extracting {}", dest_path.display()))?;
-        std::io::copy(&mut entry, &mut out)?;
+        let copied = {
+            let mut limited = (&mut entry).take(max_for_entry.saturating_add(1));
+            std::io::copy(&mut limited, &mut out)?
+        };
+        if copied > max_for_entry {
+            drop(out);
+            let _ = std::fs::remove_file(&dest_path);
+            anyhow::bail!(
+                "Workshop ZIP entry '{raw_name}' exceeded extraction size limit ({max_for_entry} bytes)"
+            );
+        }
+        total_bytes = total_bytes.saturating_add(copied);
         written += 1;
     }
 
@@ -1366,6 +1414,76 @@ mod tests {
         assert_eq!(parsed_m.entry_path, mp4_dir.join("anime_loop.mp4"));
 
         server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn extract_zip_confined_rejects_zip_bomb_over_limit() {
+        use std::io::Write as _;
+
+        let tmp_base =
+            std::env::temp_dir().join(format!("vitrail_zip_bomb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let zip_path = tmp_base.join("bomb.zip");
+        let out_dir = tmp_base.join("out");
+
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("payload.bin", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&vec![0x41u8; 4096]).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let err = extract_zip_confined_with_limits(&zip_path, &out_dir, 64, 1024, 2048)
+            .expect_err("oversized zip entry should be rejected");
+        assert!(err.to_string().contains("exceeded extraction size limit"));
+        assert!(!out_dir.join("payload.bin").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn extract_zip_confined_skips_symlinks_and_path_traversal() {
+        use std::io::Write as _;
+
+        let tmp_base =
+            std::env::temp_dir().join(format!("vitrail_zip_symlink_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        let zip_path = tmp_base.join("mixed.zip");
+        let out_dir = tmp_base.join("out");
+
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("../evil.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"escape").unwrap();
+            writer
+                .add_symlink(
+                    "link.txt",
+                    "/etc/passwd",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer
+                .start_file("scene.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(br#"{"ok":true}"#).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let extracted = extract_zip_confined(&zip_path, &out_dir).expect("safe entries extract");
+        assert_eq!(extracted, 1);
+        assert!(out_dir.join("scene.json").is_file());
+        assert!(!out_dir.join("link.txt").exists());
+        assert!(!tmp_base.join("evil.txt").exists());
+
         let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }

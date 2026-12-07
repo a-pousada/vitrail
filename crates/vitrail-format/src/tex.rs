@@ -2,6 +2,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const MAX_TEX_MIP_BYTES: usize = 384 * 1024 * 1024;
+pub const MAX_TEX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_TEX_IMAGES: usize = 64;
 pub const MAX_TEX_MIPMAPS: usize = 32;
 
@@ -15,6 +16,8 @@ pub enum TexError {
     UnsupportedFormat(u32),
     #[error("LZ4 decompressed size {0} exceeds safety cap {MAX_TEX_MIP_BYTES}")]
     DecompressedTooLarge(usize),
+    #[error("cumulative TEX payload size {0} exceeds safety cap {MAX_TEX_TOTAL_BYTES}")]
+    TotalPayloadTooLarge(usize),
     #[error("LZ4 decompression failed: {0}")]
     Lz4(String),
     #[error("TEX contained no usable image payload")]
@@ -230,9 +233,10 @@ impl TexImage {
         };
 
         let mut first_image_mips: Vec<TexMipmap> = Vec::new();
+        let mut total_payload_bytes: usize = 0;
         for img_idx in 0..image_count {
             let mip_count = (r.read_u32()? as usize).min(MAX_TEX_MIPMAPS);
-            let mut mips = Vec::with_capacity(mip_count);
+            let mut mips = Vec::with_capacity(mip_count.min(r.remaining() / 12));
             for _ in 0..mip_count {
                 let width = r.read_u32()?.max(1);
                 let height = r.read_u32()?.max(1);
@@ -247,10 +251,19 @@ impl TexImage {
                 };
 
                 let raw = r.read_slice(raw_size)?;
+                let declared_bytes = if is_lz4 { decompressed_size } else { raw_size };
+                if is_lz4 && decompressed_size > MAX_TEX_MIP_BYTES {
+                    return Err(TexError::DecompressedTooLarge(decompressed_size));
+                }
+                let next_total = total_payload_bytes
+                    .checked_add(declared_bytes)
+                    .ok_or(TexError::TotalPayloadTooLarge(usize::MAX))?;
+                if next_total > MAX_TEX_TOTAL_BYTES {
+                    return Err(TexError::TotalPayloadTooLarge(next_total));
+                }
+                total_payload_bytes = next_total;
+
                 let data = if is_lz4 {
-                    if decompressed_size > MAX_TEX_MIP_BYTES {
-                        return Err(TexError::DecompressedTooLarge(decompressed_size));
-                    }
                     lz4_flex::block::decompress(raw, decompressed_size)
                         .map_err(|e| TexError::Lz4(e.to_string()))?
                 } else {
@@ -566,6 +579,41 @@ mod tests {
         assert!(matches!(
             TexImage::from_bytes(b"BADM0001\0TEXI0001\0"),
             Err(TexError::InvalidMagic(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_cumulative_lz4_bomb_across_mipmaps() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"TEXV0005\0");
+        out.extend_from_slice(b"TEXI0001\0");
+        out.extend_from_slice(&0u32.to_le_bytes()); // Rgba8888
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"TEXB0002\0");
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 image
+        out.extend_from_slice(&2u32.to_le_bytes()); // 2 mips
+
+        let valid_payload = [0u8; 64];
+        let comp = lz4_flex::block::compress(&valid_payload);
+        // Each mip claims 300 MiB (below MAX_TEX_MIP_BYTES = 384 MiB), sum = 600 MiB (> 512 MiB).
+        let per_mip_claimed = 300u32 * 1024 * 1024;
+        for _ in 0..2 {
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // is_lz4
+            out.extend_from_slice(&per_mip_claimed.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp);
+        }
+
+        assert!(matches!(
+            TexImage::from_bytes(&out),
+            Err(TexError::TotalPayloadTooLarge(_))
         ));
     }
 }

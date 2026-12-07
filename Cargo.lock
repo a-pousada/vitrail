@@ -8789,6 +8789,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "clap",
+ "libc",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -8847,6 +8848,7 @@ name = "vitrail-proto"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
