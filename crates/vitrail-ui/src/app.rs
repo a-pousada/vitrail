@@ -1,4 +1,6 @@
 use crate::components::inspector::render_inspector;
+use crate::components::primitives::{self, ButtonSize, ButtonVariant, NoticeTone, VitrailButton};
+use crate::components::shortcuts_modal::render_shortcuts_modal;
 use crate::components::sidebar::render_sidebar;
 use crate::components::topbar::render_gallery_topbar;
 use crate::components::wallpaper_card::{CardRenderProps, render_wallpaper_card};
@@ -16,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 use vitrail_catalog::{Catalog, CatalogEntry, CatalogFilter, CatalogSort, SyncSummary};
 use vitrail_format::properties::{
@@ -63,6 +66,7 @@ pub struct VitrailApp {
     pub(crate) catalog_sort: CatalogSort,
     pub(crate) blur_nsfw: bool,
     pub(crate) inspector_open: bool,
+    pub(crate) shortcuts_modal_open: bool,
     pub(crate) last_grid_columns: usize,
 
     // Local Steam Library + 3-Tier Preview state (VRAM-bounded)
@@ -293,6 +297,7 @@ impl VitrailApp {
             catalog_sort: CatalogSort::NewestFirst,
             blur_nsfw: true,
             inspector_open: true,
+            shortcuts_modal_open: false,
             last_grid_columns: 3,
             all_catalog_entries: Vec::new(),
             catalog_entries: Vec::new(),
@@ -1407,6 +1412,11 @@ impl VitrailApp {
         let mods = event.keystroke.modifiers;
 
         if key == "escape" {
+            if self.shortcuts_modal_open {
+                self.shortcuts_modal_open = false;
+                cx.notify();
+                return;
+            }
             if self.is_any_text_input_focused(window, cx) {
                 self.root_focus.focus(window, cx);
                 return;
@@ -1425,7 +1435,37 @@ impl VitrailApp {
             return;
         }
 
+        if key == "?" || (key == "/" && mods.shift) {
+            self.shortcuts_modal_open = !self.shortcuts_modal_open;
+            cx.notify();
+            return;
+        }
+
         match key {
+            "1" => self.switch_tab(ActiveTab::Library, window, cx),
+            "2" => self.switch_tab(ActiveTab::Favorites, window, cx),
+            "3" => self.switch_tab(ActiveTab::Workshop, window, cx),
+            "4" => self.switch_tab(ActiveTab::Rules, window, cx),
+            "i" => {
+                self.inspector_open = !self.inspector_open;
+                cx.notify();
+            }
+            "f" => {
+                if let Some(entry_id) = self.inspected_entry().map(|e| e.id.clone()) {
+                    self.toggle_favorite(entry_id, cx);
+                }
+            }
+            "p" => {
+                if let Some(status) = &self.status {
+                    let paused = status.global_paused_override.unwrap_or(false);
+                    send_command_async(
+                        self.socket_path.clone(),
+                        Request::SetGlobalOverride {
+                            paused: if paused { None } else { Some(true) },
+                        },
+                    );
+                }
+            }
             "/" => match self.active_tab {
                 ActiveTab::Library | ActiveTab::Favorites => {
                     self.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -1534,46 +1574,27 @@ impl VitrailApp {
         let scanning = self.scanning_catalog;
 
         let grid: AnyElement = if row_count == 0 {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(theme::lucide(
-                    if is_favorites_tab {
-                        LucideIcon::Heart
-                    } else {
-                        LucideIcon::LayoutGrid
-                    },
-                    26.0,
-                    theme::text_muted(),
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme::text_secondary())
-                        .child(if scanning {
-                            "Scanning local Steam Workshop library..."
-                        } else if is_favorites_tab {
-                            "No favorite wallpapers yet"
-                        } else {
-                            "No wallpapers match your filter"
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(if is_favorites_tab {
-                            "Click the heart on any wallpaper card to pin it here."
-                        } else {
-                            "Try clearing the search query or switch filters above."
-                        }),
-                )
-                .into_any_element()
+            primitives::empty_state(
+                if is_favorites_tab {
+                    LucideIcon::Heart
+                } else {
+                    LucideIcon::LayoutGrid
+                },
+                if scanning {
+                    "Scanning local Steam Workshop library..."
+                } else if is_favorites_tab {
+                    "No favorite wallpapers yet"
+                } else {
+                    "No wallpapers match your filter"
+                },
+                if is_favorites_tab {
+                    "Click the heart on any wallpaper card to pin it here."
+                } else {
+                    "Try clearing the search query or switch filters above."
+                },
+                Vec::new(),
+            )
+            .into_any_element()
         } else {
             uniform_list(
                 "vitrail-library-grid",
@@ -1610,6 +1631,7 @@ impl VitrailApp {
                                     .as_ref()
                                     .map(|p| *p == entry.entry_path || *p == entry.root_dir)
                                     .unwrap_or(false);
+                                let is_previewing = app.is_entry_in_live_preview(entry);
                                 let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
                                 let is_hovered = hovered_id.as_deref() == Some(entry.id.as_str());
                                 let hover_gif = active_hover_gif
@@ -1623,6 +1645,7 @@ impl VitrailApp {
                                         card_height: card_h,
                                         is_selected,
                                         is_active_on_target,
+                                        is_previewing,
                                         is_hovered,
                                         show_type_badge_always: show_type_always,
                                         blur_nsfw,
@@ -1648,38 +1671,66 @@ impl VitrailApp {
             .into_any_element()
         };
 
+        let preview_banner = self.live_preview.as_ref().map(|lp| {
+            let preview_entry = self
+                .all_catalog_entries
+                .iter()
+                .find(|e| e.id == lp.entry_id)
+                .cloned();
+            let title = lp.title.clone();
+            let mut actions = Vec::new();
+            if let Some(entry) = preview_entry {
+                actions.push(
+                    VitrailButton::new("lib-preview-apply", "Apply")
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_catalog_item(&entry, false, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            actions.push(
+                VitrailButton::new("lib-preview-revert", "Revert")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.revert_live_preview(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            (format!("Live previewing \"{title}\" (Esc to revert)"), actions)
+        });
+
+        let app_for_dismiss = cx.entity().clone();
         div()
             .v_flex()
             .flex_1()
             .min_h_0()
             .gap_4()
             .child(topbar)
+            .when_some(preview_banner, |d, (msg, actions)| {
+                d.child(primitives::notice_banner(
+                    NoticeTone::Preview,
+                    msg,
+                    actions,
+                    None,
+                    None,
+                ))
+            })
             .when_some(self.info_notice.clone(), |d, notice| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(theme::RADIUS_MD))
-                        .bg(theme::bg_elevated())
-                        .border_1()
-                        .border_color(theme::border_medium())
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(notice)
-                        .child(
-                            div()
-                                .id("dismiss-notice")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.info_notice = None;
-                                    cx.notify();
-                                }))
-                                .child(theme::lucide(LucideIcon::X, 13.0, theme::text_muted())),
-                        ),
-                )
+                d.child(primitives::notice_banner(
+                    NoticeTone::Info,
+                    notice,
+                    Vec::new(),
+                    Some("dismiss-notice"),
+                    Some(Rc::new(move |_, _, cx| {
+                        app_for_dismiss.update(cx, |this, cx| {
+                            this.info_notice = None;
+                            cx.notify();
+                        });
+                    })),
+                ))
             })
             .child(grid)
     }
@@ -1709,6 +1760,7 @@ impl Render for VitrailApp {
 
         div()
             .id("vitrail-root")
+            .relative()
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
@@ -1730,5 +1782,8 @@ impl Render for VitrailApp {
                     .child(center_body),
             )
             .when_some(inspector, |d, insp| d.child(insp))
+            .when(self.shortcuts_modal_open, |d| {
+                d.child(render_shortcuts_modal(self, cx))
+            })
     }
 }

@@ -9,21 +9,21 @@
 <br />
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-f97316?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
-[![wgpu 30](https://img.shields.io/badge/GPU-wgpu%2030%20%C2%B7%20Vulkan-38bdf8?style=flat-square&logo=vulkan&logoColor=white)](crates/vitrail-render)
-[![Wayland + X11](https://img.shields.io/badge/Display-Wayland%20Layer--Shell%20%2B%20X11-818cf8?style=flat-square&logo=wayland&logoColor=white)](crates/vitrail-platform)
-[![Nix Flake](https://img.shields.io/badge/Nix-Flake%20%2B%20Home%20Manager-7c3aed?style=flat-square&logo=nixos&logoColor=white)](flake.nix)
+[![wgpu 30](https://img.shields.io/badge/GPU-wgpu%2030%20%C2%B7%20Vulkan-6e9bff?style=flat-square&logo=vulkan&logoColor=white)](crates/vitrail-render)
+[![Wayland + X11](https://img.shields.io/badge/Display-Wayland%20Layer--Shell%20%2B%20X11-f2c45a?style=flat-square&logo=wayland&logoColor=090a0e)](crates/vitrail-platform)
+[![Nix Flake](https://img.shields.io/badge/Nix-Flake%20%2B%20Home%20Manager-a887e6?style=flat-square&logo=nixos&logoColor=white)](flake.nix)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0--or--later-34d399?style=flat-square)](LICENSE)
 
 **A clean-room, GPU-native live wallpaper engine for Wayland and Linux written in Rust.**  
 *Render 2D Wallpaper Engine scenes, hardware-accelerated videos, interactive web wallpapers, and procedural shaders across multi-monitor setups — with zero idle GPU waste.*
 
-[Features](#-features) · [Architecture](#-architecture) · [Installation](#-installation) · [Quick Start](#-quick-start) · [Compositors](#-compositor--backend-support) · [Brand](#-visual-identity)
+[Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Quick Start](#quick-start) · [Compositors](#compositor--backend-support) · [Design & Brand](#visual-identity)
 
 </div>
 
 ---
 
-## ✨ Features
+## Features
 
 | Category | Capabilities |
 | :--- | :--- |
@@ -32,11 +32,11 @@
 | **Isolated Web Wallpapers** | On-demand `vitrail-web-helper` (WebKitGTK) subprocess that spawns **only** when a web wallpaper is assigned — zero WebKit RAM/VRAM overhead when running Scene, Video, or Procedural wallpapers. |
 | **Native Steam Workshop** | Local Steam `libraryfolders.vdf` discovery, SQLite WAL catalog with 3-tier thumbnail cache, and built-in `steamroom` QR / credentials / Steam Guard auth with keyring (`oo7`) and Workshop `431960` browsing & downloading. |
 | **Zero-Idle Power Policy** | Independent per-monitor VSync (`60Hz` + `180Hz` mixed refresh rates), automatic pause on fullscreen/maximized windows, occupied-workspace FPS throttling, `systemd-logind` lock & suspend GPU drain/resume, and shared multi-monitor GPU texture caching to prevent VRAM OOM. |
-| **GPUI Desktop App (`vitrail`)** | Three-zone obsidian dark-glass desktop UI built with `gpui-kit` — proportional monitor mini-map, virtualized 16:9 gallery, live property Inspector (sliders, color pickers, combos, fit modes), Workshop browser, and real-time daemon diagnostics. Closing the UI leaves `vitraild` running while freeing 100% of UI memory. |
+| **GPUI Desktop App (`vitrail`)** | Three-zone obsidian dark-glass desktop UI built with `gpui-kit` and Lucide vector iconography — proportional monitor mini-map, virtualized 16:9 gallery, live property Inspector, Workshop browser, keyboard shortcuts (`?`), and real-time daemon diagnostics. Closing the UI leaves `vitraild` running while freeing 100% of UI memory. |
 
 ---
 
-## 🏗 Architecture
+## Architecture
 
 Vitrail strictly separates the lightweight background renderer (`vitraild`), the interactive GPUI manager (`vitrail`), the scriptable CLI (`vitrailctl`), and the on-demand WebKit helper (`vitrail-web-helper`):
 
@@ -69,7 +69,7 @@ flowchart LR
 
 ---
 
-## 📦 Installation
+## Installation
 
 ### Nix Flake (Recommended)
 
@@ -126,7 +126,7 @@ cargo test --workspace
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 Start the background daemon and launch the desktop UI:
 
@@ -167,7 +167,7 @@ vitrailctl compat-scan --dir /path/to/workshop/content/431960 --json
 
 ---
 
-## 🖥 Compositor & Backend Support
+## Compositor & Backend Support
 
 | Environment | Surface Protocol | Smart Pause / Workspace Tracking | Cursor Parallax |
 | :--- | :--- | :--- | :--- |
@@ -179,7 +179,7 @@ vitrailctl compat-scan --dir /path/to/workshop/content/431960 --json
 
 ---
 
-## 🎨 Visual Identity
+## Visual Identity
 
 <p align="center">
   <img src="assets/brand/vitrail-icon.svg" alt="Vitrail App Icon" width="96" />
@@ -189,11 +189,15 @@ vitrailctl compat-scan --dir /path/to/workshop/content/431960 --json
   <img src="assets/brand/vitrail-mono.svg" alt="Vitrail Monochrome Mark" width="96" />
 </p>
 
-Vitrail's visual identity is built around the **Stained-Glass Prism V** — four `60°` faceted glass shards refracting Cyan (`#38BDF8`) → Indigo (`#6366F1`) → Violet (`#7C3AED`) → Rose (`#F472B6`) over obsidian surfaces (`#0A0B0E` / `#0F1116`). See [`docs/BRAND.md`](docs/BRAND.md) for the complete brand specification, palette tokens, clear-space rules, and downloadable SVG assets.
+Vitrail's visual identity is built around the **Cathedral Glass Prism V** — four `60°` faceted glass shards refracting Cobalt (`#6E9BFF`) · Gold (`#F2C45A`) · Ruby (`#F06A7E`) · Amethyst (`#A887E6`) over obsidian surfaces (`#090A0E` / `#0E1016`).
+
+- [`docs/BRAND.md`](docs/BRAND.md) — Brand specification, logo anatomy, clear-space rules, and SVG assets.
+- [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) — Complete UI Design System, color tokens, Lucide icon map, and primitive catalog.
+- [`AGENTS.md`](AGENTS.md) — Engineering and Design System rules for AI agents and contributors.
 
 ---
 
-## ⚖️ License & Clean-Room Notice
+## License & Clean-Room Notice
 
 Vitrail is free software licensed under the **GNU Affero General Public License v3.0 or later ([`LICENSE`](LICENSE))**.
 

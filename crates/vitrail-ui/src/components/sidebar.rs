@@ -1,6 +1,7 @@
 use crate::app::{ActiveTab, VitrailApp};
 use crate::components::PopoverTrigger;
 use crate::components::diagnostics_popover::render_diagnostics_content;
+use crate::components::primitives::{self, IconButton};
 use crate::ipc_client::send_command_async;
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -8,7 +9,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use vitrail_proto::{OutputStatus, OutputTarget, Request, WallpaperSpec};
+use vitrail_proto::{OutputPowerPolicy, OutputStatus, OutputTarget, Request, WallpaperSpec};
 
 /// Renders Zone A — Left Sidebar (`220px`, `bg_rail`, subtle right border):
 /// Brand header, vertical navigation (`Library`, `Favorites`, `Workshop`, `Rules`),
@@ -63,6 +64,7 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
             col.child(
                 div()
                     .id(SharedString::from(format!("nav-{label}")))
+                    .relative()
                     .h_flex()
                     .items_center()
                     .justify_between()
@@ -74,6 +76,16 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
                         d.bg(theme::bg_elevated())
                             .border_1()
                             .border_color(theme::border_subtle())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(7.0))
+                                    .bottom(px(7.0))
+                                    .w(px(2.5))
+                                    .rounded_full()
+                                    .bg(theme::accent_cobalt()),
+                            )
                     })
                     .when(!active, |d| d.hover(|s| s.bg(theme::bg_hover())))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -86,16 +98,16 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
                             .gap_2p5()
                             .child(theme::lucide(
                                 icon,
-                                15.0,
+                                theme::ICON_MD,
                                 if active {
-                                    theme::text_primary()
+                                    theme::accent_cobalt()
                                 } else {
                                     theme::text_secondary()
                                 },
                             ))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(theme::FONT_BODY))
                                     .when(active, |d| d.font_medium())
                                     .text_color(if active {
                                         theme::text_primary()
@@ -108,7 +120,7 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
                     .when_some(badge_count, |d, cnt| {
                         d.child(
                             div()
-                                .text_xs()
+                                .text_size(px(theme::FONT_CAPTION))
                                 .text_color(theme::text_muted())
                                 .child(cnt.to_string()),
                         )
@@ -161,42 +173,46 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
         .content(move |_state, _window, cx| render_diagnostics_content(app_entity.clone(), cx));
 
     let sock_for_pause = app.socket_path.clone();
-    let pause_button = div()
-        .id("sidebar-pause-toggle")
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded_full()
-        .bg(theme::bg_elevated())
-        .border_1()
-        .border_color(theme::border_subtle())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::bg_hover()))
-        .on_click(move |_, _, _| {
-            if connected {
-                send_command_async(
-                    sock_for_pause.clone(),
-                    Request::SetGlobalOverride {
-                        paused: if globally_paused { None } else { Some(true) },
-                    },
-                );
-            }
-        })
-        .child(theme::lucide(
-            if globally_paused {
-                LucideIcon::Play
-            } else {
-                LucideIcon::Pause
+    let pause_button = IconButton::new(
+        "sidebar-pause-toggle",
+        if globally_paused {
+            LucideIcon::Play
+        } else {
+            LucideIcon::Pause
+        },
+        if !connected {
+            "Daemon disconnected"
+        } else if globally_paused {
+            "Resume all wallpapers (P)"
+        } else {
+            "Pause all wallpapers (P)"
+        },
+    )
+    .size(28.0, theme::ICON_SM)
+    .rounded_full()
+    .active(globally_paused)
+    .disabled(!connected)
+    .on_click(move |_, _, _| {
+        send_command_async(
+            sock_for_pause.clone(),
+            Request::SetGlobalOverride {
+                paused: if globally_paused { None } else { Some(true) },
             },
-            13.0,
-            if globally_paused {
-                theme::status_ok()
-            } else {
-                theme::text_secondary()
-            },
-        ));
+        );
+    });
+
+    let shortcuts_button = IconButton::new(
+        "sidebar-shortcuts-btn",
+        LucideIcon::Keyboard,
+        "Keyboard shortcuts (?)",
+    )
+    .size(28.0, theme::ICON_SM)
+    .rounded_full()
+    .active(app.shortcuts_modal_open)
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.shortcuts_modal_open = !this.shortcuts_modal_open;
+        cx.notify();
+    }));
 
     let footer = div()
         .h_flex()
@@ -207,7 +223,14 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
         .border_t_1()
         .border_color(theme::border_subtle())
         .child(diagnostics_popover)
-        .child(pause_button);
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(shortcuts_button)
+                .child(pause_button),
+        );
 
     div()
         .v_flex()
@@ -235,43 +258,37 @@ fn render_monitors_minimap(
         .map(|s| s.outputs.clone())
         .unwrap_or_default();
 
-    let header = div()
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .px_1()
-        .child(
-            div()
-                .text_size(px(10.0))
-                .font_semibold()
-                .text_color(theme::text_muted())
-                .child("MONITORS"),
-        )
-        .child(
-            div()
-                .id("monitors-all-toggle")
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .text_size(px(11.0))
-                .font_medium()
-                .cursor_pointer()
-                .when(all_selected, |d| {
-                    d.bg(theme::cta_primary_bg())
-                        .text_color(theme::cta_primary_text())
-                })
-                .when(!all_selected, |d| {
-                    d.bg(theme::bg_elevated())
-                        .text_color(theme::text_secondary())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .hover(|s| s.bg(theme::bg_hover()))
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select_target(OutputTarget::All, window, cx);
-                }))
-                .child("All"),
-        );
+    let all_toggle = div()
+        .id("monitors-all-toggle")
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .text_size(px(theme::FONT_CAPTION))
+        .font_medium()
+        .cursor_pointer()
+        .when(all_selected, |d| {
+            d.bg(theme::cta_primary_bg())
+                .text_color(theme::cta_primary_text())
+        })
+        .when(!all_selected, |d| {
+            d.bg(theme::bg_elevated())
+                .text_color(theme::text_secondary())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .hover(|s| s.bg(theme::bg_hover()))
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.select_target(OutputTarget::All, window, cx);
+        }))
+        .child("All")
+        .into_any_element();
+
+    let header = primitives::section_header(
+        "MONITORS",
+        Some(LucideIcon::Monitor),
+        None,
+        Some(all_toggle),
+    );
 
     let silhouettes: AnyElement = if outputs.is_empty() {
         div()
@@ -313,10 +330,25 @@ fn render_monitors_minimap(
         for (out, aspect) in outputs.iter().zip(raw_aspects) {
             let w_px = (usable_w * (aspect / aspect_sum)).clamp(42.0, usable_w);
             let h_px = (w_px / aspect).clamp(32.0, max_h);
-            let selected = all_selected
-                || matches!(&app.selected_target, OutputTarget::Output(n) if n == &out.name);
+            let selected_single =
+                matches!(&app.selected_target, OutputTarget::Output(n) if n == &out.name);
+            let selected = all_selected || selected_single;
             let out_name = out.name.clone();
             let thumb_path = app.resolve_wallpaper_thumb(&out.assignment.wallpaper);
+            let active_title = app.resolve_wallpaper_title(&out.assignment.wallpaper);
+            let policy_dot_color = match out.policy {
+                OutputPowerPolicy::Active => theme::status_ok(),
+                OutputPowerPolicy::Throttled { .. } | OutputPowerPolicy::Suspended => {
+                    theme::status_warn()
+                }
+                OutputPowerPolicy::Paused => theme::text_muted(),
+            };
+            let tip_text = format!(
+                "{} ({}x{} @ {:.0} Hz) - {}",
+                out.name, out.logical_size[0], out.logical_size[1], out.refresh_hz, active_title
+            );
+            let sock_for_clear = app.socket_path.clone();
+            let clear_name = out.name.clone();
 
             let screen_fill: AnyElement = if let Some(path) = thumb_path {
                 img(path)
@@ -361,11 +393,13 @@ fn render_monitors_minimap(
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
+                    .tooltip(primitives::tooltip_fn(tip_text))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_target(OutputTarget::Output(out_name.clone()), window, cx);
                     }))
                     .child(
                         div()
+                            .relative()
                             .w(px(w_px))
                             .h(px(h_px))
                             .rounded(px(theme::RADIUS_SM))
@@ -377,18 +411,60 @@ fn render_monitors_minimap(
                             } else {
                                 theme::border_medium()
                             })
-                            .child(screen_fill),
+                            .child(screen_fill)
+                            .when(selected_single, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(3.0))
+                                        .right(px(3.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            IconButton::new(
+                                                SharedString::from(format!(
+                                                    "clear-out-{}",
+                                                    clear_name
+                                                )),
+                                                LucideIcon::MonitorOff,
+                                                format!("Clear wallpaper on {clear_name}"),
+                                            )
+                                            .size(20.0, 11.0)
+                                            .rounded_full()
+                                            .frosted()
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                send_command_async(
+                                                    sock_for_clear.clone(),
+                                                    Request::ClearOutput {
+                                                        target: OutputTarget::Output(
+                                                            clear_name.clone(),
+                                                        ),
+                                                    },
+                                                );
+                                            }),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .when(selected, |d| d.font_medium())
-                            .text_color(if selected {
-                                theme::text_primary()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .child(out.name.clone()),
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(policy_dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(theme::FONT_CAPTION))
+                                    .when(selected, |d| d.font_medium())
+                                    .text_color(if selected {
+                                        theme::text_primary()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(out.name.clone()),
+                            ),
                     ),
             );
         }

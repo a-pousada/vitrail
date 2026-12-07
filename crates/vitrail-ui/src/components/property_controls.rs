@@ -298,8 +298,8 @@ pub fn render_scene_properties(
                                         .when(selected, |d| {
                                             d.child(theme::lucide(
                                                 LucideIcon::Check,
-                                                12.0,
-                                                theme::text_primary(),
+                                                theme::ICON_XS,
+                                                theme::accent_cobalt(),
                                             ))
                                         }),
                                 )
@@ -407,7 +407,7 @@ pub fn render_video_properties(
                             } else {
                                 LucideIcon::Volume2
                             },
-                            13.0,
+                            theme::ICON_SM,
                             theme::text_secondary(),
                         ))
                         .child(
