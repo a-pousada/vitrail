@@ -51,6 +51,10 @@ enum Command {
         #[arg(long)]
         fit: Option<VideoFitMode>,
         #[arg(long)]
+        align_x: Option<f32>,
+        #[arg(long)]
+        align_y: Option<f32>,
+        #[arg(long)]
         muted: Option<bool>,
         #[arg(long)]
         volume: Option<f32>,
@@ -90,6 +94,10 @@ enum Command {
         output: String,
         #[arg(long, default_value = "cover")]
         fit: VideoFitMode,
+        #[arg(long, default_value_t = 0.5)]
+        align_x: f32,
+        #[arg(long, default_value_t = 0.5)]
+        align_y: f32,
         #[arg(long, default_value_t = 1.0)]
         speed: f32,
         #[arg(long, default_value_t = true)]
@@ -242,6 +250,8 @@ fn main() -> Result<()> {
             scene,
             web,
             fit,
+            align_x,
+            align_y,
             muted,
             volume,
             preset,
@@ -304,6 +314,8 @@ fn main() -> Result<()> {
                 assignment.wallpaper = WallpaperSpec::Scene {
                     path: abs,
                     fit: fit.unwrap_or_default(),
+                    align_x: align_x.unwrap_or(0.5),
+                    align_y: align_y.unwrap_or(0.5),
                     properties: BTreeMap::new(),
                     muted: muted.unwrap_or(false),
                     volume: volume.unwrap_or(1.0),
@@ -316,6 +328,8 @@ fn main() -> Result<()> {
                 assignment.wallpaper = WallpaperSpec::Video {
                     path: abs,
                     fit: fit.unwrap_or_default(),
+                    align_x: align_x.unwrap_or(0.5),
+                    align_y: align_y.unwrap_or(0.5),
                     speed: speed.unwrap_or(1.0),
                     muted: muted.unwrap_or(true),
                     volume: volume.unwrap_or(0.7),
@@ -356,6 +370,8 @@ fn main() -> Result<()> {
                 }
                 WallpaperSpec::Video {
                     fit: cur_fit,
+                    align_x: cur_align_x,
+                    align_y: cur_align_y,
                     speed: cur_speed,
                     muted: cur_muted,
                     volume: cur_volume,
@@ -363,6 +379,12 @@ fn main() -> Result<()> {
                 } => {
                     if let Some(f) = fit {
                         *cur_fit = f;
+                    }
+                    if let Some(ax) = align_x {
+                        *cur_align_x = ax;
+                    }
+                    if let Some(ay) = align_y {
+                        *cur_align_y = ay;
                     }
                     if let Some(s) = speed {
                         *cur_speed = s;
@@ -376,11 +398,29 @@ fn main() -> Result<()> {
                 }
                 WallpaperSpec::Scene {
                     fit: cur_fit,
+                    align_x: cur_align_x,
+                    align_y: cur_align_y,
                     muted: cur_muted,
                     volume: cur_volume,
                     ..
+                } => {
+                    if let Some(f) = fit {
+                        *cur_fit = f;
+                    }
+                    if let Some(ax) = align_x {
+                        *cur_align_x = ax;
+                    }
+                    if let Some(ay) = align_y {
+                        *cur_align_y = ay;
+                    }
+                    if let Some(m) = muted {
+                        *cur_muted = m;
+                    }
+                    if let Some(v) = volume {
+                        *cur_volume = v;
+                    }
                 }
-                | WallpaperSpec::Web {
+                WallpaperSpec::Web {
                     fit: cur_fit,
                     muted: cur_muted,
                     volume: cur_volume,
@@ -464,6 +504,8 @@ fn main() -> Result<()> {
             item,
             output,
             fit,
+            align_x,
+            align_y,
             speed,
             muted,
             volume,
@@ -502,6 +544,8 @@ fn main() -> Result<()> {
                 WallpaperSpec::Scene {
                     path: abs,
                     fit,
+                    align_x,
+                    align_y,
                     properties: BTreeMap::new(),
                     muted,
                     volume,
@@ -511,6 +555,8 @@ fn main() -> Result<()> {
                 WallpaperSpec::Video {
                     path: abs,
                     fit,
+                    align_x,
+                    align_y,
                     speed,
                     muted,
                     volume,
@@ -534,6 +580,8 @@ fn main() -> Result<()> {
                         WallpaperSpec::Video {
                             path: entry.entry_path,
                             fit,
+                            align_x,
+                            align_y,
                             speed,
                             muted,
                             volume,
@@ -542,6 +590,8 @@ fn main() -> Result<()> {
                     WorkshopWallpaperType::Scene => WallpaperSpec::Scene {
                         path: entry.root_dir,
                         fit,
+                        align_x,
+                        align_y,
                         properties: BTreeMap::new(),
                         muted,
                         volume,

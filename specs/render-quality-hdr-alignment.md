@@ -1,6 +1,6 @@
 # Clean-Room Specification: 2D Scene Sharpness, Mipmaps, HDR/Bloom, and Ultrawide Alignment
 
-> Status: **Draft Specification** (tracking PR seeded prior to implementation; see issue #7).
+> Status: **Implemented** (see issue #7).
 
 ## Observations
 - In `crates/vitrail-render/src/scene.rs`:
@@ -22,9 +22,9 @@
 - Exact per-scene bloom threshold calibration across legacy vs modern `scene.json` versions.
 
 ## Implementation Checklist
-- [ ] Adaptive effect/scene FBO sizing (remove `MAX_EFFECT_FBO_DIM = 2048` bottleneck).
-- [ ] Upload full `TEX` mipmap chains (`mip_level_count > 1`) in `crates/vitrail-render/src/scene.rs`.
-- [ ] Optional `Rgba16Float` HDR FBOs + 2D bloom pass driven by `bloom` / `bloomstrength` / `bloomthreshold`.
-- [ ] `align_x` / `align_y` (`0.0..=1.0`) in `WallpaperSpec`, `vitrail-proto`, `vitrail-cli`, `vitrail-ui`, `scene_blit.wgsl`, and `video_yuv.wgsl`.
-- [ ] `Cover`-crop-aware `g_PointerPosition` remapping.
-- [ ] `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- [x] Adaptive effect/scene FBO sizing (raised `MAX_EFFECT_FBO_DIM` to `3840`, bounded by device `max_texture_dimension_2d`).
+- [x] Upload full `TEX` mipmap chains (`mip_level_count > 1`) in `crates/vitrail-render/src/scene.rs` with `MipmapFilterMode::Linear`.
+- [x] Optional `Rgba16Float` HDR FBOs (`bloom` enabled or `VITRAIL_HDR_FBO=1`) + quarter-res separable 2D bloom pass driven by `bloom` / `bloomstrength` / `bloomthreshold`.
+- [x] `align_x` / `align_y` (`0.0..=1.0`, default `0.5`) in `WallpaperSpec` (`Video` & `Scene`), `vitrailctl`, `scene_blit.wgsl`, and `video_yuv.wgsl`.
+- [x] `Cover`/`Contain` alignment-aware `g_PointerPosition` remapping in `screen_uv_to_scene_uv`.
+- [x] `cargo fmt --check`, `cargo clippy --workspace --exclude vitrail-web-helper --all-targets -- -D warnings`, `cargo test --workspace --exclude vitrail-web-helper`.

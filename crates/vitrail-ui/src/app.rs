@@ -1212,6 +1212,8 @@ impl VitrailApp {
                 self.editing_assignment.wallpaper = WallpaperSpec::Video {
                     path: entry.entry_path.clone(),
                     fit,
+                    align_x: 0.5,
+                    align_y: 0.5,
                     speed,
                     muted,
                     volume,
@@ -1235,6 +1237,8 @@ impl VitrailApp {
                 self.editing_assignment.wallpaper = WallpaperSpec::Scene {
                     path: entry.root_dir.clone(),
                     fit,
+                    align_x: 0.5,
+                    align_y: 0.5,
                     properties,
                     muted,
                     volume,

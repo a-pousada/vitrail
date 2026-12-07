@@ -87,8 +87,8 @@ pub struct VideoUniforms {
     pub color_matrix: u32,
     pub full_range: u32,
     pub target_is_srgb: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+    pub align_x: f32,
+    pub align_y: f32,
     pub _pad2: u32,
 }
 
@@ -997,6 +997,8 @@ pub struct VideoWallpaper {
     pool: SharedVideoPool,
     path: PathBuf,
     fit: VideoFitMode,
+    align_x: f32,
+    align_y: f32,
     speed: f32,
     muted: bool,
     volume: f32,
@@ -1014,6 +1016,8 @@ impl VideoWallpaper {
         let WallpaperSpec::Video {
             path,
             fit,
+            align_x,
+            align_y,
             speed,
             muted,
             volume,
@@ -1033,6 +1037,8 @@ impl VideoWallpaper {
             pool: pool.clone(),
             path: path.clone(),
             fit: *fit,
+            align_x: align_x.clamp(0.0, 1.0),
+            align_y: align_y.clamp(0.0, 1.0),
             speed: *speed,
             muted: *muted,
             volume: *volume,
@@ -1287,6 +1293,8 @@ impl WallpaperInstance for VideoWallpaper {
         let WallpaperSpec::Video {
             path,
             fit,
+            align_x,
+            align_y,
             speed,
             muted,
             volume,
@@ -1327,8 +1335,13 @@ impl WallpaperInstance for VideoWallpaper {
             self.stream.update_controls(*speed, *muted, *volume);
         }
 
-        if self.fit != *fit {
+        let ax = align_x.clamp(0.0, 1.0);
+        let ay = align_y.clamp(0.0, 1.0);
+        if self.fit != *fit || (self.align_x - ax).abs() > 1e-4 || (self.align_y - ay).abs() > 1e-4
+        {
             self.fit = *fit;
+            self.align_x = ax;
+            self.align_y = ay;
             self.dirty_params = true;
         }
         self.speed = *speed;
@@ -1528,8 +1541,8 @@ impl WallpaperInstance for VideoWallpaper {
             color_matrix: frame.color_matrix.shader_id(),
             full_range: u32::from(frame.full_range),
             target_is_srgb: u32::from(format.is_srgb()),
-            _pad0: 0,
-            _pad1: 0,
+            align_x: self.align_x,
+            align_y: self.align_y,
             _pad2: 0,
         };
         gpu.queue

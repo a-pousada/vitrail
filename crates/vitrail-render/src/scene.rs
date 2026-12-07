@@ -40,7 +40,7 @@ use vitrail_shader::{
 pub const SCENE_BLIT_WGSL: &str = include_str!("shaders/scene_blit.wgsl");
 
 const MAX_SCENE_FBO_DIM: u32 = 3840;
-const MAX_EFFECT_FBO_DIM: u32 = 2048;
+const MAX_EFFECT_FBO_DIM: u32 = 3840;
 /// Cap uncompressed RGBA8 texture uploads (e.g. 8000x7800 spritesheets = 238 MiB each)
 /// at 4096px while preserving original logical `tex_width`/`tex_height` for normalized UVs.
 const MAX_UPLOAD_RGBA8_DIM: u32 = 4096;
@@ -98,8 +98,23 @@ struct PresentUniforms {
     scene_size: [f32; 2],
     fit_mode: u32,
     target_is_srgb: u32,
+    align_x: f32,
+    align_y: f32,
+    bloom_strength: f32,
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct BloomUniforms {
+    texel_size: [f32; 2],
+    direction: [f32; 2],
+    threshold: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -386,11 +401,19 @@ struct SceneGpuState {
     present_pipeline: wgpu::RenderPipeline,
     present_format: wgpu::TextureFormat,
     present_uniform_buf: wgpu::Buffer,
+    bloom_bgl: wgpu::BindGroupLayout,
+    bloom_extract_pipeline: wgpu::RenderPipeline,
+    bloom_blur_pipeline: wgpu::RenderPipeline,
+    bloom_uniform_buf: wgpu::Buffer,
+    bloom_a: RenderTargetTex,
+    bloom_b: RenderTargetTex,
     sampler_linear_repeat: wgpu::Sampler,
     sampler_linear_clamp: wgpu::Sampler,
     sampler_nearest_clamp: wgpu::Sampler,
     fallback_white_view: wgpu::TextureView,
     _fallback_white_tex: wgpu::Texture,
+    fallback_black_view: wgpu::TextureView,
+    _fallback_black_tex: wgpu::Texture,
     textures: HashMap<String, GpuTexEntry>,
     scene_fbo: RenderTargetTex,
     ping_a: RenderTargetTex,
@@ -408,6 +431,8 @@ struct PreparedSoundLayer {
 pub struct SceneWallpaper {
     path: PathBuf,
     fit: VideoFitMode,
+    align_x: f32,
+    align_y: f32,
     muted: bool,
     volume: f32,
     project_default_properties: BTreeMap<String, ScenePropertyValue>,
@@ -526,33 +551,48 @@ fn screen_uv_to_scene_uv(
     surf_aspect: f32,
     scene_aspect: f32,
     fit: VideoFitMode,
+    align_x: f32,
+    align_y: f32,
 ) -> [f32; 2] {
+    let ax = align_x.clamp(0.0, 1.0);
+    let ay = align_y.clamp(0.0, 1.0);
     match fit {
         VideoFitMode::Cover => {
             if surf_aspect > scene_aspect {
                 let scale = scene_aspect / surf_aspect.max(1e-4);
-                [screen_uv[0], (screen_uv[1] - 0.5) * scale + 0.5]
+                [screen_uv[0], screen_uv[1] * scale + (1.0 - scale) * ay]
             } else {
                 let scale = surf_aspect / scene_aspect.max(1e-4);
-                [(screen_uv[0] - 0.5) * scale + 0.5, screen_uv[1]]
+                [screen_uv[0] * scale + (1.0 - scale) * ax, screen_uv[1]]
             }
         }
         VideoFitMode::Contain => {
             if surf_aspect > scene_aspect {
                 let scale = surf_aspect / scene_aspect.max(1e-4);
-                [(screen_uv[0] - 0.5) * scale + 0.5, screen_uv[1]]
+                [screen_uv[0] * scale - (scale - 1.0) * ax, screen_uv[1]]
             } else {
                 let scale = scene_aspect / surf_aspect.max(1e-4);
-                [screen_uv[0], (screen_uv[1] - 0.5) * scale + 0.5]
+                [screen_uv[0], screen_uv[1] * scale - (scale - 1.0) * ay]
             }
         }
         VideoFitMode::Stretch => screen_uv,
     }
 }
 
-fn create_render_target(gpu: &GpuContext, label: &str, width: u32, height: u32) -> RenderTargetTex {
-    let w = width.clamp(1, MAX_SCENE_FBO_DIM);
-    let h = height.clamp(1, MAX_SCENE_FBO_DIM);
+fn create_render_target(
+    gpu: &GpuContext,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> RenderTargetTex {
+    let max_dim = gpu
+        .device
+        .limits()
+        .max_texture_dimension_2d
+        .min(MAX_SCENE_FBO_DIM);
+    let w = width.clamp(1, max_dim);
+    let h = height.clamp(1, max_dim);
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -563,7 +603,7 @@ fn create_render_target(gpu: &GpuContext, label: &str, width: u32, height: u32) 
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -574,6 +614,27 @@ fn create_render_target(gpu: &GpuContext, label: &str, width: u32, height: u32) 
         width: w,
         height: h,
     }
+}
+
+fn count_valid_mip_levels(
+    mipmaps: &[vitrail_format::TexMipmap],
+    base_w: u32,
+    base_h: u32,
+) -> usize {
+    let mut count = 0usize;
+    for (level, mip) in mipmaps.iter().enumerate() {
+        let expected_w = (base_w >> level).max(1);
+        let expected_h = (base_h >> level).max(1);
+        if mip.width.max(1) != expected_w || mip.height.max(1) != expected_h || mip.data.is_empty()
+        {
+            break;
+        }
+        count += 1;
+        if expected_w == 1 && expected_h == 1 {
+            break;
+        }
+    }
+    count.max(1)
 }
 
 fn downscale_rgba8_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
@@ -658,12 +719,14 @@ fn upload_tex_image(
             let video_spec = WallpaperSpec::Video {
                 path: mp4_path,
                 fit: VideoFitMode::Stretch,
+                align_x: 0.5,
+                align_y: 0.5,
                 speed: 1.0,
                 muted: true,
                 volume: 0.0,
             };
             let video_driver = VideoWallpaper::from_spec(&video_spec, video_pool).ok();
-            let rt = create_render_target(gpu, label, w, h);
+            let rt = create_render_target(gpu, label, w, h, wgpu::TextureFormat::Rgba8Unorm);
             Ok((
                 GpuTexEntry::from_parts(
                     rt._texture,
@@ -735,16 +798,7 @@ fn upload_tex_image(
                         TexFormat::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
                         _ => unreachable!(),
                     };
-                    let needed = (blocks_x as usize) * (blocks_y as usize) * block_bytes;
-                    let data_cow: std::borrow::Cow<'_, [u8]> = if mip.data.len() >= needed {
-                        std::borrow::Cow::Borrowed(&mip.data[..needed])
-                    } else {
-                        let mut padded = vec![0u8; needed];
-                        let copy_len = mip.data.len().min(needed);
-                        padded[..copy_len].copy_from_slice(&mip.data[..copy_len]);
-                        std::borrow::Cow::Owned(padded)
-                    };
-
+                    let valid_mips = count_valid_mip_levels(mipmaps, w, h);
                     let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
@@ -753,7 +807,7 @@ fn upload_tex_image(
                             height: aligned_h,
                             depth_or_array_layers: 1,
                         },
-                        mip_level_count: 1,
+                        mip_level_count: valid_mips as u32,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: wgpu_fmt,
@@ -765,26 +819,44 @@ fn upload_tex_image(
                             "GPU out of memory creating BC texture {label} ({aligned_w}x{aligned_h}): {err}"
                         );
                     }
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &data_cow,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(blocks_x * block_bytes as u32),
-                            rows_per_image: Some(blocks_y),
-                        },
-                        wgpu::Extent3d {
-                            width: aligned_w,
-                            height: aligned_h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    let uploaded_bytes = data_cow.len();
+                    let mut uploaded_bytes = 0usize;
+                    for (level, m) in mipmaps[..valid_mips].iter().enumerate() {
+                        let mw = m.width.max(1);
+                        let mh = m.height.max(1);
+                        let mbx = mw.div_ceil(4).max(1);
+                        let mby = mh.div_ceil(4).max(1);
+                        let m_aligned_w = mbx * 4;
+                        let m_aligned_h = mby * 4;
+                        let m_needed = (mbx as usize) * (mby as usize) * block_bytes;
+                        let m_data: std::borrow::Cow<'_, [u8]> = if m.data.len() >= m_needed {
+                            std::borrow::Cow::Borrowed(&m.data[..m_needed])
+                        } else {
+                            let mut padded = vec![0u8; m_needed];
+                            let copy_len = m.data.len().min(m_needed);
+                            padded[..copy_len].copy_from_slice(&m.data[..copy_len]);
+                            std::borrow::Cow::Owned(padded)
+                        };
+                        gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &texture,
+                                mip_level: level as u32,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &m_data,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(mbx * block_bytes as u32),
+                                rows_per_image: Some(mby),
+                            },
+                            wgpu::Extent3d {
+                                width: m_aligned_w,
+                                height: m_aligned_h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        uploaded_bytes += m_data.len();
+                    }
                     return Ok((
                         GpuTexEntry::from_parts(
                             texture,
@@ -934,6 +1006,7 @@ fn upload_tex_image(
                 ));
             }
 
+            let valid_mips = count_valid_mip_levels(mipmaps, w, h);
             let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -942,7 +1015,7 @@ fn upload_tex_image(
                     height: h,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: 1,
+                mip_level_count: valid_mips as u32,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu_fmt,
@@ -952,26 +1025,40 @@ fn upload_tex_image(
             if let Some(err) = pollster::block_on(oom_scope.pop()) {
                 anyhow::bail!("GPU out of memory creating raw texture {label} ({w}x{h}): {err}");
             }
-            gpu.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &data_cow,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * bpp as u32),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let uploaded_bytes = data_cow.len();
+            let mut uploaded_bytes = 0usize;
+            for (level, m) in mipmaps[..valid_mips].iter().enumerate() {
+                let mw = m.width.max(1);
+                let mh = m.height.max(1);
+                let m_needed = (mw as usize) * (mh as usize) * bpp;
+                let m_data: std::borrow::Cow<'_, [u8]> = if m.data.len() >= m_needed {
+                    std::borrow::Cow::Borrowed(&m.data[..m_needed])
+                } else {
+                    let mut padded = vec![0u8; m_needed];
+                    let copy_len = m.data.len().min(m_needed);
+                    padded[..copy_len].copy_from_slice(&m.data[..copy_len]);
+                    std::borrow::Cow::Owned(padded)
+                };
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &m_data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(mw * bpp as u32),
+                        rows_per_image: Some(mh),
+                    },
+                    wgpu::Extent3d {
+                        width: mw,
+                        height: mh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                uploaded_bytes += m_data.len();
+            }
             Ok((
                 GpuTexEntry::from_parts(
                     texture,
@@ -1227,7 +1314,11 @@ fn daytime_fraction() -> f32 {
     secs as f32 / 86_400.0
 }
 
-fn build_effect_pipeline(gpu: &GpuContext, pass: &PreparedEffectPass) -> Option<GpuEffectPass> {
+fn build_effect_pipeline(
+    gpu: &GpuContext,
+    pass: &PreparedEffectPass,
+    fbo_format: wgpu::TextureFormat,
+) -> Option<GpuEffectPass> {
     let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
 
     let vert_mod = gpu
@@ -1314,7 +1405,7 @@ fn build_effect_pipeline(gpu: &GpuContext, pass: &PreparedEffectPass) -> Option<
                 module: &frag_mod,
                 entry_point: Some("main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: fbo_format,
                     blend: pass.blend.to_wgpu(),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1349,6 +1440,7 @@ fn create_quad_pipeline(
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     blend: BlendKind,
+    fbo_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     gpu.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1368,7 +1460,7 @@ fn create_quad_pipeline(
                     "fs_quad_premul"
                 }),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: fbo_format,
                     blend: blend.to_wgpu(),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1398,6 +1490,7 @@ fn create_particle_pipeline(
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     blend: BlendKind,
+    fbo_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     gpu.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1417,7 +1510,7 @@ fn create_particle_pipeline(
                     "fs_premul"
                 }),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: fbo_format,
                     blend: blend.to_wgpu(),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1470,6 +1563,8 @@ impl SceneWallpaper {
         let WallpaperSpec::Scene {
             path,
             fit,
+            align_x,
+            align_y,
             properties,
             muted,
             volume,
@@ -2400,6 +2495,8 @@ impl SceneWallpaper {
         Ok(Self {
             path: path.clone(),
             fit: *fit,
+            align_x: align_x.clamp(0.0, 1.0),
+            align_y: align_y.clamp(0.0, 1.0),
             muted: *muted,
             volume: volume.clamp(0.0, 1.0),
             project_default_properties,
@@ -2649,6 +2746,15 @@ impl SceneWallpaper {
                 immediate_size: 0,
             });
 
+        let hdr_env = std::env::var("VITRAIL_HDR_FBO")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let bloom_enabled = self.scene.general.bloom.resolve(false, &self.properties);
+        let fbo_format = if bloom_enabled || hdr_env {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+
         let mut quad_pipelines = HashMap::new();
         for blend in [
             BlendKind::Translucent,
@@ -2660,7 +2766,7 @@ impl SceneWallpaper {
         ] {
             quad_pipelines.insert(
                 blend,
-                create_quad_pipeline(gpu, &shader, &quad_layout, blend),
+                create_quad_pipeline(gpu, &shader, &quad_layout, blend, fbo_format),
             );
         }
 
@@ -2702,6 +2808,16 @@ impl SceneWallpaper {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let present_layout = gpu
@@ -2720,12 +2836,95 @@ impl SceneWallpaper {
             mapped_at_creation: false,
         });
 
+        let bloom_bgl = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vitrail-scene-bloom-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                BloomUniforms,
+                            >(
+                            )
+                                as u64),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let bloom_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vitrail-scene-bloom-layout"),
+                bind_group_layouts: &[Some(&bloom_bgl)],
+                immediate_size: 0,
+            });
+        let create_bloom_pipe = |label: &str, entry: &str| {
+            gpu.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&bloom_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_present"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        };
+        let bloom_extract_pipeline =
+            create_bloom_pipe("vitrail-scene-bloom-extract", "fs_bloom_extract");
+        let bloom_blur_pipeline = create_bloom_pipe("vitrail-scene-bloom-blur", "fs_bloom_blur");
+        let bloom_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vitrail-scene-bloom-ubo"),
+            size: QUAD_UBO_STRIDE * 3,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let sampler_linear_repeat = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("vitrail-scene-linear-repeat"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let sampler_linear_clamp = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2734,6 +2933,7 @@ impl SceneWallpaper {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let sampler_nearest_clamp = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2754,6 +2954,10 @@ impl SceneWallpaper {
         );
         let fallback_white_view =
             fallback_white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_black_tex =
+            upload_rgba8_texture(gpu, "vitrail-scene-fallback-black", 1, 1, &[0, 0, 0, 255]);
+        let fallback_black_view =
+            fallback_black_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut textures = HashMap::new();
         // Built-in sentinel textures for solidlayer and procedural soft particle glow
@@ -2899,7 +3103,13 @@ impl SceneWallpaper {
         ] {
             particle_pipelines.insert(
                 blend,
-                create_particle_pipeline(gpu, &particle_shader, &particle_layout, blend),
+                create_particle_pipeline(
+                    gpu,
+                    &particle_shader,
+                    &particle_layout,
+                    blend,
+                    fbo_format,
+                ),
             );
         }
         let particle_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2952,33 +3162,69 @@ impl SceneWallpaper {
             }
         }
 
-        let (fbo_w, fbo_h) =
-            scaled_fbo_dims(self.ortho_width, self.ortho_height, MAX_SCENE_FBO_DIM);
-        let scene_fbo = create_render_target(gpu, "vitrail-scene-fbo", fbo_w, fbo_h);
-        let (ping_w, ping_h) =
-            scaled_fbo_dims(self.ortho_width, self.ortho_height, MAX_EFFECT_FBO_DIM);
-        let ping_a = create_render_target(gpu, "vitrail-scene-ping-a", ping_w, ping_h);
-        let ping_b = create_render_target(gpu, "vitrail-scene-ping-b", ping_w, ping_h);
+        let max_fbo = gpu
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_SCENE_FBO_DIM);
+        let max_eff = gpu
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_EFFECT_FBO_DIM);
+        let (fbo_w, fbo_h) = scaled_fbo_dims(self.ortho_width, self.ortho_height, max_fbo);
+        let scene_fbo = create_render_target(gpu, "vitrail-scene-fbo", fbo_w, fbo_h, fbo_format);
+        let (ping_w, ping_h) = scaled_fbo_dims(self.ortho_width, self.ortho_height, max_eff);
+        let ping_a = create_render_target(gpu, "vitrail-scene-ping-a", ping_w, ping_h, fbo_format);
+        let ping_b = create_render_target(gpu, "vitrail-scene-ping-b", ping_w, ping_h, fbo_format);
         let mut named_effect_fbos = HashMap::new();
         for (name, &scale) in &self.effect_fbo_specs {
-            let fw = ((ping_w as f32 / scale.max(1.0)).round() as u32).clamp(1, MAX_EFFECT_FBO_DIM);
-            let fh = ((ping_h as f32 / scale.max(1.0)).round() as u32).clamp(1, MAX_EFFECT_FBO_DIM);
+            let fw = ((ping_w as f32 / scale.max(1.0)).round() as u32).clamp(1, max_eff);
+            let fh = ((ping_h as f32 / scale.max(1.0)).round() as u32).clamp(1, max_eff);
             named_effect_fbos.insert(
                 name.clone(),
-                create_render_target(gpu, &format!("vitrail-effect-fbo-{name}"), fw, fh),
+                create_render_target(
+                    gpu,
+                    &format!("vitrail-effect-fbo-{name}"),
+                    fw,
+                    fh,
+                    fbo_format,
+                ),
             );
         }
         for (name, &(rw, rh)) in &self.composite_rt_dims {
             named_effect_fbos.insert(
                 name.clone(),
-                create_render_target(gpu, &format!("vitrail-composite-rt-{name}"), rw, rh),
+                create_render_target(
+                    gpu,
+                    &format!("vitrail-composite-rt-{name}"),
+                    rw,
+                    rh,
+                    fbo_format,
+                ),
             );
         }
+
+        let (bloom_w, bloom_h) = ((fbo_w / 4).max(1), (fbo_h / 4).max(1));
+        let bloom_a = create_render_target(
+            gpu,
+            "vitrail-scene-bloom-a",
+            bloom_w,
+            bloom_h,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let bloom_b = create_render_target(
+            gpu,
+            "vitrail-scene-bloom-b",
+            bloom_w,
+            bloom_h,
+            wgpu::TextureFormat::Rgba16Float,
+        );
 
         let mut effect_pipelines = HashMap::new();
         for (li, layer) in self.layers.iter().enumerate() {
             for (pi, pass) in layer.effects.iter().enumerate() {
-                let built = build_effect_pipeline(gpu, pass);
+                let built = build_effect_pipeline(gpu, pass, fbo_format);
                 effect_pipelines.insert((li, pi), built);
             }
         }
@@ -3001,11 +3247,19 @@ impl SceneWallpaper {
             present_pipeline,
             present_format: target_format,
             present_uniform_buf,
+            bloom_bgl,
+            bloom_extract_pipeline,
+            bloom_blur_pipeline,
+            bloom_uniform_buf,
+            bloom_a,
+            bloom_b,
             sampler_linear_repeat,
             sampler_linear_clamp,
             sampler_nearest_clamp,
             fallback_white_view,
             _fallback_white_tex: fallback_white_tex,
+            fallback_black_view,
+            _fallback_black_tex: fallback_black_tex,
             textures,
             scene_fbo,
             ping_a,
@@ -3441,6 +3695,8 @@ impl WallpaperInstance for SceneWallpaper {
         if let WallpaperSpec::Scene {
             path,
             fit,
+            align_x,
+            align_y,
             properties,
             muted,
             volume,
@@ -3452,6 +3708,8 @@ impl WallpaperInstance for SceneWallpaper {
             let props_changed = self.properties != next_props;
             let audio_changed = self.muted != *muted || (self.volume - *volume).abs() > 1e-4;
             self.fit = *fit;
+            self.align_x = align_x.clamp(0.0, 1.0);
+            self.align_y = align_y.clamp(0.0, 1.0);
             self.muted = *muted;
             self.volume = volume.clamp(0.0, 1.0);
             self.properties = next_props;
@@ -3801,8 +4059,14 @@ impl WallpaperInstance for SceneWallpaper {
         } else {
             (0.0, 0.0)
         };
-        let scene_pointer_uv =
-            screen_uv_to_scene_uv(self.pointer_target, surf_aspect, scene_aspect, self.fit);
+        let scene_pointer_uv = screen_uv_to_scene_uv(
+            self.pointer_target,
+            surf_aspect,
+            scene_aspect,
+            self.fit,
+            self.align_x,
+            self.align_y,
+        );
         let pointer_world_x = scene_pointer_uv[0] * ortho_w;
         let pointer_world_y = (1.0 - scene_pointer_uv[1]) * ortho_h;
         let travel_x = compute_parallax_travel(ortho_w, cover_hidden_x, parallax_amount);
@@ -4646,20 +4910,165 @@ impl WallpaperInstance for SceneWallpaper {
             }
         }
 
-        // Step 4: Present scene_fbo onto swapchain view with configured fit framing & sRGB transfer.
+        let bloom_enabled = self.scene.general.bloom.resolve(false, &self.properties);
+        let bloom_strength = if bloom_enabled {
+            self.scene
+                .general
+                .bloomstrength
+                .resolve(0.5, &self.properties)
+                .clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        let bloom_threshold = self
+            .scene
+            .general
+            .bloomthreshold
+            .resolve(0.65, &self.properties)
+            .clamp(0.0, 4.0);
+
+        if bloom_strength > 0.0 {
+            let bw = state.bloom_a.width.max(1) as f32;
+            let bh = state.bloom_a.height.max(1) as f32;
+            let texel = [1.0 / bw, 1.0 / bh];
+            let extract_u = BloomUniforms {
+                texel_size: texel,
+                direction: [0.0, 0.0],
+                threshold: bloom_threshold,
+                _pad0: 0.0,
+                _pad1: 0.0,
+                _pad2: 0.0,
+            };
+            let blur_h_u = BloomUniforms {
+                texel_size: texel,
+                direction: [1.0, 0.0],
+                threshold: bloom_threshold,
+                _pad0: 0.0,
+                _pad1: 0.0,
+                _pad2: 0.0,
+            };
+            let blur_v_u = BloomUniforms {
+                texel_size: texel,
+                direction: [0.0, 1.0],
+                threshold: bloom_threshold,
+                _pad0: 0.0,
+                _pad1: 0.0,
+                _pad2: 0.0,
+            };
+            gpu.queue
+                .write_buffer(&state.bloom_uniform_buf, 0, bytemuck::bytes_of(&extract_u));
+            gpu.queue.write_buffer(
+                &state.bloom_uniform_buf,
+                QUAD_UBO_STRIDE,
+                bytemuck::bytes_of(&blur_h_u),
+            );
+            gpu.queue.write_buffer(
+                &state.bloom_uniform_buf,
+                QUAD_UBO_STRIDE * 2,
+                bytemuck::bytes_of(&blur_v_u),
+            );
+
+            let run_bloom_pass = |enc: &mut wgpu::CommandEncoder,
+                                  label: &str,
+                                  pipe: &wgpu::RenderPipeline,
+                                  src_view: &wgpu::TextureView,
+                                  dst_view: &wgpu::TextureView,
+                                  dyn_offset: u32| {
+                let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &state.bloom_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &state.bloom_uniform_buf,
+                                offset: 0,
+                                size: std::num::NonZeroU64::new(
+                                    std::mem::size_of::<BloomUniforms>() as u64,
+                                ),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&state.sampler_linear_clamp),
+                        },
+                    ],
+                });
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &bg, &[dyn_offset]);
+                rp.draw(0..3, 0..1);
+            };
+
+            run_bloom_pass(
+                &mut encoder,
+                "vitrail-bloom-extract",
+                &state.bloom_extract_pipeline,
+                &state.scene_fbo.view,
+                &state.bloom_a.view,
+                0,
+            );
+            run_bloom_pass(
+                &mut encoder,
+                "vitrail-bloom-blur-h",
+                &state.bloom_blur_pipeline,
+                &state.bloom_a.view,
+                &state.bloom_b.view,
+                QUAD_UBO_STRIDE as u32,
+            );
+            run_bloom_pass(
+                &mut encoder,
+                "vitrail-bloom-blur-v",
+                &state.bloom_blur_pipeline,
+                &state.bloom_b.view,
+                &state.bloom_a.view,
+                (QUAD_UBO_STRIDE * 2) as u32,
+            );
+        }
+
+        // Step 4: Present scene_fbo onto swapchain view with configured fit framing, bloom & sRGB transfer.
         let present_u = PresentUniforms {
             surface_size: [surf_w, surf_h],
             scene_size: [ortho_w, ortho_h],
             fit_mode: self.fit.shader_id(),
             target_is_srgb: u32::from(format.is_srgb()),
+            align_x: self.align_x,
+            align_y: self.align_y,
+            bloom_strength,
             _pad0: 0,
             _pad1: 0,
+            _pad2: 0,
         };
         gpu.queue.write_buffer(
             &state.present_uniform_buf,
             0,
             bytemuck::bytes_of(&present_u),
         );
+
+        let bloom_view = if bloom_strength > 0.0 {
+            &state.bloom_a.view
+        } else {
+            &state.fallback_black_view
+        };
 
         let present_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vitrail-scene-present-bg"),
@@ -4676,6 +5085,10 @@ impl WallpaperInstance for SceneWallpaper {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&state.sampler_linear_clamp),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(bloom_view),
                 },
             ],
         });
@@ -4792,5 +5205,46 @@ mod tests {
         let travel_small = compute_parallax_travel(5160.0, 0.25, 0.01);
         assert!((travel_small - 12.9).abs() < 0.1);
         assert_eq!(compute_parallax_travel(5160.0, 0.25, 0.0), 0.0);
+    }
+
+    #[test]
+    fn screen_uv_to_scene_uv_respects_ultrawide_cover_alignment() {
+        let surf_aspect = 3440.0 / 1440.0;
+        let scene_aspect = 16.0 / 9.0;
+        let top = screen_uv_to_scene_uv(
+            [0.5, 0.0],
+            surf_aspect,
+            scene_aspect,
+            VideoFitMode::Cover,
+            0.5,
+            0.0,
+        );
+        let mid = screen_uv_to_scene_uv(
+            [0.5, 0.5],
+            surf_aspect,
+            scene_aspect,
+            VideoFitMode::Cover,
+            0.5,
+            0.5,
+        );
+        let bot = screen_uv_to_scene_uv(
+            [0.5, 1.0],
+            surf_aspect,
+            scene_aspect,
+            VideoFitMode::Cover,
+            0.5,
+            1.0,
+        );
+        assert!(
+            top[1].abs() < 1e-5,
+            "align_y=0.0 at top should map to 0.0, got {}",
+            top[1]
+        );
+        assert!((mid[1] - 0.5).abs() < 1e-5);
+        assert!(
+            (bot[1] - 1.0).abs() < 1e-5,
+            "align_y=1.0 at bottom should map to 1.0, got {}",
+            bot[1]
+        );
     }
 }

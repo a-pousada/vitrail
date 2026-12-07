@@ -6,8 +6,8 @@ struct VideoUniforms {
     color_matrix: u32,  // 0 = BT.709, 1 = BT.601
     full_range: u32,    // 0 = Limited (16..235), 1 = Full (0..255)
     target_is_srgb: u32,
-    _pad0: u32,
-    _pad1: u32,
+    align_x: f32,
+    align_y: f32,
     _pad2: u32,
 };
 
@@ -58,13 +58,15 @@ fn map_uv(uv: vec2<f32>) -> vec2<f32> {
     let surf_aspect = u.surface_size.x / max(u.surface_size.y, 1.0);
     let vid_aspect = u.video_size.x / max(u.video_size.y, 1.0);
     var scale = vec2<f32>(1.0, 1.0);
+    let align = clamp(vec2<f32>(u.align_x, u.align_y), vec2<f32>(0.0), vec2<f32>(1.0));
     if (u.fit_mode == 0u) {
-        // Cover: fill surface completely, cropping excess centered.
+        // Cover: fill surface completely, cropping excess per align_x/align_y.
         if (surf_aspect > vid_aspect) {
             scale = vec2<f32>(1.0, vid_aspect / surf_aspect);
         } else {
             scale = vec2<f32>(surf_aspect / vid_aspect, 1.0);
         }
+        return uv * scale + (vec2<f32>(1.0) - scale) * align;
     } else {
         // Contain: fit entire video inside surface with black letterbox/pillarbox.
         if (surf_aspect > vid_aspect) {
@@ -72,8 +74,8 @@ fn map_uv(uv: vec2<f32>) -> vec2<f32> {
         } else {
             scale = vec2<f32>(1.0, vid_aspect / surf_aspect);
         }
+        return uv * scale - (scale - vec2<f32>(1.0)) * align;
     }
-    return (uv - vec2<f32>(0.5, 0.5)) * scale + vec2<f32>(0.5, 0.5);
 }
 
 @fragment
