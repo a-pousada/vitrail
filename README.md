@@ -17,7 +17,7 @@
 **A clean-room, GPU-native live wallpaper engine for Wayland and Linux written in Rust.**  
 *Render 2D Wallpaper Engine scenes, hardware-accelerated videos, interactive web wallpapers, and procedural shaders across multi-monitor setups — with zero idle GPU waste.*
 
-[Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Quick Start](#quick-start) · [Compositors](#compositor--backend-support) · [Design & Brand](#visual-identity)
+[Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Quick Start](#quick-start) · [Compositors](#compositor--backend-support) · [Documentation](#documentation) · [Visual Identity](#visual-identity)
 
 </div>
 
@@ -124,6 +124,13 @@ cargo build --release
 cargo test --workspace
 ```
 
+**Native Linux (Arch / CachyOS, Fedora, Debian / Ubuntu):** if `gtk4-layer-shell-0` or `webkitgtk-6.0` development headers are not installed on your host, build and test the core workspace excluding `vitrail-web-helper`:
+
+```bash
+cargo build --release --workspace --exclude vitrail-web-helper
+cargo test --workspace --exclude vitrail-web-helper
+```
+
 ---
 
 ## Quick Start
@@ -146,7 +153,7 @@ vitrailctl status
 
 # Apply a 2D Scene wallpaper across all outputs (or a specific output like DP-3)
 vitrailctl set --output all --scene /path/to/workshop/item
-vitrailctl set --output DP-3 --scene /path/to/workshop/item --fit cover --fps-limit 60
+vitrailctl set --output DP-3 --scene /path/to/workshop/item --fit cover --align-x 0.5 --align-y 0.35 --fps-limit 60
 
 # Apply a hardware-decoded video or interactive web wallpaper
 vitrailctl set --output DP-1 --video /path/to/loop.mp4 --muted true
@@ -176,6 +183,17 @@ vitrailctl compat-scan --dir /path/to/workshop/content/431960 --json
 | **Niri** | `zwlr_layer_shell_v1` | Native Niri IPC | Supported |
 | **Other wlroots Compositors** | `zwlr_layer_shell_v1` | `zwlr_foreign_toplevel_management_v1` | Wayland surface |
 | **X11 (Fallback)** | RandR + EWMH desktop window | `_NET_WM_STATE` fullscreen & visibility | X11 pointer query |
+
+---
+
+## Documentation
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Process topology, 11-crate layering, runtime pipelines, invariants, and codebase navigation map.
+- [`docs/adr/`](docs/adr/README.md) — Architecture Decision Records (IPC separation, clean-room AGPL-3.0, Naga shader pipeline, GPUI, Web helper, HDR/VRAM guards, SceneScript sandbox).
+- [`specs/README.md`](specs/README.md) — Clean-room format, shader dialect, Steam Workshop, and compositor specifications.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Development setup (Nix and native Linux), clean-room rules, `compat-scan` regression workflow, and PR checklist.
+- [`SECURITY.md`](SECURITY.md) — Vulnerability disclosure policy and threat model across parsers, SceneScript, IPC, and Steam credentials.
+- [`AGENTS.md`](AGENTS.md) — Engineering boundaries, Design System rules, and pre-commit verification for contributors and AI agents.
 
 ---
 
