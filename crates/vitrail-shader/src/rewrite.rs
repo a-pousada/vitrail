@@ -613,6 +613,11 @@ pub fn rewrite_pair_to_glsl450(
             }
             rewritten_body.push_str("}\n");
         }
+        if rewritten_body.contains("rotateVec2(") && !rewritten_body.contains("vec2 rotateVec2(") {
+            header.push_str(
+                "vec2 rotateVec2(vec2 v, float a) { float s = sin(a); float c = cos(a); return vec2(v.x * c - v.y * s, v.x * s + v.y * c); }\n",
+            );
+        }
         header.push_str(&rewritten_body);
         header
     };

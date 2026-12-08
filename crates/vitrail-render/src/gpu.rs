@@ -7,6 +7,7 @@ use tracing::info;
 pub struct SharedGpuTexture {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    pub extra_views: Vec<wgpu::TextureView>,
     pub tex_width: u32,
     pub tex_height: u32,
     pub img_width: u32,

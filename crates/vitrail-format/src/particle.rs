@@ -149,6 +149,37 @@ pub enum ParticleOperator {
         audio_mode: u32,
         audio_bounds: [f32; 2],
     },
+    CapVelocity {
+        max_speed: f32,
+    },
+    Boids {
+        radius: f32,
+        separation: f32,
+        alignment: f32,
+        cohesion: f32,
+        max_speed: f32,
+    },
+    PlaneCollide {
+        normal: [f32; 3],
+        distance: f32,
+        bounce: f32,
+        behavior: String,
+    },
+    SphereCollide {
+        controlpoint: i32,
+        origin: [f32; 3],
+        radius: f32,
+        bounce: f32,
+        behavior: String,
+    },
+    BoxCollide {
+        controlpoint: i32,
+        origin: [f32; 3],
+        min: [f32; 3],
+        max: [f32; 3],
+        bounce: f32,
+        behavior: String,
+    },
     Unknown(String),
 }
 
@@ -419,6 +450,37 @@ fn parse_operator(v: &Value) -> Option<ParticleOperator> {
             audio_mode: read_u32(m.get("audioprocessingmode"), 0),
             audio_bounds: read_vec2(m.get("audioprocessingbounds"), [0.0, 1.0]),
         },
+        "capvelocity" => ParticleOperator::CapVelocity {
+            max_speed: read_f32(m.get("maxspeed").or_else(|| m.get("maxvelocity")), 500.0).max(0.0),
+        },
+        "boids" => ParticleOperator::Boids {
+            radius: read_f32(m.get("radius").or_else(|| m.get("distance")), 80.0).max(1.0),
+            separation: read_f32(m.get("separation").or_else(|| m.get("avoidance")), 1.0),
+            alignment: read_f32(m.get("alignment"), 0.5),
+            cohesion: read_f32(m.get("cohesion"), 0.5),
+            max_speed: read_f32(m.get("maxspeed"), 300.0).max(1.0),
+        },
+        "planecollide" | "colliderplane" | "plane" => ParticleOperator::PlaneCollide {
+            normal: read_vec3(m.get("plane").or_else(|| m.get("normal")), [0.0, 1.0, 0.0]),
+            distance: read_f32(m.get("distance"), 0.0),
+            bounce: read_f32(m.get("bounce"), 0.6).clamp(0.0, 2.0),
+            behavior: read_str(m.get("behavior"), "bounce"),
+        },
+        "spherecollide" | "collidersphere" => ParticleOperator::SphereCollide {
+            controlpoint: read_i32(m.get("controlpoint"), -1),
+            origin: read_vec3(m.get("origin"), [0.0, 0.0, 0.0]),
+            radius: read_f32(m.get("radius"), 100.0).max(1.0),
+            bounce: read_f32(m.get("bounce"), 0.6).clamp(0.0, 2.0),
+            behavior: read_str(m.get("behavior"), "bounce"),
+        },
+        "boxcollide" | "colliderbox" => ParticleOperator::BoxCollide {
+            controlpoint: read_i32(m.get("controlpoint"), -1),
+            origin: read_vec3(m.get("origin"), [0.0, 0.0, 0.0]),
+            min: read_vec3(m.get("min"), [-100.0, -100.0, -100.0]),
+            max: read_vec3(m.get("max"), [100.0, 100.0, 100.0]),
+            bounce: read_f32(m.get("bounce"), 0.6).clamp(0.0, 2.0),
+            behavior: read_str(m.get("behavior"), "bounce"),
+        },
         other => ParticleOperator::Unknown(other.to_string()),
     })
 }
@@ -494,6 +556,13 @@ fn normalize_color(c: [f32; 3]) -> [f32; 3] {
             c[1].clamp(0.0, 1.0),
             c[2].clamp(0.0, 1.0),
         ]
+    }
+}
+
+fn read_str(v: Option<&Value>, default: &str) -> String {
+    match unwrap_value(v) {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        _ => default.to_string(),
     }
 }
 
@@ -638,5 +707,40 @@ mod tests {
         } else {
             panic!("expected ColorRandom");
         }
+    }
+
+    #[test]
+    fn parses_capvelocity_boids_and_colliders() {
+        let json = r#"{
+            "maxcount": 64,
+            "operator": [
+                { "name": "capvelocity", "maxspeed": 220 },
+                { "name": "boids", "radius": 90, "separation": 1.5, "alignment": 0.4, "cohesion": 0.3, "maxspeed": 180 },
+                { "name": "planecollide", "plane": "0 1 0", "distance": -50, "bounce": 0.7, "behavior": "bounce" },
+                { "name": "spherecollide", "controlpoint": 0, "origin": "10 20 0", "radius": 60, "behavior": "stop" },
+                { "name": "boxcollide", "min": "-40 -40 -40", "max": "40 40 40", "behavior": "kill" }
+            ]
+        }"#;
+        let doc = ParticleDocument::from_json_str(json).expect("parse extended particle ops");
+        assert!(matches!(
+            doc.operators[0],
+            ParticleOperator::CapVelocity { max_speed } if (max_speed - 220.0).abs() < 1e-3
+        ));
+        assert!(matches!(
+            doc.operators[1],
+            ParticleOperator::Boids { radius, .. } if (radius - 90.0).abs() < 1e-3
+        ));
+        assert!(matches!(
+            &doc.operators[2],
+            ParticleOperator::PlaneCollide { distance, behavior, .. } if (*distance + 50.0).abs() < 1e-3 && behavior == "bounce"
+        ));
+        assert!(matches!(
+            &doc.operators[3],
+            ParticleOperator::SphereCollide { controlpoint, radius, behavior, .. } if *controlpoint == 0 && (*radius - 60.0).abs() < 1e-3 && behavior == "stop"
+        ));
+        assert!(matches!(
+            &doc.operators[4],
+            ParticleOperator::BoxCollide { behavior, .. } if behavior == "kill"
+        ));
     }
 }

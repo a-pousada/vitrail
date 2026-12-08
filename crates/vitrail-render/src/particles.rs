@@ -229,6 +229,80 @@ impl ParticleSystemInstance {
         let elapsed = self.elapsed;
         let ptr_scene = self.pointer_scene;
 
+        // 2a. Boids flocking pre-pass (neighbor-capped O(N) scan)
+        for op in &operators {
+            if let ParticleOperator::Boids {
+                radius,
+                separation,
+                alignment,
+                cohesion,
+                max_speed,
+            } = op
+                && self.particles.len() > 1
+            {
+                let snapshot: Vec<([f32; 3], [f32; 3])> =
+                    self.particles.iter().map(|p| (p.pos, p.vel)).collect();
+                let n = snapshot.len();
+                let step = (n / 64).max(1);
+                let r_sq = radius * radius;
+                for (pi, p) in self.particles.iter_mut().enumerate() {
+                    let (px, py, pz) = (p.pos[0], p.pos[1], p.pos[2]);
+                    let mut sep = [0.0f32; 3];
+                    let mut ali = [0.0f32; 3];
+                    let mut coh = [0.0f32; 3];
+                    let mut count = 0.0f32;
+                    let mut j = pi % step;
+                    while j < n {
+                        if j != pi {
+                            let (npos, nvel) = snapshot[j];
+                            let dx = px - npos[0];
+                            let dy = py - npos[1];
+                            let dz = pz - npos[2];
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1e-5 && d2 < r_sq {
+                                let d = d2.sqrt();
+                                let inv = (1.0 - d / *radius) / d;
+                                sep[0] += dx * inv * *radius;
+                                sep[1] += dy * inv * *radius;
+                                sep[2] += dz * inv * *radius;
+                                ali[0] += nvel[0];
+                                ali[1] += nvel[1];
+                                ali[2] += nvel[2];
+                                coh[0] += npos[0];
+                                coh[1] += npos[1];
+                                coh[2] += npos[2];
+                                count += 1.0;
+                            }
+                        }
+                        j += step;
+                    }
+                    if count > 0.0 {
+                        let inv_c = 1.0 / count;
+                        let ax = sep[0] * separation
+                            + (ali[0] * inv_c - p.vel[0]) * alignment
+                            + (coh[0] * inv_c - px) * cohesion;
+                        let ay = sep[1] * separation
+                            + (ali[1] * inv_c - p.vel[1]) * alignment
+                            + (coh[1] * inv_c - py) * cohesion;
+                        let az = sep[2] * separation
+                            + (ali[2] * inv_c - p.vel[2]) * alignment
+                            + (coh[2] * inv_c - pz) * cohesion;
+                        p.vel[0] += ax * dt;
+                        p.vel[1] += ay * dt;
+                        p.vel[2] += az * dt;
+                        let spd = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
+                            .sqrt();
+                        if spd > *max_speed {
+                            let scale = *max_speed / spd;
+                            p.vel[0] *= scale;
+                            p.vel[1] *= scale;
+                            p.vel[2] *= scale;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut i = 0;
         while i < self.particles.len() {
             let p = &mut self.particles[i];
@@ -419,7 +493,124 @@ impl ParticleSystemInstance {
                             p.vel[1] += (dx / dist) * spd * dt;
                         }
                     }
-                    ParticleOperator::Unknown(_) => {}
+                    ParticleOperator::CapVelocity { max_speed } => {
+                        let spd = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
+                            .sqrt();
+                        if spd > *max_speed && spd > 1e-5 {
+                            let scale = *max_speed / spd;
+                            p.vel[0] *= scale;
+                            p.vel[1] *= scale;
+                            p.vel[2] *= scale;
+                        }
+                    }
+                    ParticleOperator::PlaneCollide {
+                        normal,
+                        distance,
+                        bounce,
+                        behavior,
+                    } => {
+                        let nlen =
+                            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                                .sqrt()
+                                .max(1e-5);
+                        let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
+                        let signed_d =
+                            p.pos[0] * n[0] + p.pos[1] * n[1] + p.pos[2] * n[2] - *distance;
+                        if signed_d < 0.0 {
+                            p.pos[0] -= signed_d * n[0];
+                            p.pos[1] -= signed_d * n[1];
+                            p.pos[2] -= signed_d * n[2];
+                            apply_collision_response(p, n, *bounce, behavior);
+                        }
+                    }
+                    ParticleOperator::SphereCollide {
+                        controlpoint,
+                        origin,
+                        radius,
+                        bounce,
+                        behavior,
+                    } => {
+                        let target = resolve_control_point(
+                            *controlpoint,
+                            &controlpoints,
+                            system_origin,
+                            ptr_scene,
+                        );
+                        let cx = target[0] + origin[0];
+                        let cy = target[1] + origin[1];
+                        let cz = target[2] + origin[2];
+                        let dx = p.pos[0] - cx;
+                        let dy = p.pos[1] - cy;
+                        let dz = p.pos[2] - cz;
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist < *radius {
+                            let n = if dist > 1e-4 {
+                                [dx / dist, dy / dist, dz / dist]
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            };
+                            p.pos = [
+                                cx + n[0] * *radius,
+                                cy + n[1] * *radius,
+                                cz + n[2] * *radius,
+                            ];
+                            apply_collision_response(p, n, *bounce, behavior);
+                        }
+                    }
+                    ParticleOperator::BoxCollide {
+                        controlpoint,
+                        origin,
+                        min,
+                        max,
+                        bounce,
+                        behavior,
+                    } => {
+                        let target = resolve_control_point(
+                            *controlpoint,
+                            &controlpoints,
+                            system_origin,
+                            ptr_scene,
+                        );
+                        let bmin = [
+                            target[0] + origin[0] + min[0].min(max[0]),
+                            target[1] + origin[1] + min[1].min(max[1]),
+                            target[2] + origin[2] + min[2].min(max[2]),
+                        ];
+                        let bmax = [
+                            target[0] + origin[0] + min[0].max(max[0]),
+                            target[1] + origin[1] + min[1].max(max[1]),
+                            target[2] + origin[2] + min[2].max(max[2]),
+                        ];
+                        if p.pos[0] > bmin[0]
+                            && p.pos[0] < bmax[0]
+                            && p.pos[1] > bmin[1]
+                            && p.pos[1] < bmax[1]
+                            && p.pos[2] > bmin[2]
+                            && p.pos[2] < bmax[2]
+                        {
+                            let d_left = p.pos[0] - bmin[0];
+                            let d_right = bmax[0] - p.pos[0];
+                            let d_bot = p.pos[1] - bmin[1];
+                            let d_top = bmax[1] - p.pos[1];
+                            let d_near = p.pos[2] - bmin[2];
+                            let d_far = bmax[2] - p.pos[2];
+                            let (n, axis, val) = [
+                                ([-1.0, 0.0, 0.0], 0usize, bmin[0], d_left),
+                                ([1.0, 0.0, 0.0], 0usize, bmax[0], d_right),
+                                ([0.0, -1.0, 0.0], 1usize, bmin[1], d_bot),
+                                ([0.0, 1.0, 0.0], 1usize, bmax[1], d_top),
+                                ([0.0, 0.0, -1.0], 2usize, bmin[2], d_near),
+                                ([0.0, 0.0, 1.0], 2usize, bmax[2], d_far),
+                            ]
+                            .into_iter()
+                            .min_by(|a, b| a.3.total_cmp(&b.3))
+                            .map(|(n, ax, v, _)| (n, ax, v))
+                            .unwrap_or(([0.0, 1.0, 0.0], 1, bmax[1]));
+                            p.pos[axis] = val;
+                            apply_collision_response(p, n, *bounce, behavior);
+                        }
+                    }
+                    ParticleOperator::Boids { .. } | ParticleOperator::Unknown(_) => {}
                 }
             }
 
@@ -673,36 +864,63 @@ impl ParticleSystemInstance {
                 }
             }
             "rope" => {
-                // Connect particles sequentially as a continuous ribbon
-                if self.particles.len() < 2 {
+                // Connect particles sequentially as a continuous ribbon, with optional Catmull-Rom subdivision.
+                let n = self.particles.len();
+                if n < 2 {
                     return;
                 }
-                for win in self.particles.windows(2) {
-                    let a = &win[0];
-                    let b = &win[1];
-                    let dx = b.pos[0] - a.pos[0];
-                    let dy = b.pos[1] - a.pos[1];
-                    let len = dx.hypot(dy).max(1e-4);
-                    let nx = -dy / len;
-                    let ny = dx / len;
-                    let ha = a.size * 0.5;
-                    let hb = b.size * 0.5;
+                let subdiv = renderer.map(|r| r.subdivision).unwrap_or(1).clamp(1, 8) as usize;
+                for idx in 0..(n - 1) {
+                    let p0 = &self.particles[idx.saturating_sub(1)];
+                    let a = &self.particles[idx];
+                    let b = &self.particles[idx + 1];
+                    let p3 = &self.particles[(idx + 2).min(n - 1)];
                     let uv = particle_uv(a, sprite_frames, atlas_size, self.doc.sequencemultiplier);
-                    let col_a = [a.color[0], a.color[1], a.color[2], a.alpha];
-                    let col_b = [b.color[0], b.color[1], b.color[2], b.alpha];
-                    push_ribbon_segment(
-                        out,
-                        [a.pos[0] - nx * ha, a.pos[1] - ny * ha, a.pos[2]],
-                        [a.pos[0] + nx * ha, a.pos[1] + ny * ha, a.pos[2]],
-                        [b.pos[0] + nx * hb, b.pos[1] + ny * hb, b.pos[2]],
-                        [b.pos[0] - nx * hb, b.pos[1] - ny * hb, b.pos[2]],
-                        uv,
-                        col_a,
-                        col_b,
-                    );
+                    for s in 0..subdiv {
+                        let t0 = s as f32 / subdiv as f32;
+                        let t1 = (s + 1) as f32 / subdiv as f32;
+                        let pos_a = if subdiv == 1 {
+                            a.pos
+                        } else {
+                            catmull_rom_vec3(p0.pos, a.pos, b.pos, p3.pos, t0)
+                        };
+                        let pos_b = if subdiv == 1 {
+                            b.pos
+                        } else {
+                            catmull_rom_vec3(p0.pos, a.pos, b.pos, p3.pos, t1)
+                        };
+                        let dx = pos_b[0] - pos_a[0];
+                        let dy = pos_b[1] - pos_a[1];
+                        let len = dx.hypot(dy).max(1e-4);
+                        let nx = -dy / len;
+                        let ny = dx / len;
+                        let ha = (a.size + (b.size - a.size) * t0) * 0.5;
+                        let hb = (a.size + (b.size - a.size) * t1) * 0.5;
+                        let col_a = lerp_rgba(
+                            [a.color[0], a.color[1], a.color[2], a.alpha],
+                            [b.color[0], b.color[1], b.color[2], b.alpha],
+                            t0,
+                        );
+                        let col_b = lerp_rgba(
+                            [a.color[0], a.color[1], a.color[2], a.alpha],
+                            [b.color[0], b.color[1], b.color[2], b.alpha],
+                            t1,
+                        );
+                        push_ribbon_segment(
+                            out,
+                            [pos_a[0] - nx * ha, pos_a[1] - ny * ha, pos_a[2]],
+                            [pos_a[0] + nx * ha, pos_a[1] + ny * ha, pos_a[2]],
+                            [pos_b[0] + nx * hb, pos_b[1] + ny * hb, pos_b[2]],
+                            [pos_b[0] - nx * hb, pos_b[1] - ny * hb, pos_b[2]],
+                            uv,
+                            col_a,
+                            col_b,
+                        );
+                    }
                 }
             }
             "ropetrail" => {
+                let subdiv = renderer.map(|r| r.subdivision).unwrap_or(1).clamp(1, 8) as usize;
                 for p in &self.particles {
                     if p.trail.len() < 2 {
                         emit_sprite_quad(
@@ -717,29 +935,45 @@ impl ParticleSystemInstance {
                     let uv = particle_uv(p, sprite_frames, atlas_size, self.doc.sequencemultiplier);
                     let n = p.trail.len();
                     for seg in 0..(n - 1) {
+                        let p0 = p.trail[seg.saturating_sub(1)];
                         let a = p.trail[seg];
                         let b = p.trail[seg + 1];
-                        let dx = b[0] - a[0];
-                        let dy = b[1] - a[1];
-                        let len = dx.hypot(dy).max(1e-4);
-                        let nx = -dy / len;
-                        let ny = dx / len;
-                        let ta = seg as f32 / (n - 1) as f32;
-                        let tb = (seg + 1) as f32 / (n - 1) as f32;
-                        let ha = p.size * 0.5 * (0.2 + 0.8 * ta);
-                        let hb = p.size * 0.5 * (0.2 + 0.8 * tb);
-                        let col_a = [p.color[0], p.color[1], p.color[2], p.alpha * ta];
-                        let col_b = [p.color[0], p.color[1], p.color[2], p.alpha * tb];
-                        push_ribbon_segment(
-                            out,
-                            [a[0] - nx * ha, a[1] - ny * ha, a[2]],
-                            [a[0] + nx * ha, a[1] + ny * ha, a[2]],
-                            [b[0] + nx * hb, b[1] + ny * hb, b[2]],
-                            [b[0] - nx * hb, b[1] - ny * hb, b[2]],
-                            uv,
-                            col_a,
-                            col_b,
-                        );
+                        let p3 = p.trail[(seg + 2).min(n - 1)];
+                        for s in 0..subdiv {
+                            let u0 = s as f32 / subdiv as f32;
+                            let u1 = (s + 1) as f32 / subdiv as f32;
+                            let pos_a = if subdiv == 1 {
+                                a
+                            } else {
+                                catmull_rom_vec3(p0, a, b, p3, u0)
+                            };
+                            let pos_b = if subdiv == 1 {
+                                b
+                            } else {
+                                catmull_rom_vec3(p0, a, b, p3, u1)
+                            };
+                            let dx = pos_b[0] - pos_a[0];
+                            let dy = pos_b[1] - pos_a[1];
+                            let len = dx.hypot(dy).max(1e-4);
+                            let nx = -dy / len;
+                            let ny = dx / len;
+                            let ta = (seg as f32 + u0) / (n - 1) as f32;
+                            let tb = (seg as f32 + u1) / (n - 1) as f32;
+                            let ha = p.size * 0.5 * (0.2 + 0.8 * ta);
+                            let hb = p.size * 0.5 * (0.2 + 0.8 * tb);
+                            let col_a = [p.color[0], p.color[1], p.color[2], p.alpha * ta];
+                            let col_b = [p.color[0], p.color[1], p.color[2], p.alpha * tb];
+                            push_ribbon_segment(
+                                out,
+                                [pos_a[0] - nx * ha, pos_a[1] - ny * ha, pos_a[2]],
+                                [pos_a[0] + nx * ha, pos_a[1] + ny * ha, pos_a[2]],
+                                [pos_b[0] + nx * hb, pos_b[1] + ny * hb, pos_b[2]],
+                                [pos_b[0] - nx * hb, pos_b[1] - ny * hb, pos_b[2]],
+                                uv,
+                                col_a,
+                                col_b,
+                            );
+                        }
                     }
                 }
             }
@@ -902,6 +1136,49 @@ fn resolve_control_point(
         ];
     }
     system_origin
+}
+
+fn apply_collision_response(p: &mut LiveParticle, normal: [f32; 3], bounce: f32, behavior: &str) {
+    match behavior {
+        "kill" => {
+            p.age = p.lifetime;
+        }
+        "stop" => {
+            p.vel = [0.0; 3];
+        }
+        _ => {
+            let vn = p.vel[0] * normal[0] + p.vel[1] * normal[1] + p.vel[2] * normal[2];
+            if vn < 0.0 {
+                let factor = (1.0 + bounce) * vn;
+                p.vel[0] -= factor * normal[0];
+                p.vel[1] -= factor * normal[1];
+                p.vel[2] -= factor * normal[2];
+            }
+        }
+    }
+}
+
+fn catmull_rom_vec3(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        out[c] = 0.5
+            * ((2.0 * p1[c])
+                + (-p0[c] + p2[c]) * t
+                + (2.0 * p0[c] - 5.0 * p1[c] + 4.0 * p2[c] - p3[c]) * t2
+                + (-p0[c] + 3.0 * p1[c] - 3.0 * p2[c] + p3[c]) * t3);
+    }
+    out
+}
+
+fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
 }
 
 fn remap_unit(v: f32, lo: f32, hi: f32) -> f32 {
@@ -1094,5 +1371,46 @@ mod tests {
         let mut verts = Vec::new();
         inst.build_vertices(&[], [0, 0], &mut verts);
         assert_eq!(verts.len(), inst.alive_count() * 6);
+    }
+
+    #[test]
+    fn capvelocity_plane_collide_boids_and_catmull_rom_rope() {
+        let doc = ParticleDocument::from_json_str(
+            r#"{
+                "maxcount": 8,
+                "emitter": [{ "name": "sphererandom", "instantaneous": 2, "rate": 0, "distancemax": 5 }],
+                "initializer": [
+                    { "name": "lifetimerandom", "min": 5.0, "max": 5.0 },
+                    { "name": "velocityrandom", "min": "500 -300 0", "max": "500 -300 0" }
+                ],
+                "operator": [
+                    { "name": "movement", "gravity": "0 0 0", "drag": 0.0 },
+                    { "name": "capvelocity", "maxspeed": 100.0 },
+                    { "name": "boids", "radius": 80.0, "separation": 5.0, "alignment": 0.0, "cohesion": 0.0, "maxspeed": 100.0 },
+                    { "name": "planecollide", "plane": "0 1 0", "distance": 0.0, "bounce": 0.5, "behavior": "bounce" }
+                ],
+                "renderer": [{ "name": "rope", "subdivision": 4 }]
+            }"#,
+        )
+        .unwrap();
+
+        let mut inst = ParticleSystemInstance::new(doc, 11, ParticleRuntimeOverrides::default());
+        inst.step(
+            0.05,
+            [0.0, 1.0, 0.0],
+            [0.0; 2],
+            &AudioSpectrumFrame::default(),
+            ParticleRuntimeOverrides::default(),
+        );
+        assert_eq!(inst.alive_count(), 2);
+        for p in &inst.particles {
+            let spd = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).sqrt();
+            assert!(spd <= 100.5, "expected capped speed <= 100, got {spd}");
+            assert!(p.pos[1] >= -1e-4, "expected particle above y=0 plane");
+        }
+        let mut verts = Vec::new();
+        inst.build_vertices(&[], [0, 0], &mut verts);
+        // 2 particles => 1 rope segment * 4 Catmull-Rom subdivisions * 6 vertices = 24
+        assert_eq!(verts.len(), 24);
     }
 }

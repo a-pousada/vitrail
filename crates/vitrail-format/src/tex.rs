@@ -32,6 +32,9 @@ pub enum TexFormat {
     Rg88,
     R8,
     Rgba16F,
+    R16F,
+    Bc7,
+    Bc6H,
 }
 
 impl TexFormat {
@@ -44,18 +47,24 @@ impl TexFormat {
             8 => Ok(Self::Rg88),
             9 => Ok(Self::R8),
             10 => Ok(Self::Rgba16F),
+            11 => Ok(Self::R16F),
+            12 => Ok(Self::Bc7),
+            13 => Ok(Self::Bc6H),
             other => Err(TexError::UnsupportedFormat(other)),
         }
     }
 
     pub fn is_block_compressed(self) -> bool {
-        matches!(self, Self::Dxt1 | Self::Dxt3 | Self::Dxt5)
+        matches!(
+            self,
+            Self::Dxt1 | Self::Dxt3 | Self::Dxt5 | Self::Bc7 | Self::Bc6H
+        )
     }
 
     pub fn block_size_bytes(self) -> Option<usize> {
         match self {
             Self::Dxt1 => Some(8),
-            Self::Dxt3 | Self::Dxt5 => Some(16),
+            Self::Dxt3 | Self::Dxt5 | Self::Bc7 | Self::Bc6H => Some(16),
             _ => None,
         }
     }
@@ -120,6 +129,7 @@ pub struct TexImage {
     pub image_width: u32,
     pub image_height: u32,
     pub payload: TexPayload,
+    pub extra_images: Vec<TexPayload>,
     pub spritesheet_frames: Vec<TexSpriteFrame>,
 }
 
@@ -200,6 +210,32 @@ fn looks_like_mp4(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
+fn classify_tex_payload(
+    format: TexFormat,
+    flags: TexFlags,
+    free_image_format: i32,
+    is_video_mp4: bool,
+    mips: Vec<TexMipmap>,
+) -> Result<TexPayload, TexError> {
+    let Some(top_mip) = mips.first() else {
+        return Err(TexError::EmptyPayload);
+    };
+    if is_video_mp4
+        || flags.is_video_texture()
+        || free_image_format == 35
+        || looks_like_mp4(&top_mip.data)
+    {
+        Ok(TexPayload::EmbeddedMp4(top_mip.data.clone()))
+    } else if free_image_format >= 0 {
+        Ok(TexPayload::EmbeddedImage(top_mip.data.clone()))
+    } else {
+        Ok(TexPayload::GpuMipmaps {
+            format,
+            mipmaps: mips,
+        })
+    }
+}
+
 impl TexImage {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TexError> {
         let mut r = Reader::new(bytes);
@@ -229,8 +265,8 @@ impl TexImage {
             false
         };
 
-        let mut first_image_mips: Vec<TexMipmap> = Vec::new();
-        for img_idx in 0..image_count {
+        let mut all_images: Vec<Vec<TexMipmap>> = Vec::with_capacity(image_count);
+        for _ in 0..image_count {
             let mip_count = (r.read_u32()? as usize).min(MAX_TEX_MIPMAPS);
             let mut mips = Vec::with_capacity(mip_count);
             for _ in 0..mip_count {
@@ -263,9 +299,7 @@ impl TexImage {
                     data,
                 });
             }
-            if img_idx == 0 {
-                first_image_mips = mips;
-            }
+            all_images.push(mips);
         }
 
         let mut spritesheet_frames = Vec::new();
@@ -302,29 +336,25 @@ impl TexImage {
                     height,
                 });
             }
-            if image_count > 1 && spritesheet_frames.iter().any(|f| f.image_id == 0) {
-                spritesheet_frames.retain(|f| f.image_id == 0);
-            }
         }
 
-        let Some(top_mip) = first_image_mips.first() else {
-            return Err(TexError::EmptyPayload);
-        };
-
-        let payload = if is_video_mp4
-            || flags.is_video_texture()
-            || free_image_format == 35
-            || looks_like_mp4(&top_mip.data)
-        {
-            TexPayload::EmbeddedMp4(top_mip.data.clone())
-        } else if free_image_format >= 0 {
-            TexPayload::EmbeddedImage(top_mip.data.clone())
-        } else {
-            TexPayload::GpuMipmaps {
-                format,
-                mipmaps: first_image_mips,
+        let mut img_iter = all_images.into_iter();
+        let first_image_mips = img_iter.next().ok_or(TexError::EmptyPayload)?;
+        let payload = classify_tex_payload(
+            format,
+            flags,
+            free_image_format,
+            is_video_mp4,
+            first_image_mips,
+        )?;
+        let mut extra_images = Vec::new();
+        for mips in img_iter {
+            if let Ok(extra) =
+                classify_tex_payload(format, flags, free_image_format, is_video_mp4, mips)
+            {
+                extra_images.push(extra);
             }
-        };
+        }
 
         Ok(Self {
             format,
@@ -334,6 +364,7 @@ impl TexImage {
             image_width,
             image_height,
             payload,
+            extra_images,
             spritesheet_frames,
         })
     }
@@ -366,6 +397,13 @@ pub fn decode_bc_to_rgba8(format: TexFormat, width: u32, height: u32, src: &[u8]
     let w = width.max(1) as usize;
     let h = height.max(1) as usize;
     let mut out = vec![0u8; w * h * 4];
+    if matches!(format, TexFormat::Bc7 | TexFormat::Bc6H) {
+        // Software fallback neutral mid-gray when hardware BC compression is absent.
+        for px in out.as_chunks_mut::<4>().0 {
+            *px = [128, 128, 128, 255];
+        }
+        return out;
+    }
     let bw = w.div_ceil(4);
     let bh = h.div_ceil(4);
     let block_bytes = format.block_size_bytes().unwrap_or(16);
@@ -567,5 +605,67 @@ mod tests {
             TexImage::from_bytes(b"BADM0001\0TEXI0001\0"),
             Err(TexError::InvalidMagic(_))
         ));
+    }
+
+    #[test]
+    fn parses_r16f_bc7_bc6h_and_multi_image_texs() {
+        for (id, expected) in [
+            (11u32, TexFormat::R16F),
+            (12u32, TexFormat::Bc7),
+            (13u32, TexFormat::Bc6H),
+        ] {
+            let block = vec![0u8; 16];
+            let raw = build_synthetic_texb0004(id, 0, 4, 4, -1, false, false, &block);
+            let parsed = TexImage::from_bytes(&raw).expect("parse extended TexFormat");
+            assert_eq!(parsed.format, expected);
+        }
+
+        // Synthetic 2-image TEXB0004 + TEXS0003 spritesheet
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TEXV0005\0");
+        raw.extend_from_slice(b"TEXI0001\0");
+        raw.extend_from_slice(&0u32.to_le_bytes()); // RGBA8888
+        raw.extend_from_slice(&4u32.to_le_bytes()); // IsGif flag
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&0xFF00_0000u32.to_le_bytes());
+
+        raw.extend_from_slice(b"TEXB0004\0");
+        raw.extend_from_slice(&2u32.to_le_bytes()); // image_count = 2
+        raw.extend_from_slice(&(-1i32).to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes()); // is_video_mp4 = 0
+        for px_byte in [0xAAu8, 0x55u8] {
+            raw.extend_from_slice(&1u32.to_le_bytes()); // mip_count
+            raw.extend_from_slice(&4u32.to_le_bytes());
+            raw.extend_from_slice(&4u32.to_le_bytes());
+            let pixels = vec![px_byte; 64];
+            raw.extend_from_slice(&0u32.to_le_bytes()); // is_lz4 = 0
+            raw.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&pixels);
+        }
+
+        raw.extend_from_slice(b"TEXS0003\0");
+        raw.extend_from_slice(&2u32.to_le_bytes()); // frame_count = 2
+        raw.extend_from_slice(&4u32.to_le_bytes()); // sheet_w
+        raw.extend_from_slice(&4u32.to_le_bytes()); // sheet_h
+        for image_id in [0u32, 1u32] {
+            raw.extend_from_slice(&image_id.to_le_bytes());
+            raw.extend_from_slice(&0.1f32.to_le_bytes());
+            raw.extend_from_slice(&0.0f32.to_le_bytes());
+            raw.extend_from_slice(&0.0f32.to_le_bytes());
+            raw.extend_from_slice(&4.0f32.to_le_bytes());
+            raw.extend_from_slice(&0.0f32.to_le_bytes());
+            raw.extend_from_slice(&0.0f32.to_le_bytes());
+            raw.extend_from_slice(&4.0f32.to_le_bytes());
+        }
+
+        let parsed = TexImage::from_bytes(&raw).expect("parse multi-image TEXS");
+        assert_eq!(parsed.extra_images.len(), 1);
+        assert_eq!(parsed.spritesheet_frames.len(), 2);
+        assert_eq!(parsed.spritesheet_frames[0].image_id, 0);
+        assert_eq!(parsed.spritesheet_frames[1].image_id, 1);
     }
 }
