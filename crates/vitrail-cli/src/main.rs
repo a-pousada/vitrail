@@ -119,6 +119,12 @@ enum Command {
         #[arg(long, default_value = "all")]
         output: String,
     },
+    /// Span a single video or scene wallpaper across all connected monitors.
+    Span {
+        path: PathBuf,
+        #[arg(long, default_value = "cover")]
+        fit: VideoFitMode,
+    },
     /// Native Steam authentication (QR/Steam Guard/Keyring) and Workshop 431960 browse/download.
     Steam {
         #[command(subcommand)]
@@ -702,6 +708,7 @@ fn main() -> Result<()> {
                 wallpaper,
                 render_scale: render_scale.unwrap_or(1.0),
                 fps_limit,
+                span_region: None,
             };
 
             match send_request(&socket, &Request::SetOutput { target, assignment })? {
@@ -720,6 +727,86 @@ fn main() -> Result<()> {
                 Response::Ack => println!("Cleared output"),
                 Response::Error { message } => bail!("{message}"),
                 other => bail!("unexpected response: {other:?}"),
+            }
+        }
+        Command::Span { path, fit } => {
+            let status = match send_request(&socket, &Request::GetStatus)? {
+                Response::Status(s) => s,
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            };
+            if status.outputs.is_empty() {
+                bail!("no connected outputs reported by vitraild");
+            }
+            let total_w: f32 = status
+                .outputs
+                .iter()
+                .map(|o| o.logical_size[0].max(1) as f32)
+                .sum::<f32>()
+                .max(1.0);
+            let max_h: f32 = status
+                .outputs
+                .iter()
+                .map(|o| o.logical_size[1].max(1) as f32)
+                .fold(1.0f32, f32::max);
+
+            let is_video = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "mp4" | "webm" | "mkv" | "mov" | "avi"
+                )
+            });
+            let wallpaper = if is_video {
+                WallpaperSpec::Video {
+                    path: path.clone(),
+                    fit,
+                    align_x: 0.5,
+                    align_y: 0.5,
+                    speed: 1.0,
+                    muted: true,
+                    volume: 0.7,
+                }
+            } else {
+                WallpaperSpec::Scene {
+                    path: path.clone(),
+                    fit,
+                    align_x: 0.5,
+                    align_y: 0.5,
+                    properties: BTreeMap::new(),
+                    muted: false,
+                    volume: 1.0,
+                }
+            };
+
+            let mut x_cursor = 0.0f32;
+            for out in &status.outputs {
+                let ow = out.logical_size[0].max(1) as f32;
+                let oh = out.logical_size[1].max(1) as f32;
+                let x0 = (x_cursor / total_w).clamp(0.0, 1.0);
+                let y0 = 0.0;
+                let x1 = ((x_cursor + ow) / total_w).clamp(0.0, 1.0);
+                let y1 = (oh / max_h).clamp(0.0, 1.0);
+                x_cursor += ow;
+                let assignment = OutputAssignment {
+                    wallpaper: wallpaper.clone(),
+                    render_scale: 1.0,
+                    fps_limit: 0,
+                    span_region: Some([x0, y0, x1, y1]),
+                };
+                match send_request(
+                    &socket,
+                    &Request::SetOutput {
+                        target: OutputTarget::Output(out.name.clone()),
+                        assignment,
+                    },
+                )? {
+                    Response::Ack => println!(
+                        "Spanned onto {} ([{:.2}, {:.2}, {:.2}, {:.2}])",
+                        out.name, x0, y0, x1, y1
+                    ),
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected response: {other:?}"),
+                }
             }
         }
         Command::Steam { action } => {

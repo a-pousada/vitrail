@@ -333,6 +333,9 @@ pub struct OutputAssignment {
     pub render_scale: f32,
     /// 0 = native VSync pacing via wl_surface.frame.
     pub fps_limit: u16,
+    /// Optional normalized `[x0, y0, x1, y1]` slice for multi-monitor span mode.
+    #[serde(default)]
+    pub span_region: Option<[f32; 4]>,
 }
 
 impl Default for OutputAssignment {
@@ -341,6 +344,7 @@ impl Default for OutputAssignment {
             wallpaper: WallpaperSpec::default(),
             render_scale: 1.0,
             fps_limit: 0,
+            span_region: None,
         }
     }
 }
@@ -348,6 +352,15 @@ impl Default for OutputAssignment {
 impl OutputAssignment {
     pub fn sanitized(mut self) -> Self {
         self.render_scale = self.render_scale.clamp(0.25, 1.0);
+        if let Some(ref mut r) = self.span_region {
+            for v in r.iter_mut() {
+                *v = if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
         match &mut self.wallpaper {
             WallpaperSpec::Procedural {
                 speed, intensity, ..
@@ -521,6 +534,7 @@ mod tests {
             },
             render_scale: 1.5,
             fps_limit: 0,
+            span_region: None,
         }
         .sanitized();
 
@@ -563,6 +577,7 @@ mod tests {
             },
             render_scale: 1.0,
             fps_limit: 0,
+            span_region: None,
         }
         .sanitized();
         match clamped.wallpaper {

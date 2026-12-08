@@ -225,6 +225,59 @@ pub fn render_inspector(
                         .cloned()
                         .collect()
                 };
+                let presets = app
+                    .property_presets
+                    .get(&entry.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let preset_bar = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .pb_2()
+                    .child(
+                        VitrailButton::new("insp-save-preset", "+ Save Preset")
+                            .size(ButtonSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(cx.listener(|app, _, _window, cx| {
+                                app.save_current_property_preset(cx);
+                            })),
+                    )
+                    .children(presets.into_iter().enumerate().map(|(pi, preset)| {
+                        let apply_name = preset.name.clone();
+                        let del_name = preset.name.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                VitrailButton::new(
+                                    SharedString::from(format!("insp-preset-apply-{pi}")),
+                                    preset.name.clone(),
+                                )
+                                .size(ButtonSize::Sm)
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(cx.listener(
+                                    move |app, _, window, cx| {
+                                        app.apply_property_preset(&apply_name, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                IconButton::new(
+                                    SharedString::from(format!("insp-preset-del-{pi}")),
+                                    LucideIcon::X,
+                                    "Delete preset",
+                                )
+                                .on_click(cx.listener(
+                                    move |app, _, _window, cx| {
+                                        app.delete_property_preset(&del_name, cx);
+                                    },
+                                )),
+                            )
+                    }));
                 let body = if filtered_defs.is_empty() {
                     div()
                         .py_6()
@@ -236,7 +289,12 @@ pub fn render_inspector(
                         .child("No matching properties")
                         .into_any_element()
                 } else {
-                    render_scene_properties(app, &filtered_defs, &vals, cx).into_any_element()
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .child(preset_bar)
+                        .child(render_scene_properties(app, &filtered_defs, &vals, cx))
+                        .into_any_element()
                 };
                 (defs.len(), body)
             }

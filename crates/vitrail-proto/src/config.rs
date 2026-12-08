@@ -1,4 +1,4 @@
-use crate::{OutputAssignment, PauseRules, PlaylistConfig};
+use crate::{OutputAssignment, PauseRules, PlaylistConfig, ScenePropertyValue};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,6 +31,13 @@ pub enum ConfigError {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PropertyPreset {
+    pub name: String,
+    #[serde(default)]
+    pub properties: BTreeMap<String, ScenePropertyValue>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ActiveConfig {
@@ -38,6 +45,7 @@ pub struct ActiveConfig {
     pub default_assignment: OutputAssignment,
     pub per_output: BTreeMap<String, OutputAssignment>,
     pub playlists: PlaylistConfig,
+    pub property_presets: BTreeMap<String, Vec<PropertyPreset>>,
 }
 
 impl ActiveConfig {
@@ -136,7 +144,34 @@ mod tests {
                 },
                 render_scale: 0.75,
                 fps_limit: 60,
+                span_region: None,
             },
+        );
+        cfg.save_atomic(&path).expect("save");
+        let loaded = ActiveConfig::load_or_default(&path).expect("reload");
+        assert_eq!(cfg, loaded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn span_region_and_property_presets_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("vitrail-span-test-{}", std::process::id()));
+        let path = dir.join("active.toml");
+        let mut cfg = ActiveConfig::default();
+        let mut a = OutputAssignment {
+            span_region: Some([0.0, 0.0, 0.65, 1.0]),
+            ..Default::default()
+        };
+        a = a.sanitized();
+        cfg.per_output.insert("DP-2".to_string(), a);
+        let mut props = BTreeMap::new();
+        props.insert("bloom".to_string(), ScenePropertyValue::Bool(true));
+        cfg.property_presets.insert(
+            "3440x1440-scene".to_string(),
+            vec![PropertyPreset {
+                name: "Neon Night".to_string(),
+                properties: props,
+            }],
         );
         cfg.save_atomic(&path).expect("save");
         let loaded = ActiveConfig::load_or_default(&path).expect("reload");

@@ -417,6 +417,7 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                     wallpaper,
                     render_scale: 1.0,
                     fps_limit: 0,
+                    span_region: None,
                 };
                 match send_request(socket, &Request::SetOutput { target, assignment })? {
                     Response::Ack => println!("Applied '{}' to daemon.", entry.title),
