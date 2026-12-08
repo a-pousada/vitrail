@@ -35,10 +35,7 @@ pub fn spawn_audio_activity_monitor(tx: calloop::channel::Sender<PlatformEvent>)
                 return;
             };
 
-            if context
-                .connect(None, ContextFlagSet::NOFAIL, None)
-                .is_err()
-            {
+            if context.connect(None, ContextFlagSet::NOFAIL, None).is_err() {
                 debug!("PulseAudio connect failed; pause_on_audio disabled");
                 return;
             }

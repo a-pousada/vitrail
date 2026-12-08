@@ -1,3 +1,4 @@
+use crate::MediaPlaybackSnapshot;
 use crate::audio_fft::{AudioSpectrumFrame, DemandAudioMonitor};
 use crate::gpu::SharedGpuTexture;
 use crate::particles::{
@@ -5,7 +6,6 @@ use crate::particles::{
     ParticleVertex, generate_soft_radial_glow_rgba,
 };
 use crate::scene_audio::{SceneAudioLease, SceneSoundTrackSpec, SoundPlaybackMode};
-use crate::MediaPlaybackSnapshot;
 use crate::scenescript::{
     ParticleOverrideField, SceneScriptEngine, ScriptBindingSpec, ScriptLayerInit, ScriptTarget,
     ScriptVal,
@@ -2900,7 +2900,11 @@ impl SceneWallpaper {
         if w == 0 || h == 0 {
             return;
         }
-        let max_dim = gpu.device.limits().max_texture_dimension_2d.min(MAX_UPLOAD_RGBA8_DIM);
+        let max_dim = gpu
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_UPLOAD_RGBA8_DIM);
         let (up_w, up_h, up_rgba) = if w > max_dim || h > max_dim {
             let (dw, dh) = scaled_fbo_dims(w, h, max_dim);
             (dw, dh, downscale_rgba8_bilinear(&rgba, w, h, dw, dh))

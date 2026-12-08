@@ -8825,6 +8825,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "libc",
+ "libpulse-binding",
  "parking_lot",
  "raw-window-handle",
  "serde",

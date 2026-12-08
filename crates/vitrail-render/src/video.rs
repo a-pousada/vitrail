@@ -1,5 +1,5 @@
 use crate::scene_audio::{SharedSceneAudioPool, StereoF32Resampler};
-use crate::{GpuContext, WallpaperInstance};
+use crate::{GpuContext, VideoPresentationPath, WallpaperInstance};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use ffmpeg_the_third as ffmpeg;
@@ -993,6 +993,29 @@ struct VideoTextureSet {
     bind_group: wgpu::BindGroup,
 }
 
+#[derive(Debug)]
+pub struct DmaBufPlane {
+    pub fd: std::os::fd::OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+#[derive(Debug)]
+pub struct DmaBufFrameExport {
+    pub drm_format: u32,
+    pub modifier: u64,
+    pub width: u32,
+    pub height: u32,
+    pub planes: Vec<DmaBufPlane>,
+}
+
+/// Returns `true` when zero-copy DMA-BUF presentation can be negotiated for the active decoder
+/// (`vaapi`) and Wayland compositor (`DRM_FORMAT_NV12`). Falls back cleanly to `WgpuBaseline`
+/// on software decode or drivers without compatible DRM-PRIME export.
+pub fn can_use_direct_dmabuf(hw_backend: Option<&str>, compositor_nv12: bool) -> bool {
+    compositor_nv12 && hw_backend.is_some_and(|b| b.eq_ignore_ascii_case("vaapi"))
+}
+
 pub struct VideoWallpaper {
     pool: SharedVideoPool,
     path: PathBuf,
@@ -1003,6 +1026,7 @@ pub struct VideoWallpaper {
     muted: bool,
     volume: f32,
     paused: bool,
+    compositor_dmabuf_nv12: bool,
     stream: Arc<SharedVideoStream>,
     uploaded_seq: u64,
     dirty_params: bool,
@@ -1043,6 +1067,7 @@ impl VideoWallpaper {
             muted: *muted,
             volume: *volume,
             paused: false,
+            compositor_dmabuf_nv12: false,
             stream,
             uploaded_seq: 0,
             dirty_params: true,
@@ -1050,6 +1075,19 @@ impl VideoWallpaper {
             pipeline: None,
             textures: None,
         })
+    }
+
+    pub fn set_compositor_dmabuf_nv12(&mut self, supported: bool) {
+        self.compositor_dmabuf_nv12 = supported;
+    }
+
+    pub fn presentation_path(&self) -> VideoPresentationPath {
+        let backend = self.stream.backend_name();
+        if can_use_direct_dmabuf(Some(backend.as_str()), self.compositor_dmabuf_nv12) {
+            VideoPresentationPath::DirectDmaBuf
+        } else {
+            VideoPresentationPath::WgpuBaseline
+        }
     }
 
     fn ensure_pipeline(&mut self, gpu: &GpuContext, format: wgpu::TextureFormat) {
@@ -1384,7 +1422,14 @@ impl WallpaperInstance for VideoWallpaper {
     }
 
     fn presentation_path_name(&self) -> &'static str {
-        "wgpu-yuv"
+        match self.presentation_path() {
+            VideoPresentationPath::DirectDmaBuf => "direct-dmabuf",
+            VideoPresentationPath::WgpuBaseline => "wgpu-yuv",
+        }
+    }
+
+    fn set_compositor_dmabuf_nv12(&mut self, supported: bool) {
+        self.compositor_dmabuf_nv12 = supported;
     }
 
     fn update(&mut self, _dt: Duration, _target_pointer: [f32; 2]) {}
@@ -1609,5 +1654,13 @@ mod tests {
         let src = [0x00, 0xAB, 0xC0, 0x34, 0xFF, 0xFF]; // stride = 6 bytes, 2 samples
         let packed = pack_p010le_plane_to_8bit(&src, 6, 2, 1);
         assert_eq!(packed, vec![0xAB, 0x34]);
+    }
+
+    #[test]
+    fn direct_dmabuf_requires_vaapi_and_compositor_nv12() {
+        assert!(can_use_direct_dmabuf(Some("vaapi"), true));
+        assert!(!can_use_direct_dmabuf(Some("vaapi"), false));
+        assert!(!can_use_direct_dmabuf(Some("software"), true));
+        assert!(!can_use_direct_dmabuf(None, true));
     }
 }

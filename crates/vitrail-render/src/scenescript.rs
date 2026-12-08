@@ -2291,10 +2291,13 @@ mod tests {
             art_url: "file:///tmp/cover.png".into(),
         };
         engine.update_media(&snap);
-        let out = engine.step(0.016, 0.016, [0.0; 2], [0.5; 2], &AudioSpectrumFrame::default());
-        assert_eq!(
-            out.layers[0].text.as_deref(),
-            Some("Resonance [HOME]")
+        let out = engine.step(
+            0.016,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
         );
+        assert_eq!(out.layers[0].text.as_deref(), Some("Resonance [HOME]"));
     }
 }

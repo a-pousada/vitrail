@@ -57,6 +57,8 @@ pub trait WallpaperInstance: Send {
 
     fn update_media_state(&mut self, _media: &MediaPlaybackSnapshot) {}
 
+    fn set_compositor_dmabuf_nv12(&mut self, _supported: bool) {}
+
     fn set_paused(&mut self, _paused: bool) {}
 
     fn on_pointer_click(&mut self, _normalized: [f32; 2]) {}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Vitrail Wayland/X11 Wallpaper Daemon
+Documentation=https://github.com/a-pousada/vitrail
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/vitraild
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

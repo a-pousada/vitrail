@@ -169,11 +169,15 @@ fn spec_same_wgpu_kind(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
 fn create_wgpu_wallpaper_instance(
     spec: &WallpaperSpec,
     video_pool: &SharedVideoPool,
+    dmabuf_nv12: bool,
 ) -> Box<dyn WallpaperInstance> {
     match spec {
         WallpaperSpec::Procedural { .. } => Box::new(ProceduralWallpaper::from_spec(spec)),
         WallpaperSpec::Video { .. } => match VideoWallpaper::from_spec(spec, video_pool) {
-            Ok(v) => Box::new(v),
+            Ok(mut v) => {
+                v.set_compositor_dmabuf_nv12(dmabuf_nv12);
+                Box::new(v)
+            }
             Err(err) => {
                 warn!(%err, "failed to create VideoWallpaper; falling back to procedural");
                 Box::new(ProceduralWallpaper::from_spec(&WallpaperSpec::default()))
@@ -609,6 +613,10 @@ impl DaemonState {
             self.render_outputs.remove(key);
         }
 
+        let dmabuf_nv12 = match &self.display {
+            DisplayBackend::Wayland(wl) => wl.supports_dmabuf_nv12(),
+            DisplayBackend::X11(_) => false,
+        };
         if let Some(ro) = self.render_outputs.get_mut(key) {
             if let OutputRenderBackend::Wgpu {
                 gpu_surface,
@@ -617,8 +625,11 @@ impl DaemonState {
             {
                 if !spec_same_wgpu_kind(&ro.assignment.wallpaper, &assignment.wallpaper) {
                     instance.release_gpu_resources();
-                    *instance =
-                        create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+                    *instance = create_wgpu_wallpaper_instance(
+                        &assignment.wallpaper,
+                        &self.video_pool,
+                        dmabuf_nv12,
+                    );
                     instance.update_media_state(&self.last_media);
                 } else {
                     instance.apply_spec(&assignment.wallpaper);
@@ -653,8 +664,11 @@ impl DaemonState {
                     }
                 };
 
-            let mut instance =
-                create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+            let mut instance = create_wgpu_wallpaper_instance(
+                &assignment.wallpaper,
+                &self.video_pool,
+                dmabuf_nv12,
+            );
             instance.set_paused(paused);
             instance.update_media_state(&self.last_media);
 
