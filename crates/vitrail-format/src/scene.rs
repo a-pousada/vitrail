@@ -492,7 +492,7 @@ pub struct OrthoProjection {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SceneGeneral {
     pub orthogonalprojection: Option<OrthoProjection>,
@@ -516,6 +516,252 @@ pub struct SceneGeneral {
     pub bloomstrength: SceneValue<f32>,
     #[serde(deserialize_with = "deserialize_f32_flexible", default)]
     pub bloomthreshold: SceneValue<f32>,
+    pub perspective: bool,
+    #[serde(default = "default_fov")]
+    pub fov: f32,
+    #[serde(default = "default_nearz")]
+    pub nearz: f32,
+    #[serde(default = "default_farz")]
+    pub farz: f32,
+    #[serde(deserialize_with = "deserialize_vec3_or_default_ambient", default = "default_ambient")]
+    pub ambientcolor: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_skylight", default = "default_skylight")]
+    pub skylightcolor: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub fogcolor: [f32; 3],
+    pub fogstart: f32,
+    pub fogend: f32,
+}
+
+fn default_fov() -> f32 {
+    50.0
+}
+fn default_nearz() -> f32 {
+    0.01
+}
+fn default_farz() -> f32 {
+    10000.0
+}
+fn default_ambient() -> [f32; 3] {
+    [0.2, 0.2, 0.2]
+}
+fn default_skylight() -> [f32; 3] {
+    [0.3, 0.3, 0.3]
+}
+fn default_up() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn deserialize_vec3_with_fallback<'de, D>(
+    deserializer: D,
+    fallback: [f32; 3],
+) -> Result<[f32; 3], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::String(s) => Ok(parse_vec3(&s, fallback)),
+        Value::Array(arr) if arr.len() >= 3 => Ok([
+            arr[0].as_f64().unwrap_or(fallback[0] as f64) as f32,
+            arr[1].as_f64().unwrap_or(fallback[1] as f64) as f32,
+            arr[2].as_f64().unwrap_or(fallback[2] as f64) as f32,
+        ]),
+        Value::Object(m) => {
+            if let Some(v) = m.get("value").and_then(Value::as_str) {
+                Ok(parse_vec3(v, fallback))
+            } else {
+                Ok(fallback)
+            }
+        }
+        _ => Ok(fallback),
+    }
+}
+
+fn deserialize_vec3_or_default_ambient<'de, D>(d: D) -> Result<[f32; 3], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_vec3_with_fallback(d, default_ambient())
+}
+
+fn deserialize_vec3_or_default_skylight<'de, D>(d: D) -> Result<[f32; 3], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_vec3_with_fallback(d, default_skylight())
+}
+
+fn deserialize_vec3_or_default_zero<'de, D>(d: D) -> Result<[f32; 3], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_vec3_with_fallback(d, [0.0, 0.0, 0.0])
+}
+
+fn deserialize_vec3_or_default_up<'de, D>(d: D) -> Result<[f32; 3], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_vec3_with_fallback(d, default_up())
+}
+
+fn deserialize_vec3_or_default_one<'de, D>(d: D) -> Result<[f32; 3], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_vec3_with_fallback(d, [1.0, 1.0, 1.0])
+}
+
+impl Default for SceneGeneral {
+    fn default() -> Self {
+        Self {
+            orthogonalprojection: None,
+            clearcolor: SceneValue::default(),
+            cameraparallax: SceneValue::default(),
+            cameraparallaxamount: SceneValue::default(),
+            cameraparallaxdelay: SceneValue::default(),
+            cameraparallaxmouseinfluence: SceneValue::default(),
+            camerashake: SceneValue::default(),
+            camerashakeamplitude: SceneValue::default(),
+            camerashakeroughness: SceneValue::default(),
+            camerashakespeed: SceneValue::default(),
+            bloom: SceneValue::default(),
+            bloomstrength: SceneValue::default(),
+            bloomthreshold: SceneValue::default(),
+            perspective: false,
+            fov: default_fov(),
+            nearz: default_nearz(),
+            farz: default_farz(),
+            ambientcolor: default_ambient(),
+            skylightcolor: default_skylight(),
+            fogcolor: [0.0, 0.0, 0.0],
+            fogstart: 0.0,
+            fogend: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SceneCameraKeyframe {
+    pub time: f32,
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub eye: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub center: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_up", default = "default_up")]
+    pub up: [f32; 3],
+}
+
+impl Default for SceneCameraKeyframe {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            eye: [0.0, 0.0, 100.0],
+            center: [0.0, 0.0, 0.0],
+            up: default_up(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SceneCameraPath {
+    pub name: String,
+    pub duration: f32,
+    #[serde(default)]
+    pub keyframes: Vec<SceneCameraKeyframe>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SceneCamera {
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub eye: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub center: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_up", default = "default_up")]
+    pub up: [f32; 3],
+    #[serde(default = "default_fov")]
+    pub fov: f32,
+    #[serde(default = "default_nearz")]
+    pub nearz: f32,
+    #[serde(default = "default_farz")]
+    pub farz: f32,
+    #[serde(default)]
+    pub paths: Vec<SceneCameraPath>,
+}
+
+impl Default for SceneCamera {
+    fn default() -> Self {
+        Self {
+            eye: [0.0, 0.0, 100.0],
+            center: [0.0, 0.0, 0.0],
+            up: default_up(),
+            fov: default_fov(),
+            nearz: default_nearz(),
+            farz: default_farz(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SceneLightKind {
+    #[default]
+    Point,
+    Spot,
+    Directional,
+    Tube,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SceneLight {
+    pub name: String,
+    #[serde(rename = "light")]
+    pub kind: SceneLightKind,
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub origin: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
+    pub angles: [f32; 3],
+    #[serde(deserialize_with = "deserialize_vec3_or_default_one", default = "default_white")]
+    pub color: [f32; 3],
+    #[serde(default = "default_fbo_scale")]
+    pub intensity: f32,
+    #[serde(default = "default_light_radius")]
+    pub radius: f32,
+    #[serde(default = "default_cone_angle")]
+    pub cone_angle: f32,
+    pub cast_shadows: bool,
+}
+
+fn default_white() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_light_radius() -> f32 {
+    500.0
+}
+fn default_cone_angle() -> f32 {
+    45.0
+}
+
+impl Default for SceneLight {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: SceneLightKind::Point,
+            origin: [0.0, 0.0, 0.0],
+            angles: [0.0, 0.0, 0.0],
+            color: default_white(),
+            intensity: 1.0,
+            radius: default_light_radius(),
+            cone_angle: default_cone_angle(),
+            cast_shadows: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -682,6 +928,9 @@ impl SceneObject {
 #[serde(default)]
 pub struct SceneDocument {
     pub general: SceneGeneral,
+    pub camera: Option<SceneCamera>,
+    #[serde(default)]
+    pub lights: Vec<SceneLight>,
     #[serde(default)]
     pub objects: Vec<SceneObject>,
 }
@@ -1051,5 +1300,55 @@ mod tests {
         let back = resolve_shader_constant_animated(&raw_const, &props, 2.0).unwrap();
         assert!((mid[0] - 0.8).abs() < 1e-4);
         assert!((back[0] - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_3d_camera_paths_lights_and_fog() {
+        let json = r#"{
+            "general": {
+                "perspective": true,
+                "fov": 60.0,
+                "nearz": 0.1,
+                "farz": 5000.0,
+                "ambientcolor": "0.1 0.15 0.2",
+                "skylightcolor": "0.4 0.5 0.6",
+                "fogcolor": "0.05 0.06 0.08",
+                "fogstart": 50.0,
+                "fogend": 900.0
+            },
+            "camera": {
+                "eye": "0 20 120",
+                "center": "0 0 0",
+                "up": "0 1 0",
+                "fov": 60.0,
+                "paths": [
+                    {
+                        "name": "orbit",
+                        "duration": 10.0,
+                        "keyframes": [
+                            { "time": 0.0, "eye": "0 20 120", "center": "0 0 0", "up": "0 1 0" },
+                            { "time": 10.0, "eye": "120 20 0", "center": "0 0 0", "up": "0 1 0" }
+                        ]
+                    }
+                ]
+            },
+            "lights": [
+                { "name": "key", "light": "directional", "color": "1 0.9 0.8", "intensity": 2.0, "cast_shadows": true },
+                { "name": "fill", "light": "point", "origin": "10 30 20", "radius": 400.0 },
+                { "name": "rim", "light": "spot", "cone_angle": 30.0 },
+                { "name": "neon", "light": "tube" }
+            ]
+        }"#;
+        let doc: SceneDocument = parse_json_lenient(json).expect("3d scene parse");
+        assert!(doc.general.perspective);
+        assert!((doc.general.fov - 60.0).abs() < 1e-4);
+        assert!((doc.general.fogend - 900.0).abs() < 1e-4);
+        let cam = doc.camera.expect("camera");
+        assert_eq!(cam.paths.len(), 1);
+        assert_eq!(cam.paths[0].keyframes.len(), 2);
+        assert_eq!(doc.lights.len(), 4);
+        assert_eq!(doc.lights[0].kind, SceneLightKind::Directional);
+        assert!(doc.lights[0].cast_shadows);
+        assert_eq!(doc.lights[3].kind, SceneLightKind::Tube);
     }
 }

@@ -85,21 +85,31 @@ vec2 mix(vec2 a, float b, float t) { return mix(a, vec2(b), t); }
 vec3 mix(vec3 a, float b, float t) { return mix(a, vec3(b), t); }
 vec4 mix(vec4 a, float b, float t) { return mix(a, vec4(b), t); }
 
-// Clean-room fallback when a scene shader calls PerformLighting_V1 without base lighting stdlib
+// Clean-room hemisphere + directional Lambert/Blinn-Phong fallback for LightingV1
+vec3 _vitrail_lighting_v1(vec3 normal, vec3 worldPos, vec3 viewDir) {
+    vec3 n = normalize(normal);
+    float hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 ambient = mix(vec3(0.22), vec3(0.35), hemi);
+    vec3 lightDir = normalize(vec3(0.35, 0.75, 0.55));
+    float ndotl = max(dot(n, lightDir), 0.0);
+    vec3 halfVec = normalize(lightDir + normalize(viewDir));
+    float spec = pow(max(dot(n, halfVec), 0.0), 24.0) * 0.18;
+    return ambient + vec3(ndotl * 0.65 + spec);
+}
 vec3 PerformLighting_V1(vec3 normal, vec3 worldPos, vec3 viewDir) {
-    return vec3(1.0);
+    return _vitrail_lighting_v1(normal, worldPos, viewDir);
 }
 vec3 PerformLighting_V1(vec3 normal, vec3 worldPos) {
-    return vec3(1.0);
+    return _vitrail_lighting_v1(normal, worldPos, vec3(0.0, 0.0, 1.0));
 }
 vec3 PerformLighting_V1(vec3 normal, vec3 worldPos, vec3 viewDir, float shadow) {
-    return vec3(1.0);
+    return _vitrail_lighting_v1(normal, worldPos, viewDir) * clamp(shadow, 0.0, 1.0);
 }
 vec3 PerformLighting_V1(vec3 normal, vec3 worldPos, vec3 viewDir, vec3 albedo, float shadow) {
-    return albedo;
+    return albedo * _vitrail_lighting_v1(normal, worldPos, viewDir) * clamp(shadow, 0.0, 1.0);
 }
 vec3 PerformLighting_V1(vec3 normal, vec3 worldPos, vec3 viewDir, vec3 albedo, float roughness, float metallic) {
-    return albedo;
+    return albedo * _vitrail_lighting_v1(normal, worldPos, viewDir);
 }
 
 float frac(float x) { return fract(x); }
@@ -498,5 +508,14 @@ vec3 ComputePBRSpecular(vec3 n, vec3 v, vec3 l, vec3 f0, float roughness) {
     vec3 f = FresnelSchlick(max(dot(h, v), 0.0), f0);
     float denom = max(4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0), 0.001);
     return (ndf * g * f) / denom;
+}
+
+vec3 ApplyDepthFog(vec3 color, vec3 fogColor, float dist, float fogStart, float fogEnd) {
+    float f = clamp((dist - fogStart) / max(fogEnd - fogStart, 0.0001), 0.0, 1.0);
+    return mix(color, fogColor, f);
+}
+
+float ComputeShadowAttenuation(float depthSample, float fragDepth, float bias) {
+    return (fragDepth - bias <= depthSample) ? 1.0 : 0.25;
 }
 "#;

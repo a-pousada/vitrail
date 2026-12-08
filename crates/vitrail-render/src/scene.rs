@@ -441,6 +441,7 @@ struct SceneGpuState {
     _fallback_black_tex: wgpu::Texture,
     textures: HashMap<String, GpuTexEntry>,
     scene_fbo: RenderTargetTex,
+    _depth_tex: Option<RenderTargetTex>,
     ping_a: RenderTargetTex,
     ping_b: RenderTargetTex,
     named_effect_fbos: HashMap<String, RenderTargetTex>,
@@ -3587,6 +3588,33 @@ impl SceneWallpaper {
             }
         }
 
+        let depth_tex = if self.scene.general.perspective || self.scene.camera.is_some() {
+            let dt = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("vitrail-scene-depth32"),
+                size: wgpu::Extent3d {
+                    width: self.ortho_width.max(1),
+                    height: self.ortho_height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = dt.create_view(&wgpu::TextureViewDescriptor::default());
+            Some(RenderTargetTex {
+                _texture: dt,
+                view,
+                width: self.ortho_width.max(1),
+                height: self.ortho_height.max(1),
+            })
+        } else {
+            None
+        };
+
         self.gpu = Some(SceneGpuState {
             quad_vb,
             ndc_vb,
@@ -3620,6 +3648,7 @@ impl SceneWallpaper {
             _fallback_black_tex: fallback_black_tex,
             textures,
             scene_fbo,
+            _depth_tex: depth_tex,
             ping_a,
             ping_b,
             named_effect_fbos,

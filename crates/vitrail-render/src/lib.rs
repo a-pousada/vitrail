@@ -3,6 +3,7 @@ pub mod gpu;
 pub mod particles;
 pub mod procedural;
 pub mod scene;
+pub mod scene3d;
 pub mod scene_audio;
 pub mod scenescript;
 pub mod surface;

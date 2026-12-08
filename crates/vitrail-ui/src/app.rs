@@ -143,6 +143,7 @@ pub struct VitrailApp {
     pub(crate) scene_slider_states: HashMap<String, Entity<SliderState>>,
     pub(crate) scene_color_pickers: HashMap<String, Entity<ColorPickerState>>,
     pub(crate) scene_text_inputs: HashMap<String, Entity<InputState>>,
+    pub(crate) property_presets: BTreeMap<String, Vec<vitrail_proto::config::PropertyPreset>>,
     scene_prop_subscriptions: Vec<Subscription>,
     prop_debounce_task: Option<Task<()>>,
 
@@ -327,10 +328,11 @@ impl VitrailApp {
         });
 
         let workshop = WorkshopState::new(window, cx, &mut subscriptions);
-        let playlist_config =
+        let active_cfg =
             vitrail_proto::ActiveConfig::load_or_default(&vitrail_proto::default_config_path())
-                .map(|c| c.playlists)
                 .unwrap_or_default();
+        let playlist_config = active_cfg.playlists;
+        let property_presets = active_cfg.property_presets;
 
         let mut app = Self {
             root_focus,
@@ -387,6 +389,7 @@ impl VitrailApp {
             scene_slider_states: HashMap::new(),
             scene_color_pickers: HashMap::new(),
             scene_text_inputs: HashMap::new(),
+            property_presets,
             scene_prop_subscriptions: Vec::new(),
             prop_debounce_task: None,
             workshop,
@@ -1012,6 +1015,72 @@ impl VitrailApp {
             _ => {}
         }
         cx.notify();
+    }
+
+    pub(crate) fn save_current_property_preset(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        let props = self.inspected_scene_values();
+        let list = self.property_presets.entry(entry.id.clone()).or_default();
+        let next_idx = list.len() + 1;
+        let name = format!("Preset {next_idx}");
+        list.push(vitrail_proto::config::PropertyPreset {
+            name,
+            properties: props,
+        });
+        self.persist_property_presets();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_property_preset(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        let Some(preset_props) = self
+            .property_presets
+            .get(&entry.id)
+            .and_then(|list| list.iter().find(|p| p.name == name))
+            .map(|p| p.properties.clone())
+        else {
+            return;
+        };
+        self.staged_scene_props = preset_props.clone();
+        if self.entry_matches_editing(&entry)
+            && let WallpaperSpec::Scene { properties, .. } = &mut self.editing_assignment.wallpaper
+        {
+            *properties = preset_props;
+            self.push_assignment();
+        }
+        self.rebuild_inspected_controls(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn delete_property_preset(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        if let Some(list) = self.property_presets.get_mut(&entry.id) {
+            list.retain(|p| p.name != name);
+            if list.is_empty() {
+                self.property_presets.remove(&entry.id);
+            }
+            self.persist_property_presets();
+            cx.notify();
+        }
+    }
+
+    fn persist_property_presets(&self) {
+        let cfg_path = vitrail_proto::default_config_path();
+        if let Ok(mut cfg) = vitrail_proto::ActiveConfig::load_or_default(&cfg_path) {
+            cfg.property_presets = self.property_presets.clone();
+            let _ = cfg.save_atomic(&cfg_path);
+        }
     }
 
     fn schedule_debounced_push(&mut self, cx: &mut Context<Self>) {
