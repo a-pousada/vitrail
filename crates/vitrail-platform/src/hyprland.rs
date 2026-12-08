@@ -477,6 +477,7 @@ mod tests {
             pause_on_maximize: true,
             throttle_occupied_fps: 15,
             hyprland_background_parallax: true,
+            ..PauseRules::default()
         };
 
         // Empty workspace on DP-1 -> Active

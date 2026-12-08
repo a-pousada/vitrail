@@ -31,6 +31,19 @@ pub enum VideoPresentationPath {
     DirectDmaBuf,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaPlaybackSnapshot {
+    pub enabled: bool,
+    pub playback_state: u32,
+    pub title: String,
+    pub artist: String,
+    pub album_title: String,
+    pub album_artist: String,
+    pub genres: String,
+    pub content_type: String,
+    pub art_url: String,
+}
+
 /// Unified renderer interface implemented by procedural shaders (M1),
 /// video wallpapers (M2), 2D/3D scenes (M3), and external Web helpers (M6).
 pub trait WallpaperInstance: Send {
@@ -41,6 +54,10 @@ pub trait WallpaperInstance: Send {
     fn needs_pointer(&self) -> bool;
 
     fn apply_spec(&mut self, spec: &WallpaperSpec);
+
+    fn update_media_state(&mut self, _media: &MediaPlaybackSnapshot) {}
+
+    fn set_compositor_dmabuf_nv12(&mut self, _supported: bool) {}
 
     fn set_paused(&mut self, _paused: bool) {}
 

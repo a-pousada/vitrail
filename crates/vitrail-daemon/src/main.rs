@@ -18,10 +18,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
+use vitrail_platform::audio_monitor::spawn_audio_activity_monitor;
 use vitrail_platform::compositor::ActiveCompositor;
 use vitrail_platform::hyprland::{HyprlandEndpoints, spawn_hyprland_observer};
 use vitrail_platform::logind::spawn_logind_observers;
+use vitrail_platform::mpris::spawn_mpris_observer;
 use vitrail_platform::niri::{NiriEndpoints, spawn_niri_observer};
+use vitrail_platform::power::is_on_battery;
 use vitrail_platform::sway::{SwayEndpoints, spawn_sway_observer};
 use vitrail_platform::wayland::{WaylandAppState, WaylandEvent};
 use vitrail_platform::x11::{X11AppState, X11Event};
@@ -32,8 +35,8 @@ use vitrail_proto::{
     default_config_path, default_socket_path, read_frame, send_request, write_frame,
 };
 use vitrail_render::{
-    DemandAudioMonitor, GpuContext, OutputGpuSurface, ProceduralWallpaper, SceneWallpaper,
-    SharedVideoPool, VideoWallpaper, WallpaperInstance,
+    DemandAudioMonitor, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface, ProceduralWallpaper,
+    SceneWallpaper, SharedVideoPool, VideoWallpaper, WallpaperInstance,
 };
 use web_host::WebHelperController;
 
@@ -166,11 +169,15 @@ fn spec_same_wgpu_kind(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
 fn create_wgpu_wallpaper_instance(
     spec: &WallpaperSpec,
     video_pool: &SharedVideoPool,
+    dmabuf_nv12: bool,
 ) -> Box<dyn WallpaperInstance> {
     match spec {
         WallpaperSpec::Procedural { .. } => Box::new(ProceduralWallpaper::from_spec(spec)),
         WallpaperSpec::Video { .. } => match VideoWallpaper::from_spec(spec, video_pool) {
-            Ok(v) => Box::new(v),
+            Ok(mut v) => {
+                v.set_compositor_dmabuf_nv12(dmabuf_nv12);
+                Box::new(v)
+            }
             Err(err) => {
                 warn!(%err, "failed to create VideoWallpaper; falling back to procedural");
                 Box::new(ProceduralWallpaper::from_spec(&WallpaperSpec::default()))
@@ -204,6 +211,10 @@ struct DaemonState {
     socket_path: PathBuf,
     session_locked: bool,
     system_suspending: bool,
+    external_audio_active: bool,
+    on_battery: bool,
+    user_idle: bool,
+    last_media: MediaPlaybackSnapshot,
     global_paused_override: Option<bool>,
     subscribers: Vec<UnixStream>,
     playlists: PlaylistScheduler,
@@ -224,6 +235,12 @@ impl DaemonState {
             return OutputPowerPolicy::Suspended;
         }
         if self.session_locked || self.global_paused_override == Some(true) {
+            return OutputPowerPolicy::Paused;
+        }
+        if (self.config.rules.pause_on_audio && self.external_audio_active)
+            || (self.config.rules.pause_on_battery && self.on_battery)
+            || (self.config.rules.idle_timeout_secs > 0 && self.user_idle)
+        {
             return OutputPowerPolicy::Paused;
         }
         if self.global_paused_override == Some(false) {
@@ -434,6 +451,12 @@ impl DaemonState {
                         WaylandEvent::ToplevelsChanged => {
                             toplevels_changed = true;
                         }
+                        WaylandEvent::IdleChanged(idle) => {
+                            if self.user_idle != idle {
+                                self.user_idle = idle;
+                                toplevels_changed = true;
+                            }
+                        }
                     }
                 }
 
@@ -590,6 +613,10 @@ impl DaemonState {
             self.render_outputs.remove(key);
         }
 
+        let dmabuf_nv12 = match &self.display {
+            DisplayBackend::Wayland(wl) => wl.supports_dmabuf_nv12(),
+            DisplayBackend::X11(_) => false,
+        };
         if let Some(ro) = self.render_outputs.get_mut(key) {
             if let OutputRenderBackend::Wgpu {
                 gpu_surface,
@@ -598,8 +625,12 @@ impl DaemonState {
             {
                 if !spec_same_wgpu_kind(&ro.assignment.wallpaper, &assignment.wallpaper) {
                     instance.release_gpu_resources();
-                    *instance =
-                        create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+                    *instance = create_wgpu_wallpaper_instance(
+                        &assignment.wallpaper,
+                        &self.video_pool,
+                        dmabuf_nv12,
+                    );
+                    instance.update_media_state(&self.last_media);
                 } else {
                     instance.apply_spec(&assignment.wallpaper);
                 }
@@ -633,9 +664,13 @@ impl DaemonState {
                     }
                 };
 
-            let mut instance =
-                create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+            let mut instance = create_wgpu_wallpaper_instance(
+                &assignment.wallpaper,
+                &self.video_pool,
+                dmabuf_nv12,
+            );
             instance.set_paused(paused);
+            instance.update_media_state(&self.last_media);
 
             info!(
                 output = %metrics.name,
@@ -1064,6 +1099,39 @@ impl DaemonState {
                 self.apply_config_to_outputs();
                 self.broadcast_status();
             }
+            PlatformEvent::ExternalAudioActiveChanged(active) => {
+                if self.external_audio_active != active {
+                    self.external_audio_active = active;
+                    self.refresh_all_policies();
+                }
+            }
+            PlatformEvent::BatteryStateChanged(bat) => {
+                if self.on_battery != bat {
+                    self.on_battery = bat;
+                    self.refresh_all_policies();
+                }
+            }
+            PlatformEvent::MprisChanged(mpris) => {
+                let media = MediaPlaybackSnapshot {
+                    enabled: mpris.enabled,
+                    playback_state: mpris.playback_state,
+                    title: mpris.title,
+                    artist: mpris.artist,
+                    album_title: mpris.album_title,
+                    album_artist: mpris.album_artist,
+                    genres: mpris.genres,
+                    content_type: mpris.content_type,
+                    art_url: mpris.art_url,
+                };
+                if self.last_media != media {
+                    self.last_media = media;
+                    for ro in self.render_outputs.values_mut() {
+                        if let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend {
+                            instance.update_media_state(&self.last_media);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1199,7 +1267,14 @@ impl DaemonState {
                 Response::Ack
             }
             Request::SetRules { rules } => {
+                let idle_secs = rules.idle_timeout_secs;
                 self.config.rules = rules;
+                if let DisplayBackend::Wayland(wl) = &mut self.display {
+                    wl.set_idle_timeout(idle_secs);
+                }
+                if idle_secs == 0 {
+                    self.user_idle = false;
+                }
                 if let Err(err) = self.config.save_atomic(&self.config_path) {
                     warn!(%err, "failed to persist active.toml");
                 }
@@ -1455,7 +1530,9 @@ fn main() -> Result<()> {
         }
         ActiveCompositor::WaylandGeneric { .. } | ActiveCompositor::X11Generic { .. } => {}
     }
-    spawn_logind_observers(platform_tx);
+    spawn_logind_observers(platform_tx.clone());
+    spawn_audio_activity_monitor(platform_tx.clone());
+    spawn_mpris_observer(platform_tx);
 
     loop_handle
         .insert_source(platform_rx, |event, _, state: &mut DaemonState| {
@@ -1493,11 +1570,16 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("registering signal source: {e}"))?;
 
-    // Lightweight 1 Hz telemetry + playlist scheduler tick.
+    // Lightweight 1 Hz telemetry + battery status check + playlist scheduler tick.
     loop_handle
         .insert_source(
             Timer::from_duration(Duration::from_secs(1)),
             |_, _, state: &mut DaemonState| {
+                let bat = is_on_battery();
+                if state.on_battery != bat {
+                    state.on_battery = bat;
+                    state.refresh_all_policies();
+                }
                 let global_paused = state.session_locked
                     || state.system_suspending
                     || state.global_paused_override == Some(true);
@@ -1539,6 +1621,8 @@ fn main() -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("registering web helper feeder timer: {e}"))?;
 
+    let initial_idle_secs = config.rules.idle_timeout_secs;
+    let initial_on_battery = is_on_battery();
     let mut state = DaemonState {
         render_outputs: HashMap::new(),
         gpu: None,
@@ -1552,6 +1636,10 @@ fn main() -> Result<()> {
         socket_path: socket_path.clone(),
         session_locked: false,
         system_suspending: false,
+        external_audio_active: false,
+        on_battery: initial_on_battery,
+        user_idle: false,
+        last_media: MediaPlaybackSnapshot::default(),
         global_paused_override: None,
         subscribers: Vec::new(),
         playlists: PlaylistScheduler::new(),
@@ -1571,7 +1659,8 @@ fn main() -> Result<()> {
         "vitraild ready"
     );
 
-    if let DisplayBackend::Wayland(wl) = &state.display {
+    if let DisplayBackend::Wayland(wl) = &mut state.display {
+        wl.set_idle_timeout(initial_idle_secs);
         let _ = wl.conn.flush();
     }
     state.handle_display_events();

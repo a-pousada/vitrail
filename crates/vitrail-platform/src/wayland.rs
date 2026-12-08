@@ -31,6 +31,13 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 use tracing::{debug, info, warn};
 use vitrail_proto::{OutputPowerPolicy, PauseRules};
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::ExtIdleNotifierV1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
+    self, ZwpLinuxDmabufV1,
+};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
@@ -60,6 +67,7 @@ pub enum WaylandEvent {
         normalized: [f32; 2],
     },
     ToplevelsChanged,
+    IdleChanged(bool),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,6 +148,10 @@ pub struct WaylandAppState {
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub foreign_toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
     pub foreign_toplevels: HashMap<ObjectId, ForeignToplevelEntry>,
+    pub idle_notifier: Option<ExtIdleNotifierV1>,
+    pub idle_notification: Option<ExtIdleNotificationV1>,
+    pub dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub dmabuf_formats: HashMap<u32, Vec<u64>>,
     pub pointers: Vec<wl_pointer::WlPointer>,
     pub outputs: HashMap<ObjectId, LayerOutputHandle>,
     pub surface_to_output: HashMap<ObjectId, ObjectId>,
@@ -181,11 +193,15 @@ impl WaylandAppState {
         let foreign_toplevel_manager = globals
             .bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ())
             .ok();
+        let idle_notifier = globals.bind::<ExtIdleNotifierV1, _, _>(&qh, 1..=1, ()).ok();
+        let dmabuf = globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 1..=3, ()).ok();
 
         info!(
             has_viewporter = viewporter.is_some(),
             has_fractional_scale = fractional_scale_manager.is_some(),
             has_foreign_toplevel = foreign_toplevel_manager.is_some(),
+            has_idle_notifier = idle_notifier.is_some(),
+            has_linux_dmabuf = dmabuf.is_some(),
             "connected to Wayland compositor"
         );
 
@@ -201,6 +217,10 @@ impl WaylandAppState {
             fractional_scale_manager,
             foreign_toplevel_manager,
             foreign_toplevels: HashMap::new(),
+            idle_notifier,
+            idle_notification: None,
+            dmabuf,
+            dmabuf_formats: HashMap::new(),
             pointers: Vec::new(),
             outputs: HashMap::new(),
             surface_to_output: HashMap::new(),
@@ -220,6 +240,33 @@ impl WaylandAppState {
 
     pub fn drain_events(&mut self) -> Vec<WaylandEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    /// Returns `true` when the Wayland compositor advertises `DRM_FORMAT_NV12` via `zwp_linux_dmabuf_v1`.
+    pub fn supports_dmabuf_nv12(&self) -> bool {
+        const DRM_FORMAT_NV12: u32 = 0x3231_564E;
+        self.dmabuf_formats.contains_key(&DRM_FORMAT_NV12)
+    }
+
+    pub fn set_idle_timeout(&mut self, timeout_secs: u32) {
+        if let Some(prev) = self.idle_notification.take() {
+            prev.destroy();
+        }
+        if timeout_secs == 0 {
+            return;
+        }
+        let Some(notifier) = &self.idle_notifier else {
+            return;
+        };
+        if let Some(seat) = self.seat_state.seats().next() {
+            let notif = notifier.get_idle_notification(
+                timeout_secs.saturating_mul(1000),
+                &seat,
+                &self.qh,
+                (),
+            );
+            self.idle_notification = Some(notif);
+        }
     }
 
     pub fn bind_output_surface(&mut self, output: wl_output::WlOutput) {
@@ -932,6 +979,69 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandAppState {
     }
 }
 
+impl Dispatch<ExtIdleNotifierV1, ()> for WaylandAppState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: <ExtIdleNotifierV1 as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_idle_notification_v1::Event::Idled => {
+                state.pending_events.push(WaylandEvent::IdleChanged(true));
+            }
+            ext_idle_notification_v1::Event::Resumed => {
+                state.pending_events.push(WaylandEvent::IdleChanged(false));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpLinuxDmabufV1,
+        event: zwp_linux_dmabuf_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_dmabuf_v1::Event::Format { format } => {
+                state.dmabuf_formats.entry(format).or_default();
+            }
+            zwp_linux_dmabuf_v1::Event::Modifier {
+                format,
+                modifier_hi,
+                modifier_lo,
+            } => {
+                let modifier = ((modifier_hi as u64) << 32) | (modifier_lo as u64);
+                state
+                    .dmabuf_formats
+                    .entry(format)
+                    .or_default()
+                    .push(modifier);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn evaluate_foreign_toplevel_snapshots<'a>(
     snapshots: impl IntoIterator<Item = &'a ForeignToplevelSnapshot>,
     target_output: Option<&ObjectId>,
@@ -989,6 +1099,7 @@ mod tests {
             pause_on_maximize: true,
             throttle_occupied_fps: 10,
             hyprland_background_parallax: true,
+            ..PauseRules::default()
         };
 
         let minimized = ForeignToplevelSnapshot {

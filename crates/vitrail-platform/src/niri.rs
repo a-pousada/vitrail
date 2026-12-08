@@ -394,6 +394,7 @@ mod tests {
             pause_on_maximize: true,
             throttle_occupied_fps: 20,
             hyprland_background_parallax: true,
+            ..PauseRules::default()
         };
 
         let snap = NiriSnapshot::parse_from_values(&outputs, &workspaces, &windows_fs);

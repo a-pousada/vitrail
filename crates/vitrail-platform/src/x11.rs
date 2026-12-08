@@ -800,6 +800,7 @@ mod tests {
             pause_on_maximize: true,
             throttle_occupied_fps: 15,
             hyprland_background_parallax: true,
+            ..PauseRules::default()
         };
         assert_eq!(
             snap.evaluate_output_policy("DP-1", &rules),

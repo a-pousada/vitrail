@@ -71,6 +71,12 @@ pub struct PauseRules {
     /// Enables demand-driven Hyprland `j/cursorpos` queries ONLY when active wallpaper
     /// requires pointer coordinates and the Wayland surface does not hold direct pointer focus.
     pub hyprland_background_parallax: bool,
+    /// Pause wallpapers automatically when an external audio stream is playing.
+    pub pause_on_audio: bool,
+    /// Pause wallpapers automatically when running on battery power (`Discharging`).
+    pub pause_on_battery: bool,
+    /// Pause wallpapers after this many seconds of user inactivity (`0` disables).
+    pub idle_timeout_secs: u32,
 }
 
 impl Default for PauseRules {
@@ -80,6 +86,9 @@ impl Default for PauseRules {
             pause_on_maximize: true,
             throttle_occupied_fps: 0,
             hyprland_background_parallax: true,
+            pause_on_audio: false,
+            pause_on_battery: false,
+            idle_timeout_secs: 0,
         }
     }
 }
@@ -574,5 +583,22 @@ mod tests {
             }
             other => panic!("expected Video spec, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pause_rules_toml_is_backwards_compatible() {
+        let legacy = r#"
+pause_on_fullscreen = true
+pause_on_maximize = false
+throttle_occupied_fps = 15
+hyprland_background_parallax = true
+"#;
+        let parsed: PauseRules = toml::from_str(legacy).expect("legacy PauseRules TOML");
+        assert!(parsed.pause_on_fullscreen);
+        assert!(!parsed.pause_on_maximize);
+        assert_eq!(parsed.throttle_occupied_fps, 15);
+        assert!(!parsed.pause_on_audio);
+        assert!(!parsed.pause_on_battery);
+        assert_eq!(parsed.idle_timeout_secs, 0);
     }
 }

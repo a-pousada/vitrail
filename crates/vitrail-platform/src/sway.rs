@@ -473,6 +473,7 @@ mod tests {
             pause_on_maximize: true,
             throttle_occupied_fps: 15,
             hyprland_background_parallax: true,
+            ..PauseRules::default()
         };
 
         let snap = SwaySnapshot::from_raw(outputs.clone(), &tree_fullscreen);
