@@ -327,4 +327,61 @@ void main() {
         assert!(compiled.frag_wgsl.contains("@location(0)"));
         assert!(compiled.frag_wgsl.contains("@location(6)"));
     }
+
+    #[test]
+    fn normalizes_numeric_if_return_coercion_bool_add_and_float_array_index() {
+        let vert = r#"
+#include "common_perspective.h"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    mat3 h = squareToQuad(vec4(0.0, 0.0, 1.0, 0.0), vec4(1.0, 1.0, 0.0, 1.0));
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = (h * vec3(a_TexCoord, 1.0)).xy;
+}
+"#;
+        let frag = r#"
+#include "common.h"
+#include "common_blending.h"
+#include "common_composite.h"
+#include "common_particles.h"
+#include "common_pbr.h"
+#include "common_pbr_2.h"
+uniform sampler2D g_Texture0;
+uniform float g_Threshold;
+varying vec2 v_TexCoord;
+
+float get_periodic_scale(float x) {
+    if (x) {
+        return 0;
+    }
+    return x;
+}
+
+void main() {
+    float arr[4];
+    arr[0] = 0.25;
+    arr[1] = 0.50;
+    arr[2] = 0.75;
+    arr[3] = 1.00;
+    float idx = 1.0;
+    float picked = arr[idx];
+    float mixed = 0.5 + (g_Threshold > 0.2);
+    vec2 uv = rotateVec2(ApplyCompositeOffset(v_TexCoord, vec4(0.0, 0.0, 1.0, 1.0)), 0.1);
+    vec4 tex = texSample2D(g_Texture0, uv);
+    vec3 col = mix(0.0, tex.rgb, saturate(picked * mixed * get_periodic_scale(g_Threshold)));
+    vec3 hsl = RGBToHSL(col);
+    col = HSLToRGB(hsl);
+    col = ContrastSaturationBrightness(col, 1.0, 1.1, 1.0);
+    col += ComputePBRSpecular(vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0), vec3(0.04), 0.5);
+    gl_FragColor = vec4(col, tex.a);
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile shader with numeric if, int->float return, float+bool, float index, and clean-room stdlib");
+        assert!(compiled.vert_wgsl.contains("@vertex"));
+        assert!(compiled.frag_wgsl.contains("@fragment"));
+    }
 }

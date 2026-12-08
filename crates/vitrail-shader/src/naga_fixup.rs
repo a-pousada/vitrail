@@ -42,6 +42,38 @@ struct VecBinaryTruncation {
     span: naga::Span,
 }
 
+struct BoolBinOpCast {
+    target_old_idx: usize,
+    cast_left: bool,
+    target_scalar: Scalar,
+    splat_size: Option<VectorSize>,
+    span: naga::Span,
+}
+
+struct FloatIndexCast {
+    target_old_idx: usize,
+    span: naga::Span,
+}
+
+fn scalar_of_numeric(ty: &TypeInner) -> Option<(Scalar, Option<VectorSize>)> {
+    match ty {
+        TypeInner::Scalar(s)
+            if matches!(s.kind, ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint) =>
+        {
+            Some((*s, None))
+        }
+        TypeInner::Vector { size, scalar }
+            if matches!(
+                scalar.kind,
+                ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint
+            ) =>
+        {
+            Some((*scalar, Some(*size)))
+        }
+        _ => None,
+    }
+}
+
 fn is_elementwise_vector_binop(op: BinaryOperator) -> bool {
     matches!(
         op,
@@ -65,32 +97,47 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
     // which implicitly truncates the wider vector to the narrower vector's width).
     let mut replacements: Vec<BoolMulReplacement> = Vec::new();
     let mut vec_truncs: Vec<VecBinaryTruncation> = Vec::new();
+    let mut bool_casts: Vec<BoolBinOpCast> = Vec::new();
+    let mut float_indices: Vec<FloatIndexCast> = Vec::new();
     for (h, expr) in func.expressions.iter() {
+        let span = func.expressions.get_span(h);
+        if let Expression::Access { index, .. } = *expr {
+            if let Some(TypeInner::Scalar(Scalar {
+                kind: ScalarKind::Float,
+                ..
+            })) = infer_expr_type(module, func, index)
+            {
+                float_indices.push(FloatIndexCast {
+                    target_old_idx: h.index(),
+                    span,
+                });
+            }
+            continue;
+        }
         let Expression::Binary { op, left, right } = *expr else {
             continue;
         };
-        let span = func.expressions.get_span(h);
         let (Some(tl), Some(tr)) = (
             infer_expr_type(module, func, left),
             infer_expr_type(module, func, right),
         ) else {
             continue;
         };
+        let l_is_bool = matches!(
+            tl,
+            TypeInner::Scalar(Scalar {
+                kind: ScalarKind::Bool,
+                ..
+            })
+        );
+        let r_is_bool = matches!(
+            tr,
+            TypeInner::Scalar(Scalar {
+                kind: ScalarKind::Bool,
+                ..
+            })
+        );
         if op == BinaryOperator::Multiply {
-            let l_is_bool = matches!(
-                tl,
-                TypeInner::Scalar(Scalar {
-                    kind: ScalarKind::Bool,
-                    ..
-                })
-            );
-            let r_is_bool = matches!(
-                tr,
-                TypeInner::Scalar(Scalar {
-                    kind: ScalarKind::Bool,
-                    ..
-                })
-            );
             if l_is_bool && is_numeric_value(&tr) {
                 replacements.push(BoolMulReplacement {
                     target_old_idx: h.index(),
@@ -106,6 +153,32 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
                     cond_old: right,
                     num_old: left,
                     zero_expr: make_zero_value(module, tl, span),
+                    span,
+                });
+                continue;
+            }
+        } else if matches!(
+            op,
+            BinaryOperator::Add
+                | BinaryOperator::Subtract
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+        ) {
+            if l_is_bool && let Some((target_scalar, splat_size)) = scalar_of_numeric(&tr) {
+                bool_casts.push(BoolBinOpCast {
+                    target_old_idx: h.index(),
+                    cast_left: true,
+                    target_scalar,
+                    splat_size,
+                    span,
+                });
+                continue;
+            } else if r_is_bool && let Some((target_scalar, splat_size)) = scalar_of_numeric(&tl) {
+                bool_casts.push(BoolBinOpCast {
+                    target_old_idx: h.index(),
+                    cast_left: false,
+                    target_scalar,
+                    splat_size,
                     span,
                 });
                 continue;
@@ -140,7 +213,11 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
     // - Pre-emitted zero constants go at the very front (`zero_h < target_h`).
     // - Inserted `Swizzle` truncations go immediately before their consuming `Binary` expression
     //   and are covered by `emit_start_for_old` in `Statement::Emit` range remapping.
-    if !replacements.is_empty() || !vec_truncs.is_empty() {
+    if !replacements.is_empty()
+        || !vec_truncs.is_empty()
+        || !bool_casts.is_empty()
+        || !float_indices.is_empty()
+    {
         let old_arena = std::mem::take(&mut func.expressions);
         let mut new_arena = Arena::new();
         let mut zero_handles = Vec::with_capacity(replacements.len());
@@ -156,10 +233,21 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
         for (ti, t) in vec_truncs.iter().enumerate() {
             trunc_by_old[t.target_old_idx] = Some(ti);
         }
+        let mut bool_cast_by_old: Vec<Option<usize>> = vec![None; old_entries.len()];
+        for (bi, b) in bool_casts.iter().enumerate() {
+            bool_cast_by_old[b.target_old_idx] = Some(bi);
+        }
+        let mut float_idx_by_old: Vec<Option<usize>> = vec![None; old_entries.len()];
+        for (fi, f) in float_indices.iter().enumerate() {
+            float_idx_by_old[f.target_old_idx] = Some(fi);
+        }
 
         let mut old_to_new: Vec<Handle<Expression>> = Vec::with_capacity(old_entries.len());
         let mut emit_start_for_old: Vec<Handle<Expression>> = Vec::with_capacity(old_entries.len());
         let mut inserted_swizzles: Vec<(Handle<Expression>, Handle<Expression>, bool)> = Vec::new();
+        let mut inserted_bool_casts: Vec<(Handle<Expression>, Handle<Expression>, bool)> =
+            Vec::new();
+        let mut inserted_float_casts: Vec<(Handle<Expression>, Handle<Expression>)> = Vec::new();
         let swizzle_pattern = [
             SwizzleComponent::X,
             SwizzleComponent::Y,
@@ -198,6 +286,63 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
                 inserted_swizzles.push((swiz_h, new_h, t.truncate_left));
                 emit_start_for_old.push(swiz_h);
                 old_to_new.push(new_h);
+            } else if let Some(bi) = bool_cast_by_old[old_idx]
+                && let Expression::Binary { op, left, right } = expr
+            {
+                let b = &bool_casts[bi];
+                let bool_old = if b.cast_left { left } else { right };
+                let as_h = new_arena.append(
+                    Expression::As {
+                        expr: bool_old,
+                        kind: b.target_scalar.kind,
+                        convert: Some(b.target_scalar.width),
+                    },
+                    b.span,
+                );
+                let cast_h = if let Some(sz) = b.splat_size {
+                    new_arena.append(
+                        Expression::Splat {
+                            size: sz,
+                            value: as_h,
+                        },
+                        b.span,
+                    )
+                } else {
+                    as_h
+                };
+                let new_bin = if b.cast_left {
+                    Expression::Binary {
+                        op,
+                        left: cast_h,
+                        right,
+                    }
+                } else {
+                    Expression::Binary {
+                        op,
+                        left,
+                        right: cast_h,
+                    }
+                };
+                let new_h = new_arena.append(new_bin, span);
+                inserted_bool_casts.push((as_h, new_h, b.cast_left));
+                emit_start_for_old.push(as_h);
+                old_to_new.push(new_h);
+            } else if let Some(fi) = float_idx_by_old[old_idx]
+                && let Expression::Access { base, index } = expr
+            {
+                let f = &float_indices[fi];
+                let as_h = new_arena.append(
+                    Expression::As {
+                        expr: index,
+                        kind: ScalarKind::Sint,
+                        convert: Some(4),
+                    },
+                    f.span,
+                );
+                let new_h = new_arena.append(Expression::Access { base, index: as_h }, span);
+                inserted_float_casts.push((as_h, new_h));
+                emit_start_for_old.push(as_h);
+                old_to_new.push(new_h);
             } else {
                 let new_h = new_arena.append(expr, span);
                 emit_start_for_old.push(new_h);
@@ -209,9 +354,12 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
             *h = old_to_new[h.index()];
         };
 
-        // Remap inner handles of all non-truncated copied expressions
+        // Remap inner handles of all non-transformed copied expressions
         for (old_idx, &new_h) in old_to_new.iter().enumerate() {
-            if trunc_by_old[old_idx].is_none() {
+            if trunc_by_old[old_idx].is_none()
+                && bool_cast_by_old[old_idx].is_none()
+                && float_idx_by_old[old_idx].is_none()
+            {
                 remap_expression(&mut new_arena[new_h], &map);
             }
         }
@@ -224,6 +372,24 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
                 } else {
                     map(left);
                 }
+            }
+        }
+        // Remap inserted bool->numeric casts and the other operand of each binary op
+        for &(as_h, bin_h, cast_left) in &inserted_bool_casts {
+            remap_expression(&mut new_arena[as_h], &map);
+            if let Expression::Binary { left, right, .. } = &mut new_arena[bin_h] {
+                if cast_left {
+                    map(right);
+                } else {
+                    map(left);
+                }
+            }
+        }
+        // Remap inserted float->int index casts and the base of each Access expression
+        for &(as_h, access_h) in &inserted_float_casts {
+            remap_expression(&mut new_arena[as_h], &map);
+            if let Expression::Access { base, .. } = &mut new_arena[access_h] {
+                map(base);
             }
         }
 
@@ -249,11 +415,14 @@ fn normalize_function(module: &mut Module, func: &mut Function) {
     // Pass 2: Normalize `LocalVariable.init` mismatches (e.g. HLSL `vec2 radial = 0.0;`).
     normalize_local_inits(module, func);
 
-    // Pass 3: Normalize `Statement::Store { pointer, value }` mismatches (e.g., HLSL
-    // implicit truncation `float x = vec2_expr;`, `vec2 x = vec4_expr;`, scalar splat
-    // `vec3 x = float_expr;`, or scalar numeric conversion).
+    // Pass 3: Normalize `Statement::Store`, `Statement::If`/`break_if`, and `Statement::Return`
+    // type mismatches (HLSL implicit truncation, scalar splat, numeric conditions, return casts).
+    let ret_ty = func
+        .result
+        .as_ref()
+        .map(|r| module.types[r.ty].inner.clone());
     let mut body = std::mem::take(&mut func.body);
-    normalize_block(module, func, &mut body);
+    normalize_block(module, func, &mut body, ret_ty.as_ref());
     func.body = body;
 }
 
@@ -598,7 +767,37 @@ fn remap_block(
     }
 }
 
-fn normalize_block(module: &mut Module, func: &mut Function, block: &mut Block) {
+fn coerce_numeric_to_bool(
+    module: &mut Module,
+    func: &mut Function,
+    cond: Handle<Expression>,
+    span: naga::Span,
+) -> Option<(Handle<Expression>, Range<Expression>)> {
+    let ty = infer_expr_type(module, func, cond)?;
+    if let TypeInner::Scalar(sc) = ty
+        && matches!(sc.kind, ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint)
+    {
+        let zero_expr = make_zero_value(module, TypeInner::Scalar(sc), span);
+        let zero_h = func.expressions.append(zero_expr, span);
+        let cmp_h = func.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::NotEqual,
+                left: cond,
+                right: zero_h,
+            },
+            span,
+        );
+        return Some((cmp_h, Range::new_from_bounds(cmp_h, cmp_h)));
+    }
+    None
+}
+
+fn normalize_block(
+    module: &mut Module,
+    func: &mut Function,
+    block: &mut Block,
+    ret_ty: Option<&TypeInner>,
+) {
     let old_stmts = std::mem::take(block);
     let mut new_block = Block::with_capacity(old_stmts.len());
 
@@ -626,17 +825,43 @@ fn normalize_block(module: &mut Module, func: &mut Function, block: &mut Block) 
                     span,
                 );
             }
+            Statement::Return { value: Some(val) } => {
+                let mut final_val = val;
+                if let Some(dst) = ret_ty
+                    && let Some(src) = infer_expr_type(module, func, val)
+                    && *dst != src
+                    && let Some(coerced) = build_coercion_expr(func, val, &src, dst, span)
+                {
+                    new_block.push(
+                        Statement::Emit(Range::new_from_bounds(coerced, coerced)),
+                        span,
+                    );
+                    final_val = coerced;
+                }
+                new_block.push(
+                    Statement::Return {
+                        value: Some(final_val),
+                    },
+                    span,
+                );
+            }
             Statement::Block(mut inner) => {
-                normalize_block(module, func, &mut inner);
+                normalize_block(module, func, &mut inner, ret_ty);
                 new_block.push(Statement::Block(inner), span);
             }
             Statement::If {
-                condition,
+                mut condition,
                 mut accept,
                 mut reject,
             } => {
-                normalize_block(module, func, &mut accept);
-                normalize_block(module, func, &mut reject);
+                if let Some((bool_h, emit_range)) =
+                    coerce_numeric_to_bool(module, func, condition, span)
+                {
+                    new_block.push(Statement::Emit(emit_range), span);
+                    condition = bool_h;
+                }
+                normalize_block(module, func, &mut accept, ret_ty);
+                normalize_block(module, func, &mut reject, ret_ty);
                 new_block.push(
                     Statement::If {
                         condition,
@@ -651,17 +876,24 @@ fn normalize_block(module: &mut Module, func: &mut Function, block: &mut Block) 
                 mut cases,
             } => {
                 for case in &mut cases {
-                    normalize_block(module, func, &mut case.body);
+                    normalize_block(module, func, &mut case.body, ret_ty);
                 }
                 new_block.push(Statement::Switch { selector, cases }, span);
             }
             Statement::Loop {
                 mut body,
                 mut continuing,
-                break_if,
+                mut break_if,
             } => {
-                normalize_block(module, func, &mut body);
-                normalize_block(module, func, &mut continuing);
+                normalize_block(module, func, &mut body, ret_ty);
+                normalize_block(module, func, &mut continuing, ret_ty);
+                if let Some(cond) = break_if
+                    && let Some((bool_h, emit_range)) =
+                        coerce_numeric_to_bool(module, func, cond, span)
+                {
+                    continuing.push(Statement::Emit(emit_range), span);
+                    break_if = Some(bool_h);
+                }
                 new_block.push(
                     Statement::Loop {
                         body,
