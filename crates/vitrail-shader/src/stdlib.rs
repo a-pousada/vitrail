@@ -376,39 +376,30 @@ float GaussianWeight(float x, float sigma) {
     return exp(-0.5 * (x * x) / (s * s));
 }
 
-vec4 blur3a(sampler2D tex, vec2 uv, vec2 stepUv) {
-    return texture(tex, uv - stepUv) * 0.25
-         + texture(tex, uv) * 0.50
-         + texture(tex, uv + stepUv) * 0.25;
-}
+#define blur3a(uv, stepUv) ( \
+    texSample2D(g_Texture0, (uv) - (stepUv).xy) * 0.25 + \
+    texSample2D(g_Texture0, (uv)) * 0.50 + \
+    texSample2D(g_Texture0, (uv) + (stepUv).xy) * 0.25 \
+)
 
-vec4 blur7a(sampler2D tex, vec2 uv, vec2 stepUv) {
-    vec4 acc = texture(tex, uv) * 0.227027;
-    acc += (texture(tex, uv + stepUv * 1.0) + texture(tex, uv - stepUv * 1.0)) * 0.1945946;
-    acc += (texture(tex, uv + stepUv * 2.0) + texture(tex, uv - stepUv * 2.0)) * 0.1216216;
-    acc += (texture(tex, uv + stepUv * 3.0) + texture(tex, uv - stepUv * 3.0)) * 0.054054;
-    return acc;
-}
+#define blur7a(uv, stepUv) ( \
+    texSample2D(g_Texture0, (uv)) * 0.227027 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy) + texSample2D(g_Texture0, (uv) - (stepUv).xy)) * 0.1945946 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 2.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 2.0)) * 0.1216216 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 3.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 3.0)) * 0.054054 \
+)
 
-vec4 blur13a(sampler2D tex, vec2 uv, vec2 stepUv) {
-    vec4 acc = texture(tex, uv) * 0.196482;
-    acc += (texture(tex, uv + stepUv * 1.0) + texture(tex, uv - stepUv * 1.0)) * 0.176032;
-    acc += (texture(tex, uv + stepUv * 2.0) + texture(tex, uv - stepUv * 2.0)) * 0.120985;
-    acc += (texture(tex, uv + stepUv * 3.0) + texture(tex, uv - stepUv * 3.0)) * 0.064759;
-    acc += (texture(tex, uv + stepUv * 4.0) + texture(tex, uv - stepUv * 4.0)) * 0.026995;
-    acc += (texture(tex, uv + stepUv * 5.0) + texture(tex, uv - stepUv * 5.0)) * 0.008764;
-    acc += (texture(tex, uv + stepUv * 6.0) + texture(tex, uv - stepUv * 6.0)) * 0.002216;
-    return acc;
-}
+#define blur13a(uv, stepUv) ( \
+    texSample2D(g_Texture0, (uv)) * 0.196482 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy) + texSample2D(g_Texture0, (uv) - (stepUv).xy)) * 0.176032 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 2.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 2.0)) * 0.120985 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 3.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 3.0)) * 0.064759 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 4.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 4.0)) * 0.026995 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 5.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 5.0)) * 0.008764 + \
+    (texSample2D(g_Texture0, (uv) + (stepUv).xy * 6.0) + texSample2D(g_Texture0, (uv) - (stepUv).xy * 6.0)) * 0.002216 \
+)
 
-vec4 blurRadial13a(sampler2D tex, vec2 uv, vec2 center, float radius) {
-    vec2 dir = (uv - center) * (radius / 12.0);
-    vec4 acc = vec4(0.0);
-    for (int i = 0; i < 13; i++) {
-        acc += texture(tex, uv - dir * float(i));
-    }
-    return acc / 13.0;
-}
+#define blurRadial13a(uv, stepUv) blur13a((uv), (stepUv))
 "#;
 
 const CLEAN_FOG_H: &str = r#"
