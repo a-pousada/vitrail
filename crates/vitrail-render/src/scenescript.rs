@@ -2,7 +2,7 @@ use crate::audio_fft::AudioSpectrumFrame;
 use anyhow::{Context as _, Result};
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value};
 use serde_json::Value as JsonValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -91,11 +91,26 @@ pub struct ScriptLayerOutput {
     pub color: [f32; 3],
     pub text: Option<String>,
     pub effect_visible: Vec<bool>,
+    pub bone_overrides: HashMap<usize, [f32; 16]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DynamicScriptLayer {
+    pub name: String,
+    pub visible: bool,
+    pub alpha: f32,
+    pub origin: [f32; 3],
+    pub scale: [f32; 3],
+    pub angles: [f32; 3],
+    pub color: [f32; 3],
+    pub size: [f32; 2],
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ScriptFrameOutput {
     pub layers: Vec<ScriptLayerOutput>,
+    pub created_layers: Vec<DynamicScriptLayer>,
     pub effect_constants: BTreeMap<(usize, usize, usize, String), Vec<f32>>,
     pub particle_overrides: BTreeMap<(usize, u8), f32>,
     pub camerashake: Option<bool>,
@@ -202,6 +217,7 @@ impl SceneScriptEngine {
                         color: l.color,
                         text: None,
                         effect_visible: l.effect_names.iter().map(|(_, v)| *v).collect(),
+                        bone_overrides: HashMap::new(),
                     })
                     .collect(),
                 ..Default::default()
@@ -776,7 +792,39 @@ impl SceneScriptEngine {
                     .and_then(JsonValue::as_array)
                     .map(|a| a.iter().map(|v| v.as_bool().unwrap_or(true)).collect())
                     .unwrap_or_default();
+                let mut bone_overrides = HashMap::new();
+                if let Some(bo_obj) = obj.get("boneOverrides").and_then(JsonValue::as_object) {
+                    for (k, v) in bo_obj {
+                        if let Ok(bidx) = k.parse::<usize>()
+                            && let Some(arr) = v.as_array()
+                            && arr.len() >= 16
+                        {
+                            let mut mat = [0.0f32; 16];
+                            for (i, dst) in mat.iter_mut().enumerate() {
+                                *dst = arr[i].as_f64().unwrap_or(0.0) as f32;
+                            }
+                            bone_overrides.insert(bidx, mat);
+                        }
+                    }
+                }
+                let size = obj
+                    .get("size")
+                    .and_then(JsonValue::as_array)
+                    .filter(|a| a.len() >= 2)
+                    .map(|a| {
+                        [
+                            a[0].as_f64().unwrap_or(1.0) as f32,
+                            a[1].as_f64().unwrap_or(1.0) as f32,
+                        ]
+                    })
+                    .unwrap_or([1.0, 1.0]);
                 rows.push(LayerSnapshotRow {
+                    index: obj.get("index").and_then(JsonValue::as_i64).unwrap_or(0) as i32,
+                    name: obj
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     visible: obj
                         .get("visible")
                         .and_then(JsonValue::as_bool)
@@ -786,11 +834,13 @@ impl SceneScriptEngine {
                     scale: read_v3("scale", [1.0; 3]),
                     angles: read_v3("angles", [0.0; 3]),
                     color: read_v3("color", [1.0; 3]),
+                    size,
                     text: obj
                         .get("text")
                         .and_then(JsonValue::as_str)
                         .map(ToString::to_string),
                     effects,
+                    bone_overrides,
                 });
             }
             Some(rows)
@@ -802,9 +852,21 @@ impl SceneScriptEngine {
         self.disarm_deadline();
 
         if let Some(rows) = snapshot {
+            self.last_output.created_layers.clear();
             for (idx, row) in rows.into_iter().enumerate() {
-                if idx >= self.layer_count {
-                    break;
+                if row.index < 0 || idx >= self.layer_count {
+                    self.last_output.created_layers.push(DynamicScriptLayer {
+                        name: row.name,
+                        visible: row.visible,
+                        alpha: row.alpha,
+                        origin: row.origin,
+                        scale: row.scale,
+                        angles: row.angles,
+                        color: row.color,
+                        size: row.size,
+                        text: row.text,
+                    });
+                    continue;
                 }
                 if let Some(dst) = self.last_output.layers.get_mut(idx) {
                     dst.visible = row.visible;
@@ -817,6 +879,7 @@ impl SceneScriptEngine {
                         dst.text = row.text;
                     }
                     dst.effect_visible = row.effects;
+                    dst.bone_overrides = row.bone_overrides;
                 }
             }
         }
@@ -836,14 +899,18 @@ impl SceneScriptEngine {
 }
 
 struct LayerSnapshotRow {
+    index: i32,
+    name: String,
     visible: bool,
     alpha: f32,
     origin: [f32; 3],
     scale: [f32; 3],
     angles: [f32; 3],
     color: [f32; 3],
+    size: [f32; 2],
     text: Option<String>,
     effects: Vec<bool>,
+    bone_overrides: HashMap<usize, [f32; 16]>,
 }
 
 fn script_val_to_js<'js>(ctx: &Ctx<'js>, val: &ScriptVal) -> rquickjs::Result<Value<'js>> {
@@ -1556,6 +1623,20 @@ function makeLayerProxy(raw) {
         text: '',
         _effects: effects,
         _animLayers: animLayers,
+        _boneOverrides: {},
+        getBoneTransform(idx) {
+            const k = String(idx | 0);
+            if (this._boneOverrides[k]) return new Mat4(this._boneOverrides[k]);
+            return new Mat4();
+        },
+        setBoneTransform(idx, mat) {
+            const k = String(idx | 0);
+            if (mat && mat.m && mat.m.length >= 16) {
+                this._boneOverrides[k] = Array.from(mat.m.slice(0, 16));
+            } else if (Array.isArray(mat) && mat.length >= 16) {
+                this._boneOverrides[k] = mat.slice(0, 16).map((x) => Number(x) || 0);
+            }
+        },
         getEffect(key) {
             if (typeof key === 'number') return this._effects[key] || null;
             return this._effects.find((e) => e.name === key) || null;
@@ -1789,14 +1870,18 @@ globalThis.__vitrail_dump_layers = function() {
         return Number.isFinite(n) ? n : fb;
     };
     const out = globalThis.__vitrail_layers.map((l) => ({
+        index: typeof l._index === 'number' ? l._index : -1,
+        name: typeof l.name === 'string' ? l.name : '',
         visible: typeof l.visible === 'number' ? l.visible > 0 : !!l.visible,
         alpha: finiteOr(l.alpha, 1.0),
         origin: [finiteOr(l.origin.x, 0), finiteOr(l.origin.y, 0), finiteOr(l.origin.z, 0)],
         scale: [finiteOr(l.scale.x, 1), finiteOr(l.scale.y, 1), finiteOr(l.scale.z, 1)],
         angles: [finiteOr(l.angles.x, 0), finiteOr(l.angles.y, 0), finiteOr(l.angles.z, 0)],
         color: [finiteOr(l.color.x, 1), finiteOr(l.color.y, 1), finiteOr(l.color.z, 1)],
+        size: [finiteOr(l.size && l.size.x, 1), finiteOr(l.size && l.size.y, 1)],
         text: typeof l.text === 'string' ? l.text : null,
         effects: l._effects.map((e) => (typeof e.visible === 'number' ? e.visible > 0 : !!e.visible)),
+        boneOverrides: l._boneOverrides || {},
     }));
     return JSON.stringify(out);
 };
@@ -2175,5 +2260,53 @@ mod tests {
         );
 
         eng.notify_media_properties("Song", "Artist", "Album");
+    }
+
+    #[test]
+    fn create_layer_and_bone_override_roundtrip_to_frame_output() {
+        let mut eng = SceneScriptEngine::new(
+            [1920.0, 1080.0],
+            &sample_layers(),
+            &[ScriptBindingSpec {
+                layer_index: 0,
+                target: ScriptTarget::LayerVisible,
+                source: r#"
+                    export function init(value) {
+                        const dyn = thisScene.createLayer({
+                            name: 'badge',
+                            origin: [120, 240, 0],
+                            size: [64, 64],
+                            color: [0.2, 0.8, 1.0],
+                        });
+                        dyn.alpha = 0.75;
+                        const m = new Mat4();
+                        m.m[12] = 42;
+                        thisLayer.setBoneTransform(0, m);
+                        return value;
+                    }
+                "#
+                .into(),
+                script_properties: BTreeMap::new(),
+                initial_value: ScriptVal::Bool(true),
+            }],
+            &BTreeMap::new(),
+        )
+        .expect("init engine");
+
+        let out = eng.step(
+            0.016,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert_eq!(out.created_layers.len(), 1);
+        assert_eq!(out.created_layers[0].name, "badge");
+        assert!((out.created_layers[0].alpha - 0.75).abs() < 1e-4);
+        let ov = out.layers[0]
+            .bone_overrides
+            .get(&0)
+            .expect("bone 0 override");
+        assert!((ov[12] - 42.0).abs() < 1e-4);
     }
 }

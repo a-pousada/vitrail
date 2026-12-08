@@ -38,6 +38,7 @@ use vitrail_shader::{
 };
 
 pub const SCENE_BLIT_WGSL: &str = include_str!("shaders/scene_blit.wgsl");
+pub const MESH3D_WGSL: &str = include_str!("shaders/mesh3d.wgsl");
 
 const MAX_SCENE_FBO_DIM: u32 = 3840;
 const MAX_EFFECT_FBO_DIM: u32 = 3840;
@@ -82,6 +83,48 @@ impl SceneVertex {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Mesh3DVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    tex_coord: [f32; 2],
+}
+
+impl Mesh3DVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Mesh3DUniforms {
+    mvp: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    color_alpha: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct QuadUniforms {
     mvp: [[f32; 4]; 4],
     uv_rect: [f32; 4],
@@ -104,6 +147,7 @@ struct PresentUniforms {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    span_rect: [f32; 4],
 }
 
 #[repr(C)]
@@ -265,6 +309,7 @@ struct PreparedLayer {
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     sprite_time: f32,
     sprite_idx: usize,
+    cull_mode: Option<wgpu::Face>,
     puppet: Option<PreparedPuppet>,
 }
 
@@ -309,6 +354,7 @@ struct ObjectHierarchyNode {
 
 struct GpuPuppetBuffers {
     vb: wgpu::Buffer,
+    mesh3d_vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     index_count: u32,
 }
@@ -421,6 +467,10 @@ struct SceneGpuState {
     particle_vb: wgpu::Buffer,
     particle_vb_cap: usize,
     puppet_buffers: HashMap<usize, GpuPuppetBuffers>,
+    mesh3d_bgl: wgpu::BindGroupLayout,
+    mesh3d_pipelines: HashMap<(BlendKind, Option<wgpu::Face>), wgpu::RenderPipeline>,
+    mesh3d_uniform_buf: wgpu::Buffer,
+    lighting_uniform_buf: wgpu::Buffer,
     present_bgl: wgpu::BindGroupLayout,
     present_pipeline: wgpu::RenderPipeline,
     present_format: wgpu::TextureFormat,
@@ -440,7 +490,7 @@ struct SceneGpuState {
     _fallback_black_tex: wgpu::Texture,
     textures: HashMap<String, GpuTexEntry>,
     scene_fbo: RenderTargetTex,
-    _depth_tex: Option<RenderTargetTex>,
+    depth_tex: Option<RenderTargetTex>,
     ping_a: RenderTargetTex,
     ping_b: RenderTargetTex,
     named_effect_fbos: HashMap<String, RenderTargetTex>,
@@ -491,7 +541,16 @@ pub struct SceneWallpaper {
     pointer_target: [f32; 2],
     pointer_smoothed: [f32; 2],
     paused: bool,
+    span_region: Option<[f32; 4]>,
+    dynamic_script_layers: HashMap<String, usize>,
     gpu: Option<SceneGpuState>,
+}
+
+fn static_scene_value<T>(v: T) -> vitrail_format::SceneValue<T> {
+    vitrail_format::SceneValue {
+        value: Some(v),
+        ..Default::default()
+    }
 }
 
 fn resolve_scheme_color(properties: &BTreeMap<String, ScenePropertyValue>) -> Option<[f32; 3]> {
@@ -2393,6 +2452,7 @@ impl SceneWallpaper {
                     color_prop: obj.color.clone(),
                     visible_prop: obj.visible.clone(),
                     blend: BlendKind::from_we(base_pass.blending.as_deref(), obj.color_blend_mode),
+                    cull_mode: crate::scene3d::parse_cull_mode(base_pass.cullmode.as_deref()),
                     effects: prepared_effects,
                     sprite_frames,
                     sprite_time: 0.0,
@@ -2580,6 +2640,7 @@ impl SceneWallpaper {
                     color_prop: obj.color.clone(),
                     visible_prop: obj.visible.clone(),
                     blend: BlendKind::Translucent,
+                    cull_mode: None,
                     effects: text_effects,
                     sprite_frames: Vec::new(),
                     sprite_time: 0.0,
@@ -2843,6 +2904,8 @@ impl SceneWallpaper {
             pointer_target: [0.5, 0.5],
             pointer_smoothed: [0.5, 0.5],
             paused: false,
+            span_region: None,
+            dynamic_script_layers: HashMap::new(),
             gpu: None,
         })
     }
@@ -3455,6 +3518,15 @@ impl SceneWallpaper {
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
+                let mesh3d_vb_size = (puppet.mesh.vertices.len()
+                    * std::mem::size_of::<Mesh3DVertex>())
+                .max(64) as u64;
+                let mesh3d_vb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("vitrail-puppet-3d-vb-{li}")),
+                    size: mesh3d_vb_size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
                 let ib_bytes: &[u8] = bytemuck::cast_slice(&puppet.mesh.indices);
                 let aligned_ib = ib_bytes.len().div_ceil(4) * 4;
                 let mut padded_ib = vec![0u8; aligned_ib.max(4)];
@@ -3470,6 +3542,7 @@ impl SceneWallpaper {
                     li,
                     GpuPuppetBuffers {
                         vb,
+                        mesh3d_vb,
                         ib,
                         index_count: puppet.mesh.indices.len() as u32,
                     },
@@ -3571,6 +3644,119 @@ impl SceneWallpaper {
             None
         };
 
+        let mesh3d_shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vitrail-scene-mesh3d-shader"),
+                source: wgpu::ShaderSource::Wgsl(MESH3D_WGSL.into()),
+            });
+        let mesh3d_bgl = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vitrail-scene-mesh3d-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let mesh3d_layout = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vitrail-scene-mesh3d-layout"),
+                bind_group_layouts: &[Some(&mesh3d_bgl)],
+                immediate_size: 0,
+            });
+        let mut mesh3d_pipelines = HashMap::new();
+        for kind in [
+            BlendKind::Translucent,
+            BlendKind::Additive,
+            BlendKind::Screen,
+            BlendKind::Lighten,
+            BlendKind::Multiply,
+            BlendKind::Opaque,
+        ] {
+            for cull in [None, Some(wgpu::Face::Back), Some(wgpu::Face::Front)] {
+                let pipe = gpu
+                    .device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("vitrail-scene-mesh3d-pipe"),
+                        layout: Some(&mesh3d_layout),
+                        vertex: wgpu::VertexState {
+                            module: &mesh3d_shader,
+                            entry_point: Some("vs_mesh3d"),
+                            buffers: &[Some(Mesh3DVertex::desc())],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &mesh3d_shader,
+                            entry_point: Some("fs_mesh3d"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: fbo_format,
+                                blend: kind.to_wgpu(),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            cull_mode: cull,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(crate::scene3d::parse_depth_stencil_state(None, None)),
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                mesh3d_pipelines.insert((kind, cull), pipe);
+            }
+        }
+        let mesh3d_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vitrail-scene-mesh3d-ubo"),
+            size: std::mem::size_of::<Mesh3DUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lighting_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vitrail-scene-lighting-ubo"),
+            size: std::mem::size_of::<crate::scene3d::LightingV1Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         self.gpu = Some(SceneGpuState {
             quad_vb,
             ndc_vb,
@@ -3585,6 +3771,10 @@ impl SceneWallpaper {
             particle_vb,
             particle_vb_cap: INITIAL_PARTICLE_VB_VERTS,
             puppet_buffers,
+            mesh3d_bgl,
+            mesh3d_pipelines,
+            mesh3d_uniform_buf,
+            lighting_uniform_buf,
             present_bgl,
             present_pipeline,
             present_format: target_format,
@@ -3604,7 +3794,7 @@ impl SceneWallpaper {
             _fallback_black_tex: fallback_black_tex,
             textures,
             scene_fbo,
-            _depth_tex: depth_tex,
+            depth_tex,
             ping_a,
             ping_b,
             named_effect_fbos,
@@ -4034,6 +4224,10 @@ impl WallpaperInstance for SceneWallpaper {
                 .is_some_and(|e| e.uses_pointer())
     }
 
+    fn set_span_region(&mut self, region: Option<[f32; 4]>) {
+        self.span_region = region;
+    }
+
     fn apply_spec(&mut self, spec: &WallpaperSpec) {
         if let WallpaperSpec::Scene {
             path,
@@ -4165,13 +4359,66 @@ impl WallpaperInstance for SceneWallpaper {
             ];
 
             if let Some(eng) = &mut self.script_engine {
-                let _ = eng.step(
+                let out = eng.step(
                     self.elapsed_secs,
                     dt_secs,
                     cursor_world,
                     self.pointer_target,
                     &self.latest_audio,
                 );
+                for (di, dyn_layer) in out.created_layers.iter().enumerate() {
+                    let key = if dyn_layer.name.is_empty() {
+                        format!("__dyn_{di}")
+                    } else {
+                        dyn_layer.name.clone()
+                    };
+                    if let Some(&li) = self.dynamic_script_layers.get(&key) {
+                        if let Some(dst) = self.layers.get_mut(li) {
+                            dst.origin = dyn_layer.origin;
+                            dst.size = [dyn_layer.size[0].max(1.0), dyn_layer.size[1].max(1.0)];
+                            dst.scale = dyn_layer.scale;
+                            dst.angles_z_rad = dyn_layer.angles[2].to_radians();
+                            dst.alpha_prop = static_scene_value(dyn_layer.alpha);
+                            dst.visible_prop = static_scene_value(dyn_layer.visible);
+                            dst.color_prop = static_scene_value(format!(
+                                "{} {} {}",
+                                dyn_layer.color[0], dyn_layer.color[1], dyn_layer.color[2]
+                            ));
+                        }
+                    } else {
+                        let li = self.layers.len();
+                        self.layers.push(PreparedLayer {
+                            obj_idx: usize::MAX - di,
+                            name: key.clone(),
+                            base_tex_path: SOLID_WHITE_TEX_KEY.to_string(),
+                            is_fullscreen_post: false,
+                            is_compose_copy_bg: false,
+                            compose_source_rt: None,
+                            target_compose_rt: None,
+                            capture_composite_rts: Vec::new(),
+                            origin: dyn_layer.origin,
+                            size: [dyn_layer.size[0].max(1.0), dyn_layer.size[1].max(1.0)],
+                            scale: dyn_layer.scale,
+                            angles_z_rad: dyn_layer.angles[2].to_radians(),
+                            parallax_depth: [1.0, 1.0],
+                            alpha_prop: static_scene_value(dyn_layer.alpha),
+                            color_prop: static_scene_value(format!(
+                                "{} {} {}",
+                                dyn_layer.color[0], dyn_layer.color[1], dyn_layer.color[2]
+                            )),
+                            visible_prop: static_scene_value(dyn_layer.visible),
+                            blend: BlendKind::Translucent,
+                            cull_mode: None,
+                            effects: Vec::new(),
+                            sprite_frames: Vec::new(),
+                            sprite_time: 0.0,
+                            sprite_idx: 0,
+                            puppet: None,
+                        });
+                        self.draw_order.push(DrawItem::ImageLayer(li));
+                        self.dynamic_script_layers.insert(key, li);
+                    }
+                }
             }
             self.refresh_text_layers();
 
@@ -4346,6 +4593,9 @@ impl WallpaperInstance for SceneWallpaper {
 
             // Skin & upload puppet warp vertices for every puppet layer
             let mut skinned_verts: Vec<SceneVertex> = Vec::new();
+            let mut mesh3d_verts: Vec<Mesh3DVertex> = Vec::new();
+            let is_3d_scene = (self.scene.general.perspective || self.scene.camera.is_some())
+                && state.depth_tex.is_some();
             for (li, layer) in self.layers.iter().enumerate() {
                 let Some(puppet) = &layer.puppet else {
                     continue;
@@ -4364,9 +4614,23 @@ impl WallpaperInstance for SceneWallpaper {
                         additive: al.additive,
                     })
                     .collect();
-                let (positions, resolved_atts) = puppet
-                    .mesh
-                    .evaluate_skinned_positions_and_attachments(&playbacks, self.elapsed_secs);
+                let bone_overrides = self
+                    .script_engine
+                    .as_ref()
+                    .and_then(|e| e.last_output().layers.get(layer.obj_idx))
+                    .map(|l| &l.bone_overrides);
+                let (positions, resolved_atts) = match bone_overrides {
+                    Some(ov) if !ov.is_empty() => puppet
+                        .mesh
+                        .evaluate_skinned_positions_and_attachments_with_overrides(
+                            &playbacks,
+                            self.elapsed_secs,
+                            ov,
+                        ),
+                    _ => puppet
+                        .mesh
+                        .evaluate_skinned_positions_and_attachments(&playbacks, self.elapsed_secs),
+                };
                 for att in resolved_atts {
                     attachment_transforms.insert((layer.obj_idx, att.name), (att.pos, att.angle_z));
                 }
@@ -4382,6 +4646,19 @@ impl WallpaperInstance for SceneWallpaper {
                 }
                 gpu.queue
                     .write_buffer(&pbuf.vb, 0, bytemuck::cast_slice(&skinned_verts));
+                if is_3d_scene {
+                    mesh3d_verts.clear();
+                    mesh3d_verts.reserve(puppet.mesh.vertices.len());
+                    for (mv, pos) in puppet.mesh.vertices.iter().zip(positions.iter()) {
+                        mesh3d_verts.push(Mesh3DVertex {
+                            position: *pos,
+                            normal: mv.normal,
+                            tex_coord: mv.uv,
+                        });
+                    }
+                    gpu.queue
+                        .write_buffer(&pbuf.mesh3d_vb, 0, bytemuck::cast_slice(&mesh3d_verts));
+                }
             }
         }
 
@@ -5328,9 +5605,131 @@ impl WallpaperInstance for SceneWallpaper {
                         rp.set_pipeline(pipe);
                         rp.set_bind_group(0, &bg, &[quad_offset as u32]);
                         if let Some(pb) = puppet_buf {
-                            rp.set_vertex_buffer(0, pb.vb.slice(..));
-                            rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
-                            rp.draw_indexed(0..pb.index_count, 0, 0..1);
+                            if (self.scene.general.perspective || self.scene.camera.is_some())
+                                && let Some(depth_tex) = &state.depth_tex
+                            {
+                                drop(rp);
+                                let cam = if let Some(sc) = &self.scene.camera {
+                                    crate::scene3d::PerspectiveCamera::from_scene_camera(
+                                        sc,
+                                        self.elapsed_secs,
+                                        self.pointer_smoothed,
+                                        self.scene
+                                            .general
+                                            .cameraparallaxamount
+                                            .resolve(0.0, &self.properties),
+                                    )
+                                } else {
+                                    crate::scene3d::PerspectiveCamera {
+                                        fov_deg: self.scene.general.fov,
+                                        near_z: self.scene.general.nearz,
+                                        far_z: self.scene.general.farz,
+                                        ..Default::default()
+                                    }
+                                };
+                                let light_u = crate::scene3d::LightingV1Uniforms::from_scene(
+                                    &self.scene.general,
+                                    &self.scene.lights,
+                                    cam.eye,
+                                );
+                                gpu.queue.write_buffer(
+                                    &state.lighting_uniform_buf,
+                                    0,
+                                    bytemuck::bytes_of(&light_u),
+                                );
+                                let aspect = (ortho_w.max(1.0)) / (ortho_h.max(1.0));
+                                let vp = cam.view_proj_matrix(aspect);
+                                let model_m = [
+                                    [scale[0], 0.0, 0.0, 0.0],
+                                    [0.0, scale[1], 0.0, 0.0],
+                                    [0.0, 0.0, scale[2], 0.0],
+                                    [origin[0], origin[1], origin[2], 1.0],
+                                ];
+                                let mesh_u = Mesh3DUniforms {
+                                    mvp: crate::scene3d::mul_mat4(vp, model_m),
+                                    model: model_m,
+                                    color_alpha: [color[0], color[1], color[2], alpha],
+                                };
+                                gpu.queue.write_buffer(
+                                    &state.mesh3d_uniform_buf,
+                                    0,
+                                    bytemuck::bytes_of(&mesh_u),
+                                );
+                                let bg3d =
+                                    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("vitrail-mesh3d-bg"),
+                                        layout: &state.mesh3d_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: state
+                                                    .mesh3d_uniform_buf
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 1,
+                                                resource: state
+                                                    .lighting_uniform_buf
+                                                    .as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    final_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: wgpu::BindingResource::Sampler(
+                                                    final_sampler,
+                                                ),
+                                            },
+                                        ],
+                                    });
+                                let mut rp3d =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("vitrail-scene-mesh3d-pass"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: &state.scene_fbo.view,
+                                                depth_slice: None,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: &depth_tex.view,
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(1.0),
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        occlusion_query_set: None,
+                                        timestamp_writes: None,
+                                        multiview_mask: None,
+                                    });
+                                let pipe3d = state
+                                    .mesh3d_pipelines
+                                    .get(&(layer.blend, layer.cull_mode))
+                                    .unwrap_or(
+                                        &state.mesh3d_pipelines[&(BlendKind::Translucent, None)],
+                                    );
+                                rp3d.set_pipeline(pipe3d);
+                                rp3d.set_bind_group(0, &bg3d, &[]);
+                                rp3d.set_vertex_buffer(0, pb.mesh3d_vb.slice(..));
+                                rp3d.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
+                                rp3d.draw_indexed(0..pb.index_count, 0, 0..1);
+                            } else {
+                                rp.set_vertex_buffer(0, pb.vb.slice(..));
+                                rp.set_index_buffer(pb.ib.slice(..), wgpu::IndexFormat::Uint16);
+                                rp.draw_indexed(0..pb.index_count, 0, 0..1);
+                            }
                         } else {
                             rp.set_vertex_buffer(0, state.quad_vb.slice(..));
                             rp.set_index_buffer(state.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
@@ -5488,6 +5887,7 @@ impl WallpaperInstance for SceneWallpaper {
             _pad0: 0,
             _pad1: 0,
             _pad2: 0,
+            span_rect: self.span_region.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         };
         gpu.queue.write_buffer(
             &state.present_uniform_buf,

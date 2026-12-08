@@ -301,7 +301,11 @@ impl MdlMesh {
         let mut animations = Vec::new();
         if let Some(mdla_pos) = cur.find_magic_from(mdat_end, b"MDLA00") {
             cur.pos = mdla_pos;
-            let _sec_magic = cur.read_cstr()?;
+            let sec_magic = cur.read_cstr()?;
+            let mdla_ver = sec_magic
+                .strip_prefix("MDLA")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
             let _end_off = cur.read_u32()?;
             let num_anims = cur.read_u32()? as usize;
             if num_anims > cur.remaining() / 26 {
@@ -372,9 +376,13 @@ impl MdlMesh {
                     tracks,
                 });
 
-                // Skip trailing animation event/footer block (35 bytes when event_count == 0).
-                if anim_idx + 1 < num_anims && cur.remaining() >= 35 {
-                    let _ = cur.read_bytes(35)?;
+                // Skip trailing animation event/footer block between animations.
+                // MDLA0003 uses a 9-byte footer (u32 unk + u32 event_count + u8 flag) when event_count == 0.
+                if anim_idx + 1 < num_anims {
+                    let footer_bytes = if mdla_ver <= 3 { 9 } else { 35 };
+                    if cur.remaining() >= footer_bytes {
+                        let _ = cur.read_bytes(footer_bytes)?;
+                    }
                 }
             }
         }
@@ -441,6 +449,21 @@ impl MdlMesh {
         &self,
         layers: &[MdlAnimPlayback],
         time_sec: f32,
+    ) -> (Vec<[f32; 3]>, Vec<EvaluatedAttachment>) {
+        self.evaluate_skinned_positions_and_attachments_with_overrides(
+            layers,
+            time_sec,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// Same as `evaluate_skinned_positions_and_attachments`, applying optional per-bone
+    /// local 4x4 matrix overrides (e.g. from SceneScript `setBoneTransform`).
+    pub fn evaluate_skinned_positions_and_attachments_with_overrides(
+        &self,
+        layers: &[MdlAnimPlayback],
+        time_sec: f32,
+        bone_overrides: &std::collections::HashMap<usize, [f32; 16]>,
     ) -> (Vec<[f32; 3]>, Vec<EvaluatedAttachment>) {
         if self.bones.is_empty() {
             return (self.vertices.iter().map(|v| v.pos).collect(), Vec::new());
@@ -567,7 +590,9 @@ impl MdlMesh {
                 }
             }
 
-            if weight_sum > 1e-5 || has_additive {
+            if let Some(ov_mat) = bone_overrides.get(&bone_idx) {
+                local_mats.push(*ov_mat);
+            } else if weight_sum > 1e-5 || has_additive {
                 local_mats.push(mat4_from_trs(pos, ang, scl));
             } else {
                 local_mats.push(bone.bind_local);
@@ -1342,5 +1367,44 @@ mod tests {
         for v in &mesh.vertices {
             assert!((v.normal[2] - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn parses_mdla0003_multi_animation_with_9byte_footer() {
+        let mut raw = build_synthetic_two_bone_mdl("loop");
+        let mdla_pos = raw.windows(6).position(|w| w == b"MDLA00").unwrap();
+        raw.truncate(mdla_pos);
+        raw.extend_from_slice(b"MDLA0003\0");
+        raw.extend_from_slice(&0u32.to_le_bytes()); // end_off
+        raw.extend_from_slice(&2u32.to_le_bytes()); // num_anims = 2
+        for (aid, name) in [(1u32, "a0"), (2u32, "a1")] {
+            raw.extend_from_slice(&aid.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(name.as_bytes());
+            raw.push(0);
+            raw.extend_from_slice(b"single\0");
+            raw.extend_from_slice(&30.0f32.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes()); // 0 tracks
+            if aid == 1 {
+                raw.extend_from_slice(&[0u8; 9]);
+            }
+        }
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse MDLA0003 2-anim");
+        assert_eq!(mdl.animations.len(), 2);
+        assert_eq!(mdl.animations[1].name, "a1");
+    }
+
+    #[test]
+    fn bone_override_shifts_skinned_vertex_positions() {
+        let raw = build_synthetic_two_bone_mdl("loop");
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse mdl");
+        let (base_pos, _) = mdl.evaluate_skinned_positions_and_attachments(&[], 0.0);
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(0usize, mat4_from_trs([25.0, 0.0, 0.0], [0.0; 3], [1.0; 3]));
+        let (ov_pos, _) =
+            mdl.evaluate_skinned_positions_and_attachments_with_overrides(&[], 0.0, &overrides);
+        assert!((ov_pos[0][0] - base_pos[0][0] - 25.0).abs() < 1e-3);
     }
 }

@@ -9,6 +9,7 @@ struct VideoUniforms {
     align_x: f32,
     align_y: f32,
     _pad2: u32,
+    span_rect: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -80,7 +81,8 @@ fn map_uv(uv: vec2<f32>) -> vec2<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let uv = map_uv(in.uv);
+    let span_uv = mix(u.span_rect.xy, u.span_rect.zw, in.uv);
+    let uv = map_uv(span_uv);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }

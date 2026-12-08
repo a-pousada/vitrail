@@ -43,6 +43,8 @@ pub trait WallpaperInstance: Send {
 
     fn apply_spec(&mut self, spec: &WallpaperSpec);
 
+    fn set_span_region(&mut self, _region: Option<[f32; 4]>) {}
+
     fn set_paused(&mut self, _paused: bool) {}
 
     fn on_pointer_click(&mut self, _normalized: [f32; 2]) {}
