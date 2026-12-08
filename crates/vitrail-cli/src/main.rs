@@ -147,6 +147,12 @@ enum Command {
         throttle_occupied_fps: Option<u16>,
         #[arg(long)]
         hyprland_parallax: Option<bool>,
+        #[arg(long)]
+        pause_on_audio: Option<bool>,
+        #[arg(long)]
+        pause_on_battery: Option<bool>,
+        #[arg(long)]
+        idle_timeout_secs: Option<u32>,
     },
     /// Force-pause all outputs.
     Pause,
@@ -741,6 +747,9 @@ fn main() -> Result<()> {
             pause_maximize,
             throttle_occupied_fps,
             hyprland_parallax,
+            pause_on_audio,
+            pause_on_battery,
+            idle_timeout_secs,
         } => {
             let mut rules = match send_request(&socket, &Request::GetStatus)? {
                 Response::Status(s) => s.rules,
@@ -758,6 +767,15 @@ fn main() -> Result<()> {
             }
             if let Some(v) = hyprland_parallax {
                 rules.hyprland_background_parallax = v;
+            }
+            if let Some(v) = pause_on_audio {
+                rules.pause_on_audio = v;
+            }
+            if let Some(v) = pause_on_battery {
+                rules.pause_on_battery = v;
+            }
+            if let Some(v) = idle_timeout_secs {
+                rules.idle_timeout_secs = v;
             }
             match send_request(&socket, &Request::SetRules { rules })? {
                 Response::Ack => println!("Updated power and compositor rules"),

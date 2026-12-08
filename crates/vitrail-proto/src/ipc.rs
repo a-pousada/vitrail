@@ -127,6 +127,7 @@ mod tests {
                 pause_on_maximize: false,
                 throttle_occupied_fps: 15,
                 hyprland_background_parallax: true,
+                ..PauseRules::default()
             },
         };
         let mut buf = Vec::new();

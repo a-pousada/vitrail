@@ -1,7 +1,9 @@
+pub mod audio_monitor;
 pub mod compositor;
 pub mod hyprland;
 pub mod logind;
 pub mod niri;
+pub mod power;
 pub mod sway;
 pub mod wayland;
 pub mod x11;
@@ -71,6 +73,8 @@ pub enum PlatformEvent {
     SessionLockChanged(bool),
     PrepareForSleep(SleepDrainGate),
     ResumeFromSleep,
+    ExternalAudioActiveChanged(bool),
+    BatteryStateChanged(bool),
 }
 
 pub trait CompositorPolicySource {
