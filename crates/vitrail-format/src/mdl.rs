@@ -450,6 +450,21 @@ impl MdlMesh {
         layers: &[MdlAnimPlayback],
         time_sec: f32,
     ) -> (Vec<[f32; 3]>, Vec<EvaluatedAttachment>) {
+        self.evaluate_skinned_positions_and_attachments_with_overrides(
+            layers,
+            time_sec,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// Same as `evaluate_skinned_positions_and_attachments`, applying optional per-bone
+    /// local 4x4 matrix overrides (e.g. from SceneScript `setBoneTransform`).
+    pub fn evaluate_skinned_positions_and_attachments_with_overrides(
+        &self,
+        layers: &[MdlAnimPlayback],
+        time_sec: f32,
+        bone_overrides: &std::collections::HashMap<usize, [f32; 16]>,
+    ) -> (Vec<[f32; 3]>, Vec<EvaluatedAttachment>) {
         if self.bones.is_empty() {
             return (self.vertices.iter().map(|v| v.pos).collect(), Vec::new());
         }
@@ -575,7 +590,9 @@ impl MdlMesh {
                 }
             }
 
-            if weight_sum > 1e-5 || has_additive {
+            if let Some(ov_mat) = bone_overrides.get(&bone_idx) {
+                local_mats.push(*ov_mat);
+            } else if weight_sum > 1e-5 || has_additive {
                 local_mats.push(mat4_from_trs(pos, ang, scl));
             } else {
                 local_mats.push(bone.bind_local);
@@ -1377,5 +1394,17 @@ mod tests {
         let mdl = MdlMesh::from_bytes(&raw).expect("parse MDLA0003 2-anim");
         assert_eq!(mdl.animations.len(), 2);
         assert_eq!(mdl.animations[1].name, "a1");
+    }
+
+    #[test]
+    fn bone_override_shifts_skinned_vertex_positions() {
+        let raw = build_synthetic_two_bone_mdl("loop");
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse mdl");
+        let (base_pos, _) = mdl.evaluate_skinned_positions_and_attachments(&[], 0.0);
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert(0usize, mat4_from_trs([25.0, 0.0, 0.0], [0.0; 3], [1.0; 3]));
+        let (ov_pos, _) =
+            mdl.evaluate_skinned_positions_and_attachments_with_overrides(&[], 0.0, &overrides);
+        assert!((ov_pos[0][0] - base_pos[0][0] - 25.0).abs() < 1e-3);
     }
 }

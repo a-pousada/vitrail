@@ -542,7 +542,15 @@ pub struct SceneWallpaper {
     pointer_smoothed: [f32; 2],
     paused: bool,
     span_region: Option<[f32; 4]>,
+    dynamic_script_layers: HashMap<String, usize>,
     gpu: Option<SceneGpuState>,
+}
+
+fn static_scene_value<T>(v: T) -> vitrail_format::SceneValue<T> {
+    vitrail_format::SceneValue {
+        value: Some(v),
+        ..Default::default()
+    }
 }
 
 fn resolve_scheme_color(properties: &BTreeMap<String, ScenePropertyValue>) -> Option<[f32; 3]> {
@@ -2897,6 +2905,7 @@ impl SceneWallpaper {
             pointer_smoothed: [0.5, 0.5],
             paused: false,
             span_region: None,
+            dynamic_script_layers: HashMap::new(),
             gpu: None,
         })
     }
@@ -4350,13 +4359,66 @@ impl WallpaperInstance for SceneWallpaper {
             ];
 
             if let Some(eng) = &mut self.script_engine {
-                let _ = eng.step(
+                let out = eng.step(
                     self.elapsed_secs,
                     dt_secs,
                     cursor_world,
                     self.pointer_target,
                     &self.latest_audio,
                 );
+                for (di, dyn_layer) in out.created_layers.iter().enumerate() {
+                    let key = if dyn_layer.name.is_empty() {
+                        format!("__dyn_{di}")
+                    } else {
+                        dyn_layer.name.clone()
+                    };
+                    if let Some(&li) = self.dynamic_script_layers.get(&key) {
+                        if let Some(dst) = self.layers.get_mut(li) {
+                            dst.origin = dyn_layer.origin;
+                            dst.size = [dyn_layer.size[0].max(1.0), dyn_layer.size[1].max(1.0)];
+                            dst.scale = dyn_layer.scale;
+                            dst.angles_z_rad = dyn_layer.angles[2].to_radians();
+                            dst.alpha_prop = static_scene_value(dyn_layer.alpha);
+                            dst.visible_prop = static_scene_value(dyn_layer.visible);
+                            dst.color_prop = static_scene_value(format!(
+                                "{} {} {}",
+                                dyn_layer.color[0], dyn_layer.color[1], dyn_layer.color[2]
+                            ));
+                        }
+                    } else {
+                        let li = self.layers.len();
+                        self.layers.push(PreparedLayer {
+                            obj_idx: usize::MAX - di,
+                            name: key.clone(),
+                            base_tex_path: SOLID_WHITE_TEX_KEY.to_string(),
+                            is_fullscreen_post: false,
+                            is_compose_copy_bg: false,
+                            compose_source_rt: None,
+                            target_compose_rt: None,
+                            capture_composite_rts: Vec::new(),
+                            origin: dyn_layer.origin,
+                            size: [dyn_layer.size[0].max(1.0), dyn_layer.size[1].max(1.0)],
+                            scale: dyn_layer.scale,
+                            angles_z_rad: dyn_layer.angles[2].to_radians(),
+                            parallax_depth: [1.0, 1.0],
+                            alpha_prop: static_scene_value(dyn_layer.alpha),
+                            color_prop: static_scene_value(format!(
+                                "{} {} {}",
+                                dyn_layer.color[0], dyn_layer.color[1], dyn_layer.color[2]
+                            )),
+                            visible_prop: static_scene_value(dyn_layer.visible),
+                            blend: BlendKind::Translucent,
+                            cull_mode: None,
+                            effects: Vec::new(),
+                            sprite_frames: Vec::new(),
+                            sprite_time: 0.0,
+                            sprite_idx: 0,
+                            puppet: None,
+                        });
+                        self.draw_order.push(DrawItem::ImageLayer(li));
+                        self.dynamic_script_layers.insert(key, li);
+                    }
+                }
             }
             self.refresh_text_layers();
 
@@ -4552,9 +4614,23 @@ impl WallpaperInstance for SceneWallpaper {
                         additive: al.additive,
                     })
                     .collect();
-                let (positions, resolved_atts) = puppet
-                    .mesh
-                    .evaluate_skinned_positions_and_attachments(&playbacks, self.elapsed_secs);
+                let bone_overrides = self
+                    .script_engine
+                    .as_ref()
+                    .and_then(|e| e.last_output().layers.get(layer.obj_idx))
+                    .map(|l| &l.bone_overrides);
+                let (positions, resolved_atts) = match bone_overrides {
+                    Some(ov) if !ov.is_empty() => puppet
+                        .mesh
+                        .evaluate_skinned_positions_and_attachments_with_overrides(
+                            &playbacks,
+                            self.elapsed_secs,
+                            ov,
+                        ),
+                    _ => puppet
+                        .mesh
+                        .evaluate_skinned_positions_and_attachments(&playbacks, self.elapsed_secs),
+                };
                 for att in resolved_atts {
                     attachment_transforms.insert((layer.obj_idx, att.name), (att.pos, att.angle_z));
                 }
