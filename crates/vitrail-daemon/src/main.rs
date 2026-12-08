@@ -22,6 +22,7 @@ use vitrail_platform::audio_monitor::spawn_audio_activity_monitor;
 use vitrail_platform::compositor::ActiveCompositor;
 use vitrail_platform::hyprland::{HyprlandEndpoints, spawn_hyprland_observer};
 use vitrail_platform::logind::spawn_logind_observers;
+use vitrail_platform::mpris::spawn_mpris_observer;
 use vitrail_platform::niri::{NiriEndpoints, spawn_niri_observer};
 use vitrail_platform::power::is_on_battery;
 use vitrail_platform::sway::{SwayEndpoints, spawn_sway_observer};
@@ -34,8 +35,8 @@ use vitrail_proto::{
     default_config_path, default_socket_path, read_frame, send_request, write_frame,
 };
 use vitrail_render::{
-    DemandAudioMonitor, GpuContext, OutputGpuSurface, ProceduralWallpaper, SceneWallpaper,
-    SharedVideoPool, VideoWallpaper, WallpaperInstance,
+    DemandAudioMonitor, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface, ProceduralWallpaper,
+    SceneWallpaper, SharedVideoPool, VideoWallpaper, WallpaperInstance,
 };
 use web_host::WebHelperController;
 
@@ -209,6 +210,7 @@ struct DaemonState {
     external_audio_active: bool,
     on_battery: bool,
     user_idle: bool,
+    last_media: MediaPlaybackSnapshot,
     global_paused_override: Option<bool>,
     subscribers: Vec<UnixStream>,
     playlists: PlaylistScheduler,
@@ -617,6 +619,7 @@ impl DaemonState {
                     instance.release_gpu_resources();
                     *instance =
                         create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
+                    instance.update_media_state(&self.last_media);
                 } else {
                     instance.apply_spec(&assignment.wallpaper);
                 }
@@ -653,6 +656,7 @@ impl DaemonState {
             let mut instance =
                 create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
             instance.set_paused(paused);
+            instance.update_media_state(&self.last_media);
 
             info!(
                 output = %metrics.name,
@@ -1093,6 +1097,27 @@ impl DaemonState {
                     self.refresh_all_policies();
                 }
             }
+            PlatformEvent::MprisChanged(mpris) => {
+                let media = MediaPlaybackSnapshot {
+                    enabled: mpris.enabled,
+                    playback_state: mpris.playback_state,
+                    title: mpris.title,
+                    artist: mpris.artist,
+                    album_title: mpris.album_title,
+                    album_artist: mpris.album_artist,
+                    genres: mpris.genres,
+                    content_type: mpris.content_type,
+                    art_url: mpris.art_url,
+                };
+                if self.last_media != media {
+                    self.last_media = media;
+                    for ro in self.render_outputs.values_mut() {
+                        if let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend {
+                            instance.update_media_state(&self.last_media);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1492,7 +1517,8 @@ fn main() -> Result<()> {
         ActiveCompositor::WaylandGeneric { .. } | ActiveCompositor::X11Generic { .. } => {}
     }
     spawn_logind_observers(platform_tx.clone());
-    spawn_audio_activity_monitor(platform_tx);
+    spawn_audio_activity_monitor(platform_tx.clone());
+    spawn_mpris_observer(platform_tx);
 
     loop_handle
         .insert_source(platform_rx, |event, _, state: &mut DaemonState| {
@@ -1599,6 +1625,7 @@ fn main() -> Result<()> {
         external_audio_active: false,
         on_battery: initial_on_battery,
         user_idle: false,
+        last_media: MediaPlaybackSnapshot::default(),
         global_paused_override: None,
         subscribers: Vec::new(),
         playlists: PlaylistScheduler::new(),

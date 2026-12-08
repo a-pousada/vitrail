@@ -1,3 +1,4 @@
+use crate::MediaPlaybackSnapshot;
 use crate::audio_fft::AudioSpectrumFrame;
 use anyhow::{Context as _, Result};
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -112,6 +113,7 @@ struct CompiledBinding {
     has_media_playback_changed: bool,
     has_media_properties_changed: bool,
     has_media_status_changed: bool,
+    has_media_thumbnail_changed: bool,
     disabled: bool,
     last_val: ScriptVal,
 }
@@ -145,6 +147,7 @@ pub struct SceneScriptEngine {
     uses_pointer: bool,
     initialized: bool,
     last_output: ScriptFrameOutput,
+    last_media: MediaPlaybackSnapshot,
 }
 
 impl SceneScriptEngine {
@@ -206,6 +209,7 @@ impl SceneScriptEngine {
                     .collect(),
                 ..Default::default()
             },
+            last_media: MediaPlaybackSnapshot::default(),
         };
 
         engine.install_prelude(canvas_size, layers, user_properties)?;
@@ -340,6 +344,8 @@ impl SceneScriptEngine {
                     ns.get::<_, Function>("mediaPropertiesChanged").is_ok();
                 let has_media_status_changed =
                     ns.get::<_, Function>("mediaStatusChanged").is_ok();
+                let has_media_thumbnail_changed =
+                    ns.get::<_, Function>("mediaThumbnailChanged").is_ok();
 
                 if let Ok(reg_fn) = globals.get::<_, Function>("__vitrail_register_module")
                     && let Err(err) = reg_fn.call::<_, ()>((idx as i32, ns))
@@ -360,6 +366,7 @@ impl SceneScriptEngine {
                     has_media_playback_changed,
                     has_media_properties_changed,
                     has_media_status_changed,
+                    has_media_thumbnail_changed,
                     disabled: false,
                     last_val: spec.initial_value.clone(),
                 })
@@ -581,11 +588,50 @@ impl SceneScriptEngine {
         }
     }
 
+    pub fn update_media(&mut self, media: &MediaPlaybackSnapshot) {
+        if self.bindings.is_empty() || self.last_media == *media {
+            return;
+        }
+        if self.last_media.enabled != media.enabled {
+            self.notify_media_status(media.enabled);
+        }
+        if self.last_media.playback_state != media.playback_state {
+            self.notify_media_playback(media.playback_state as i32);
+        }
+        if self.last_media.title != media.title
+            || self.last_media.artist != media.artist
+            || self.last_media.album_title != media.album_title
+            || self.last_media.album_artist != media.album_artist
+            || self.last_media.genres != media.genres
+            || self.last_media.content_type != media.content_type
+        {
+            self.notify_media_properties_full(media);
+        }
+        if self.last_media.art_url != media.art_url {
+            self.notify_media_thumbnail(!media.art_url.is_empty());
+        }
+        self.last_media = media.clone();
+    }
+
     pub fn notify_media_properties(&mut self, title: &str, artist: &str, album: &str) {
+        self.notify_media_properties_full(&MediaPlaybackSnapshot {
+            enabled: true,
+            playback_state: 1,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album_title: album.to_string(),
+            ..Default::default()
+        });
+    }
+
+    fn notify_media_properties_full(&mut self, media: &MediaPlaybackSnapshot) {
         let payload = serde_json::json!({
-            "title": title,
-            "artist": artist,
-            "albumTitle": album,
+            "title": media.title,
+            "artist": media.artist,
+            "albumTitle": media.album_title,
+            "albumArtist": media.album_artist,
+            "genres": media.genres,
+            "contentType": media.content_type,
         })
         .to_string();
         for idx in 0..self.bindings.len() {
@@ -601,6 +647,26 @@ impl SceneScriptEngine {
                     .get::<_, Function>("__vitrail_call_media_properties")
                 {
                     let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, payload.as_str()));
+                }
+            });
+            self.disarm_deadline();
+        }
+    }
+
+    pub fn notify_media_thumbnail(&mut self, has_thumbnail: bool) {
+        for idx in 0..self.bindings.len() {
+            if self.bindings[idx].disabled || !self.bindings[idx].has_media_thumbnail_changed {
+                continue;
+            }
+            let id = self.bindings[idx].id;
+            let layer_idx = self.bindings[idx].layer_index;
+            self.arm_deadline();
+            self.context.with(|ctx| {
+                if let Ok(call_fn) = ctx
+                    .globals()
+                    .get::<_, Function>("__vitrail_call_media_thumbnail")
+                {
+                    let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, has_thumbnail));
                 }
             });
             self.disarm_deadline();
@@ -1771,6 +1837,14 @@ globalThis.__vitrail_call_media_properties = function(id, layerIdx, jsonStr) {
     mod.mediaPropertiesChanged(JSON.parse(jsonStr || '{}'));
 };
 
+globalThis.__vitrail_call_media_thumbnail = function(id, layerIdx, hasThumbnail) {
+    const mod = globalThis.__vitrail_modules[id];
+    if (!mod || typeof mod.mediaThumbnailChanged !== 'function') return;
+    globalThis.thisLayer = globalThis.__vitrail_layers[layerIdx] || null;
+    globalThis.thisObject = globalThis.thisLayer;
+    mod.mediaThumbnailChanged({ hasThumbnail: !!hasThumbnail });
+};
+
 globalThis.__vitrail_apply_target = function(layerIdx, prop, val) {
     const layer = globalThis.__vitrail_layers[layerIdx];
     if (!layer) return;
@@ -2175,5 +2249,52 @@ mod tests {
         );
 
         eng.notify_media_properties("Song", "Artist", "Album");
+    }
+
+    #[test]
+    fn update_media_dispatches_mpris_snapshot_deltas() {
+        let mut engine = SceneScriptEngine::new(
+            [1920.0, 1080.0],
+            &sample_layers(),
+            &[ScriptBindingSpec {
+                layer_index: 0,
+                target: ScriptTarget::LayerText,
+                source: r#"
+                    'use strict';
+                    export function mediaStatusChanged(ev) {
+                        if (!ev.enabled) thisLayer.text = 'disabled';
+                    }
+                    export function mediaPlaybackChanged(ev) {
+                        if (ev.state === engine.PLAYBACK_PLAYING) thisLayer.text = 'playing';
+                    }
+                    export function mediaPropertiesChanged(ev) {
+                        if (ev.title) thisLayer.text = ev.title + ' [' + (ev.albumArtist || '') + ']';
+                    }
+                "#
+                .into(),
+                initial_value: ScriptVal::String("idle".into()),
+                script_properties: BTreeMap::new(),
+            }],
+            &BTreeMap::new(),
+        )
+        .expect("init quickjs");
+
+        let snap = MediaPlaybackSnapshot {
+            enabled: true,
+            playback_state: 1,
+            title: "Resonance".into(),
+            artist: "HOME".into(),
+            album_title: "Odyssey".into(),
+            album_artist: "HOME".into(),
+            genres: "Synthwave".into(),
+            content_type: "music".into(),
+            art_url: "file:///tmp/cover.png".into(),
+        };
+        engine.update_media(&snap);
+        let out = engine.step(0.016, 0.016, [0.0; 2], [0.5; 2], &AudioSpectrumFrame::default());
+        assert_eq!(
+            out.layers[0].text.as_deref(),
+            Some("Resonance [HOME]")
+        );
     }
 }

@@ -2,6 +2,7 @@ pub mod audio_monitor;
 pub mod compositor;
 pub mod hyprland;
 pub mod logind;
+pub mod mpris;
 pub mod niri;
 pub mod power;
 pub mod sway;
@@ -75,6 +76,7 @@ pub enum PlatformEvent {
     ResumeFromSleep,
     ExternalAudioActiveChanged(bool),
     BatteryStateChanged(bool),
+    MprisChanged(mpris::MprisSnapshot),
 }
 
 pub trait CompositorPolicySource {

@@ -5,6 +5,7 @@ use crate::particles::{
     ParticleVertex, generate_soft_radial_glow_rgba,
 };
 use crate::scene_audio::{SceneAudioLease, SceneSoundTrackSpec, SoundPlaybackMode};
+use crate::MediaPlaybackSnapshot;
 use crate::scenescript::{
     ParticleOverrideField, SceneScriptEngine, ScriptBindingSpec, ScriptLayerInit, ScriptTarget,
     ScriptVal,
@@ -490,6 +491,8 @@ pub struct SceneWallpaper {
     pointer_target: [f32; 2],
     pointer_smoothed: [f32; 2],
     paused: bool,
+    last_media_thumbnail_url: String,
+    pending_media_thumbnail_url: Option<String>,
     gpu: Option<SceneGpuState>,
 }
 
@@ -2842,6 +2845,8 @@ impl SceneWallpaper {
             pointer_target: [0.5, 0.5],
             pointer_smoothed: [0.5, 0.5],
             paused: false,
+            last_media_thumbnail_url: String::new(),
+            pending_media_thumbnail_url: None,
             gpu: None,
         })
     }
@@ -2872,6 +2877,41 @@ impl SceneWallpaper {
             tl.last_text = next_text;
             tl.current_rgba = next_rgba;
             tl.dirty = true;
+        }
+    }
+
+    fn flush_pending_media_thumbnail(&mut self, gpu: &GpuContext) {
+        let Some(url) = self.pending_media_thumbnail_url.take() else {
+            return;
+        };
+        let Some(state) = &mut self.gpu else {
+            return;
+        };
+        let Some(raw_path) = url.strip_prefix("file://") else {
+            return;
+        };
+        let decoded_path = raw_path.replace("%20", " ");
+        let Ok(bytes) = std::fs::read(&decoded_path) else {
+            return;
+        };
+        let Ok((w, h, rgba)) = TexImage::decode_embedded_rgba8(&bytes) else {
+            return;
+        };
+        if w == 0 || h == 0 {
+            return;
+        }
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.min(MAX_UPLOAD_RGBA8_DIM);
+        let (up_w, up_h, up_rgba) = if w > max_dim || h > max_dim {
+            let (dw, dh) = scaled_fbo_dims(w, h, max_dim);
+            (dw, dh, downscale_rgba8_bilinear(&rgba, w, h, dw, dh))
+        } else {
+            (w, h, rgba)
+        };
+        if let Ok(tex) = try_upload_rgba8_texture(gpu, "$mediaThumbnail", up_w, up_h, &up_rgba) {
+            state.textures.insert(
+                "$mediaThumbnail".to_string(),
+                GpuTexEntry::from_parts(tex, up_w, up_h, up_w, up_h, 0, true, false, None),
+            );
         }
     }
 
@@ -4049,6 +4089,16 @@ impl WallpaperInstance for SceneWallpaper {
         }
     }
 
+    fn update_media_state(&mut self, media: &MediaPlaybackSnapshot) {
+        if let Some(eng) = &mut self.script_engine {
+            eng.update_media(media);
+        }
+        if media.art_url != self.last_media_thumbnail_url {
+            self.last_media_thumbnail_url = media.art_url.clone();
+            self.pending_media_thumbnail_url = Some(media.art_url.clone());
+        }
+    }
+
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         self.audio_monitor
@@ -4199,6 +4249,7 @@ impl WallpaperInstance for SceneWallpaper {
         self.ensure_gpu(gpu, format);
         self.last_surface_size = [physical_size[0].max(1), physical_size[1].max(1)];
         self.flush_dirty_text_layers(gpu);
+        self.flush_pending_media_thumbnail(gpu);
 
         let dt = Duration::from_secs_f32(self.last_dt_secs);
         // Step 1: Advance any embedded MP4-in-TEX video textures.
