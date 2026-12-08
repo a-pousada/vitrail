@@ -361,6 +361,7 @@ impl GpuTexEntry {
         let shared = Arc::new(SharedGpuTexture {
             texture,
             view,
+            extra_views: Vec::new(),
             tex_width,
             tex_height,
             img_width,
@@ -370,6 +371,26 @@ impl GpuTexEntry {
             nearest,
         });
         Self::from_shared(shared, video_driver)
+    }
+
+    fn with_extra_views(mut self, extra_views: Vec<wgpu::TextureView>) -> Self {
+        if !extra_views.is_empty()
+            && let Some(shared) = Arc::get_mut(&mut self.shared)
+        {
+            shared.extra_views = extra_views;
+        }
+        self
+    }
+
+    fn view_for_image(&self, image_id: u32) -> &wgpu::TextureView {
+        if image_id == 0 {
+            &self.view
+        } else {
+            self.shared
+                .extra_views
+                .get((image_id - 1) as usize)
+                .unwrap_or(&self.view)
+        }
     }
 }
 
@@ -764,19 +785,63 @@ fn upload_tex_image(
 ) -> Result<(GpuTexEntry, usize)> {
     let clamp_uvs = tex.flags.clamp_uvs();
     let nearest = tex.flags.no_interpolation();
+    let (entry, mut total_bytes) = upload_tex_payload(
+        gpu,
+        label,
+        &tex.payload,
+        tex.texture_width,
+        tex.texture_height,
+        tex.image_width,
+        tex.image_height,
+        clamp_uvs,
+        nearest,
+        Some(video_pool),
+    )?;
+    if tex.extra_images.is_empty() {
+        return Ok((entry, total_bytes));
+    }
+    let mut extra_views = Vec::with_capacity(tex.extra_images.len());
+    for (idx, extra_payload) in tex.extra_images.iter().enumerate() {
+        let extra_label = format!("{label}#page{}", idx + 1);
+        if let Ok((extra_entry, extra_bytes)) = upload_tex_payload(
+            gpu,
+            &extra_label,
+            extra_payload,
+            tex.texture_width,
+            tex.texture_height,
+            tex.image_width,
+            tex.image_height,
+            clamp_uvs,
+            nearest,
+            None,
+        ) {
+            total_bytes += extra_bytes;
+            extra_views.push(extra_entry.view);
+        }
+    }
+    Ok((entry.with_extra_views(extra_views), total_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_tex_payload(
+    gpu: &GpuContext,
+    label: &str,
+    payload: &TexPayload,
+    tex_width: u32,
+    tex_height: u32,
+    img_width: u32,
+    img_height: u32,
+    clamp_uvs: bool,
+    nearest: bool,
+    video_pool: Option<&SharedVideoPool>,
+) -> Result<(GpuTexEntry, usize)> {
     let gpu_max_dim = gpu.device.limits().max_texture_dimension_2d;
     let max_rgba_dim = gpu_max_dim.min(MAX_UPLOAD_RGBA8_DIM);
 
-    match &tex.payload {
+    match payload {
         TexPayload::EmbeddedMp4(mp4_bytes) => {
-            let w = tex
-                .image_width
-                .max(tex.texture_width)
-                .clamp(16, MAX_SCENE_FBO_DIM);
-            let h = tex
-                .image_height
-                .max(tex.texture_height)
-                .clamp(16, MAX_SCENE_FBO_DIM);
+            let w = img_width.max(tex_width).clamp(16, MAX_SCENE_FBO_DIM);
+            let h = img_height.max(tex_height).clamp(16, MAX_SCENE_FBO_DIM);
             let hash = blake3::hash(mp4_bytes).to_hex().to_string();
             let cache_dir = tex_video_cache_dir()
                 .unwrap_or_else(|| std::env::temp_dir().join("vitrail-tex-video"));
@@ -796,7 +861,8 @@ fn upload_tex_image(
                 muted: true,
                 volume: 0.0,
             };
-            let video_driver = VideoWallpaper::from_spec(&video_spec, video_pool).ok();
+            let video_driver =
+                video_pool.and_then(|pool| VideoWallpaper::from_spec(&video_spec, pool).ok());
             let rt = create_render_target(gpu, label, w, h, wgpu::TextureFormat::Rgba8Unorm);
             Ok((
                 GpuTexEntry::from_parts(
@@ -838,8 +904,8 @@ fn upload_tex_image(
                     texture,
                     orig_w,
                     orig_h,
-                    tex.image_width.min(orig_w).max(1),
-                    tex.image_height.min(orig_h).max(1),
+                    img_width.min(orig_w).max(1),
+                    img_height.min(orig_h).max(1),
                     0,
                     clamp_uvs,
                     nearest,
@@ -867,6 +933,8 @@ fn upload_tex_image(
                         TexFormat::Dxt1 => wgpu::TextureFormat::Bc1RgbaUnorm,
                         TexFormat::Dxt3 => wgpu::TextureFormat::Bc2RgbaUnorm,
                         TexFormat::Dxt5 => wgpu::TextureFormat::Bc3RgbaUnorm,
+                        TexFormat::Bc7 => wgpu::TextureFormat::Bc7RgbaUnorm,
+                        TexFormat::Bc6H => wgpu::TextureFormat::Bc6hRgbUfloat,
                         _ => unreachable!(),
                     };
                     let valid_mips = count_valid_mip_levels(mipmaps, w, h);
@@ -933,8 +1001,8 @@ fn upload_tex_image(
                             texture,
                             aligned_w,
                             aligned_h,
-                            tex.image_width.min(aligned_w).max(1),
-                            tex.image_height.min(aligned_h).max(1),
+                            img_width.min(aligned_w).max(1),
+                            img_height.min(aligned_h).max(1),
                             0,
                             clamp_uvs,
                             nearest,
@@ -961,8 +1029,8 @@ fn upload_tex_image(
                             texture,
                             w,
                             h,
-                            tex.image_width.min(w).max(1),
-                            tex.image_height.min(h).max(1),
+                            img_width.min(w).max(1),
+                            img_height.min(h).max(1),
                             0,
                             clamp_uvs,
                             nearest,
@@ -1021,8 +1089,8 @@ fn upload_tex_image(
                         texture,
                         w,
                         h,
-                        tex.image_width.min(w).max(1),
-                        tex.image_height.min(h).max(1),
+                        img_width.min(w).max(1),
+                        img_height.min(h).max(1),
                         tex0_format,
                         clamp_uvs,
                         nearest,
@@ -1035,6 +1103,7 @@ fn upload_tex_image(
             let (wgpu_fmt, bpp): (wgpu::TextureFormat, usize) = match format {
                 TexFormat::Rgba8888 => (wgpu::TextureFormat::Rgba8Unorm, 4),
                 TexFormat::Rgba16F => (wgpu::TextureFormat::Rgba16Float, 8),
+                TexFormat::R16F => (wgpu::TextureFormat::R16Float, 2),
                 _ => (wgpu::TextureFormat::Rgba8Unorm, 4),
             };
             let needed = (w as usize) * (h as usize) * bpp;
@@ -1066,8 +1135,8 @@ fn upload_tex_image(
                         texture,
                         w,
                         h,
-                        tex.image_width.min(w).max(1),
-                        tex.image_height.min(h).max(1),
+                        img_width.min(w).max(1),
+                        img_height.min(h).max(1),
                         0,
                         clamp_uvs,
                         nearest,
@@ -1135,8 +1204,8 @@ fn upload_tex_image(
                     texture,
                     w,
                     h,
-                    tex.image_width.min(w).max(1),
-                    tex.image_height.min(h).max(1),
+                    img_width.min(w).max(1),
+                    img_height.min(h).max(1),
                     0,
                     clamp_uvs,
                     nearest,
@@ -4761,12 +4830,17 @@ impl WallpaperInstance for SceneWallpaper {
                         } else {
                             base_uv_rect
                         };
+                        let active_base_view = layer
+                            .sprite_frames
+                            .get(layer.sprite_idx)
+                            .map(|f| base_tex.view_for_image(f.image_id))
+                            .unwrap_or(&base_tex.view);
                         let (seed_view, seed_tex_format) = if let Some(rt) = compose_src_rt {
                             (&rt.view, 0u32)
                         } else if layer.is_fullscreen_post || layer.is_compose_copy_bg {
                             (&state.scene_fbo.view, 0u32)
                         } else {
-                            (&base_tex.view, base_tex.tex0_format)
+                            (active_base_view, base_tex.tex0_format)
                         };
                         let seed_u = QuadUniforms {
                             mvp: [
@@ -5049,10 +5123,15 @@ impl WallpaperInstance for SceneWallpaper {
                         } else {
                             &state.sampler_linear_repeat
                         };
+                        let active_base_view = layer
+                            .sprite_frames
+                            .get(layer.sprite_idx)
+                            .map(|f| base_tex.view_for_image(f.image_id))
+                            .unwrap_or(&base_tex.view);
                         if let Some(rt) = compose_src_rt {
                             (&rt.view, base_uv_rect, &state.sampler_linear_clamp, 0)
                         } else {
-                            (&base_tex.view, base_uv_rect, samp, base_tex.tex0_format)
+                            (active_base_view, base_uv_rect, samp, base_tex.tex0_format)
                         }
                     };
 

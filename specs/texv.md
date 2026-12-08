@@ -19,6 +19,9 @@ Every `.tex` file consists of sequential null-terminated 9-byte ASCII magic head
   - `8` = `RG88` (`wgpu::TextureFormat::Rg8Unorm`)
   - `9` = `R8` (`wgpu::TextureFormat::R8Unorm`)
   - `10` = `RGBA16161616F` (`wgpu::TextureFormat::Rgba16Float`)
+  - `11` = `R16F` (`wgpu::TextureFormat::R16Float`)
+  - `12` = `BC7` (`wgpu::TextureFormat::Bc7RgbaUnorm`)
+  - `13` = `BC6H` (`wgpu::TextureFormat::Bc6hRgbUfloat`)
 - `flags: u32` bitmask:
   - `1 << 0` (`0x01`): `NoInterpolation` (`FilterMode::Nearest`)
   - `1 << 1` (`0x02`): `ClampUVs` (`AddressMode::ClampToEdge`)
@@ -30,7 +33,7 @@ Every `.tex` file consists of sequential null-terminated 9-byte ASCII magic head
 
 ### 3. `TEXB` Image Payload Container
 - `magic`: `[u8; 9]` = `"TEXB0001\0"` .. `"TEXB0004\0"`.
-- `image_count: u32`: Number of sub-images (typically `1`).
+- `image_count: u32`: Number of sub-images (typically `1`; multi-image `TEXS` spritesheets store additional pages in `extra_images`).
 - If version `>= 3` (`TEXB0003`, `TEXB0004`): `free_image_format: i32` (`-1` = raw/DXT mipmaps; `>= 0` = standard encoded image container such as PNG/JPEG/BMP/WebP or `35` = MP4).
 - If version `>= 4` (`TEXB0004`): `is_video_mp4: u32` (`1` = payload is an embedded MP4 stream).
 - For each image in `0..image_count`:
@@ -54,4 +57,4 @@ Every `.tex` file consists of sequential null-terminated 9-byte ASCII magic head
 - Detect embedded MP4 via `is_video_mp4 == 1`, `free_image_format == 35`, or ISO BMFF `ftyp` magic at bytes `4..8`.
 
 ## Unknowns
-- Rare `TEXB` revisions beyond `0004` or esoteric `TEXI` format enum IDs (`>10`) are tracked by `vitrailctl compat-scan` and reported explicitly rather than panicking.
+- Rare `TEXB` revisions beyond `0004` or esoteric `TEXI` format enum IDs (`>13`) are tracked by `vitrailctl compat-scan` and reported explicitly rather than panicking.
