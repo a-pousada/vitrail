@@ -64,6 +64,7 @@ struct PresentUniforms {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    span_rect: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> present_u: PresentUniforms;
@@ -120,7 +121,7 @@ fn fs_present(in: PresentOut) -> @location(0) vec4<f32> {
     let scene_aspect = max(present_u.scene_size.x, 1.0) / max(present_u.scene_size.y, 1.0);
 
     let align = clamp(vec2<f32>(present_u.align_x, present_u.align_y), vec2<f32>(0.0), vec2<f32>(1.0));
-    var uv = in.uv;
+    var uv = mix(present_u.span_rect.xy, present_u.span_rect.zw, in.uv);
     if (present_u.fit_mode == 0u) {
         // Cover: preserve aspect ratio and fill the entire monitor per align_x/align_y.
         if (surf_aspect > scene_aspect) {

@@ -104,6 +104,7 @@ struct PresentUniforms {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    span_rect: [f32; 4],
 }
 
 #[repr(C)]
@@ -491,6 +492,7 @@ pub struct SceneWallpaper {
     pointer_target: [f32; 2],
     pointer_smoothed: [f32; 2],
     paused: bool,
+    span_region: Option<[f32; 4]>,
     gpu: Option<SceneGpuState>,
 }
 
@@ -2843,6 +2845,7 @@ impl SceneWallpaper {
             pointer_target: [0.5, 0.5],
             pointer_smoothed: [0.5, 0.5],
             paused: false,
+            span_region: None,
             gpu: None,
         })
     }
@@ -4032,6 +4035,10 @@ impl WallpaperInstance for SceneWallpaper {
                 .script_engine
                 .as_ref()
                 .is_some_and(|e| e.uses_pointer())
+    }
+
+    fn set_span_region(&mut self, region: Option<[f32; 4]>) {
+        self.span_region = region;
     }
 
     fn apply_spec(&mut self, spec: &WallpaperSpec) {
@@ -5488,6 +5495,7 @@ impl WallpaperInstance for SceneWallpaper {
             _pad0: 0,
             _pad1: 0,
             _pad2: 0,
+            span_rect: self.span_region.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         };
         gpu.queue.write_buffer(
             &state.present_uniform_buf,

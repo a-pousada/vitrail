@@ -606,6 +606,7 @@ impl DaemonState {
                 ro.assignment = assignment.clone();
                 ro.policy = policy;
                 instance.set_paused(paused);
+                instance.set_span_region(assignment.span_region);
                 ro.force_redraw = true;
                 if let Some(gpu) = &self.gpu {
                     gpu_surface.resize(gpu, physical_size);
@@ -636,6 +637,7 @@ impl DaemonState {
             let mut instance =
                 create_wgpu_wallpaper_instance(&assignment.wallpaper, &self.video_pool);
             instance.set_paused(paused);
+            instance.set_span_region(assignment.span_region);
 
             info!(
                 output = %metrics.name,

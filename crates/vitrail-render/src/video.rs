@@ -90,6 +90,7 @@ pub struct VideoUniforms {
     pub align_x: f32,
     pub align_y: f32,
     pub _pad2: u32,
+    pub span_rect: [f32; 4],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1003,6 +1004,7 @@ pub struct VideoWallpaper {
     muted: bool,
     volume: f32,
     paused: bool,
+    span_region: Option<[f32; 4]>,
     stream: Arc<SharedVideoStream>,
     uploaded_seq: u64,
     dirty_params: bool,
@@ -1043,6 +1045,7 @@ impl VideoWallpaper {
             muted: *muted,
             volume: *volume,
             paused: false,
+            span_region: None,
             stream,
             uploaded_seq: 0,
             dirty_params: true,
@@ -1368,6 +1371,13 @@ impl WallpaperInstance for VideoWallpaper {
         self.stream.shared.control_cvar.notify_all();
     }
 
+    fn set_span_region(&mut self, region: Option<[f32; 4]>) {
+        if self.span_region != region {
+            self.span_region = region;
+            self.dirty_params = true;
+        }
+    }
+
     fn poll_frame_ready(&mut self, _dt: Duration) -> bool {
         self.dirty_params || self.stream.frame_seq() != self.uploaded_seq
     }
@@ -1544,6 +1554,7 @@ impl WallpaperInstance for VideoWallpaper {
             align_x: self.align_x,
             align_y: self.align_y,
             _pad2: 0,
+            span_rect: self.span_region.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         };
         gpu.queue
             .write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -1592,7 +1603,7 @@ mod tests {
 
     #[test]
     fn video_uniforms_alignment_and_size() {
-        assert_eq!(std::mem::size_of::<VideoUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<VideoUniforms>(), 64);
         assert_eq!(std::mem::align_of::<VideoUniforms>(), 4);
     }
 
