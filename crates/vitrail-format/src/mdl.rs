@@ -18,6 +18,14 @@ pub struct MdlVertex {
     pub bone_indices: [u32; 4],
     pub bone_weights: [f32; 4],
     pub uv: [f32; 2],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdlBlendShape {
+    pub name: String,
+    pub deltas: Vec<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +100,7 @@ pub struct MdlMesh {
     pub bones: Vec<MdlBone>,
     pub attachments: Vec<MdlAttachment>,
     pub animations: Vec<MdlAnimation>,
+    pub blend_shapes: Vec<MdlBlendShape>,
 }
 
 struct Cursor<'a> {
@@ -379,7 +388,40 @@ impl MdlMesh {
             bones,
             attachments,
             animations,
+            blend_shapes: Vec::new(),
         })
+    }
+
+    /// Computes area-weighted smooth vertex normals from triangle `indices` and `pos`.
+    pub fn compute_smooth_normals(&mut self) {
+        let mut accum = vec![[0.0f32; 3]; self.vertices.len()];
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= self.vertices.len() || i1 >= self.vertices.len() || i2 >= self.vertices.len() {
+                continue;
+            }
+            let p0 = self.vertices[i0].pos;
+            let p1 = self.vertices[i1].pos;
+            let p2 = self.vertices[i2].pos;
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            for idx in [i0, i1, i2] {
+                accum[idx][0] += n[0];
+                accum[idx][1] += n[1];
+                accum[idx][2] += n[2];
+            }
+        }
+        for (v, acc) in self.vertices.iter_mut().zip(accum) {
+            let len = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+            if len > 1e-6 {
+                v.normal = [acc[0] / len, acc[1] / len, acc[2] / len];
+            }
+        }
     }
 
     /// Evaluates skinned 3D vertex positions at `time_sec` using the provided active
@@ -907,6 +949,8 @@ fn decode_skinned_vertices(
                 read_f32_le(vb_bytes, base + uv_off),
                 read_f32_le(vb_bytes, base + uv_off + 4),
             ],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
         });
     }
     verts
@@ -929,6 +973,8 @@ fn decode_static_vertices(vb_bytes: &[u8], stride: usize, uv_off: usize) -> Vec<
                 read_f32_le(vb_bytes, base + uv_off),
                 read_f32_le(vb_bytes, base + uv_off + 4),
             ],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
         });
     }
     verts
@@ -1252,5 +1298,49 @@ mod tests {
         assert_eq!(atts0.len(), 1);
         assert!((atts0[0].pos[0] - 5.0).abs() < 1e-3);
         assert!((atts0[0].pos[1] - 12.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn computes_smooth_normals_for_3d_triangle_mesh() {
+        let mut mesh = MdlMesh {
+            magic: "MDLV0023".to_string(),
+            material: String::new(),
+            vertex_format: 0x0f,
+            vertices: vec![
+                MdlVertex {
+                    pos: [0.0, 0.0, 0.0],
+                    bone_indices: [0; 4],
+                    bone_weights: [0.0; 4],
+                    uv: [0.0, 0.0],
+                    normal: [0.0, 0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MdlVertex {
+                    pos: [1.0, 0.0, 0.0],
+                    bone_indices: [0; 4],
+                    bone_weights: [0.0; 4],
+                    uv: [1.0, 0.0],
+                    normal: [0.0, 0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+                MdlVertex {
+                    pos: [0.0, 1.0, 0.0],
+                    bone_indices: [0; 4],
+                    bone_weights: [0.0; 4],
+                    uv: [0.0, 1.0],
+                    normal: [0.0, 0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            bones: Vec::new(),
+            attachments: Vec::new(),
+            animations: Vec::new(),
+            blend_shapes: Vec::new(),
+        };
+        mesh.compute_smooth_normals();
+        for v in &mesh.vertices {
+            assert!((v.normal[2] - 1.0).abs() < 1e-5);
+        }
     }
 }
