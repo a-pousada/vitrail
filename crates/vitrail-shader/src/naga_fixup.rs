@@ -58,7 +58,10 @@ struct FloatIndexCast {
 fn scalar_of_numeric(ty: &TypeInner) -> Option<(Scalar, Option<VectorSize>)> {
     match ty {
         TypeInner::Scalar(s)
-            if matches!(s.kind, ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint) =>
+            if matches!(
+                s.kind,
+                ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint
+            ) =>
         {
             Some((*s, None))
         }
@@ -775,7 +778,10 @@ fn coerce_numeric_to_bool(
 ) -> Option<(Handle<Expression>, Range<Expression>)> {
     let ty = infer_expr_type(module, func, cond)?;
     if let TypeInner::Scalar(sc) = ty
-        && matches!(sc.kind, ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint)
+        && matches!(
+            sc.kind,
+            ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint
+        )
     {
         let zero_expr = make_zero_value(module, TypeInner::Scalar(sc), span);
         let zero_h = func.expressions.append(zero_expr, span);

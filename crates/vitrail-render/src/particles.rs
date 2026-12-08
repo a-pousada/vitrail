@@ -494,9 +494,8 @@ impl ParticleSystemInstance {
                         }
                     }
                     ParticleOperator::CapVelocity { max_speed } => {
-                        let spd =
-                            (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
-                                .sqrt();
+                        let spd = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
+                            .sqrt();
                         if spd > *max_speed && spd > 1e-5 {
                             let scale = *max_speed / spd;
                             p.vel[0] *= scale;
@@ -510,11 +509,10 @@ impl ParticleSystemInstance {
                         bounce,
                         behavior,
                     } => {
-                        let nlen = (normal[0] * normal[0]
-                            + normal[1] * normal[1]
-                            + normal[2] * normal[2])
-                            .sqrt()
-                            .max(1e-5);
+                        let nlen =
+                            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                                .sqrt()
+                                .max(1e-5);
                         let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
                         let signed_d =
                             p.pos[0] * n[0] + p.pos[1] * n[1] + p.pos[2] * n[2] - *distance;
@@ -1140,12 +1138,7 @@ fn resolve_control_point(
     system_origin
 }
 
-fn apply_collision_response(
-    p: &mut LiveParticle,
-    normal: [f32; 3],
-    bounce: f32,
-    behavior: &str,
-) {
+fn apply_collision_response(p: &mut LiveParticle, normal: [f32; 3], bounce: f32, behavior: &str) {
     match behavior {
         "kill" => {
             p.age = p.lifetime;
@@ -1165,13 +1158,7 @@ fn apply_collision_response(
     }
 }
 
-fn catmull_rom_vec3(
-    p0: [f32; 3],
-    p1: [f32; 3],
-    p2: [f32; 3],
-    p3: [f32; 3],
-    t: f32,
-) -> [f32; 3] {
+fn catmull_rom_vec3(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
     let t2 = t * t;
     let t3 = t2 * t;
     let mut out = [0.0f32; 3];
