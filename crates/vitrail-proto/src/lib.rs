@@ -1,5 +1,6 @@
 pub mod config;
 pub mod ipc;
+pub mod playlist;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,6 +12,11 @@ pub use config::{ActiveConfig, default_config_path};
 pub use ipc::{
     DaemonEvent, MAX_FRAME_BYTES, Request, Response, default_socket_path, read_frame, send_request,
     write_frame,
+};
+pub use playlist::{
+    DEFAULT_PLAYLIST_INTERVAL_SECS, MIN_PLAYLIST_INTERVAL_SECS, OutputPlaylist,
+    OutputPlaylistStatus, PlaylistConfig, PlaylistFilterRule, PlaylistItem, PlaylistOrder,
+    PlaylistRuntimeStatus, PlaylistTrigger, TimeOfDaySlot,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +440,8 @@ pub struct DaemonStatus {
     pub global_paused_override: Option<bool>,
     pub rules: PauseRules,
     pub outputs: Vec<OutputStatus>,
+    #[serde(default)]
+    pub playlists: PlaylistRuntimeStatus,
 }
 
 /// Parses a `#RRGGBB` or `RRGGBB` hex string into normalized `[0.0..=1.0; 3]` RGB.

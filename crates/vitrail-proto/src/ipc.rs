@@ -1,4 +1,4 @@
-use crate::{DaemonStatus, OutputAssignment, OutputTarget, PauseRules};
+use crate::{DaemonStatus, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -35,6 +35,19 @@ pub enum Request {
     },
     SetGlobalOverride {
         paused: Option<bool>,
+    },
+    SetPlaylists {
+        playlists: PlaylistConfig,
+    },
+    PlaylistNext {
+        target: OutputTarget,
+    },
+    PlaylistPrev {
+        target: OutputTarget,
+    },
+    PlaylistSetPaused {
+        target: OutputTarget,
+        paused: bool,
     },
     ReloadConfig,
     SubscribeEvents,
@@ -129,5 +142,17 @@ mod tests {
         let mut cursor = Cursor::new(huge_len.to_le_bytes().to_vec());
         let err = read_frame::<_, Request>(&mut cursor).unwrap_err();
         assert!(matches!(err, IpcError::FrameTooLarge(_)));
+    }
+
+    #[test]
+    fn set_playlists_frame_roundtrip() {
+        let req = Request::SetPlaylists {
+            playlists: PlaylistConfig::default(),
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &req).expect("write");
+        let mut cursor = Cursor::new(buf);
+        let decoded: Request = read_frame(&mut cursor).expect("read");
+        assert_eq!(req, decoded);
     }
 }

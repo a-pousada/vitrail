@@ -2,6 +2,7 @@ mod app;
 mod components;
 mod image_caches;
 mod ipc_client;
+mod playlists_view;
 mod property_sanitizer;
 mod rules_view;
 mod theme;

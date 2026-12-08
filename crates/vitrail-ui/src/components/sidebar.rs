@@ -85,7 +85,7 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
         &'static str,
         &'static str,
         Option<usize>,
-    ); 4] = [
+    ); 5] = [
         (
             ActiveTab::Library,
             LucideIcon::LayoutGrid,
@@ -112,6 +112,13 @@ pub fn render_sidebar(app: &VitrailApp, cx: &mut Context<VitrailApp>) -> impl In
             LucideIcon::SlidersHorizontal,
             "Rules",
             "4",
+            None,
+        ),
+        (
+            ActiveTab::Playlists,
+            LucideIcon::Layers,
+            "Playlists",
+            "5",
             None,
         ),
     ];

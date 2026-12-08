@@ -10,6 +10,7 @@ use crate::components::topbar::render_gallery_topbar;
 use crate::components::wallpaper_card::{CardRenderProps, render_wallpaper_card};
 use crate::image_caches::{BoundedLruImageCache, SingleHoverGifCache};
 use crate::ipc_client::{DaemonFeedMessage, send_command_async, start_event_stream};
+use crate::playlists_view::render_playlists_tab;
 use crate::rules_view::render_rules_tab;
 use crate::theme;
 use crate::workshop_view::WorkshopState;
@@ -42,6 +43,7 @@ pub(crate) enum ActiveTab {
     Favorites,
     Workshop,
     Rules,
+    Playlists,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,6 +127,8 @@ pub struct VitrailApp {
     pub(crate) library_scroll: UniformListScrollHandle,
     pub(crate) inspector_scroll: ScrollHandle,
     pub(crate) rules_scroll: ScrollHandle,
+    pub(crate) playlists_scroll: ScrollHandle,
+    pub(crate) playlist_config: vitrail_proto::PlaylistConfig,
 
     // Inspector dynamic property states & staged values for non-active inspected cards
     pub(crate) inspected_props_path: Option<PathBuf>,
@@ -147,6 +151,7 @@ pub struct VitrailApp {
     _subscriptions: Vec<Subscription>,
     _ipc_task: Task<()>,
     _scan_task: Option<Task<()>>,
+    pub(crate) _playlist_task: Option<Task<()>>,
 }
 
 impl VitrailApp {
@@ -322,6 +327,10 @@ impl VitrailApp {
         });
 
         let workshop = WorkshopState::new(window, cx, &mut subscriptions);
+        let playlist_config =
+            vitrail_proto::ActiveConfig::load_or_default(&vitrail_proto::default_config_path())
+                .map(|c| c.playlists)
+                .unwrap_or_default();
 
         let mut app = Self {
             root_focus,
@@ -364,6 +373,8 @@ impl VitrailApp {
             library_scroll: UniformListScrollHandle::new(),
             inspector_scroll: ScrollHandle::new(),
             rules_scroll: ScrollHandle::new(),
+            playlists_scroll: ScrollHandle::new(),
+            playlist_config,
             inspected_props_path: None,
             inspected_scene_prop_defs: Vec::new(),
             staged_fit: VideoFitMode::Cover,
@@ -382,6 +393,7 @@ impl VitrailApp {
             _subscriptions: subscriptions,
             _ipc_task: ipc_task,
             _scan_task: None,
+            _playlist_task: None,
         };
 
         app.trigger_steam_scan_with_window(window, cx);
@@ -576,7 +588,7 @@ impl VitrailApp {
                     self.refresh_steam_status(cx);
                 }
             }
-            ActiveTab::Rules => {}
+            ActiveTab::Rules | ActiveTab::Playlists => {}
         }
         cx.notify();
     }
@@ -1545,6 +1557,7 @@ impl VitrailApp {
             "2" => self.switch_tab(ActiveTab::Favorites, window, cx),
             "3" => self.switch_tab(ActiveTab::Workshop, window, cx),
             "4" => self.switch_tab(ActiveTab::Rules, window, cx),
+            "5" => self.switch_tab(ActiveTab::Playlists, window, cx),
             "i" => {
                 self.inspector_open = !self.inspector_open;
                 cx.notify();
@@ -1582,7 +1595,7 @@ impl VitrailApp {
                         .workshop_search_input
                         .update(cx, |s, cx| s.focus(window, cx));
                 }
-                ActiveTab::Rules => {}
+                ActiveTab::Rules | ActiveTab::Playlists => {}
             },
             "left" | "right" | "up" | "down" => {
                 if !matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites)
@@ -1980,6 +1993,7 @@ impl Render for VitrailApp {
             }
             ActiveTab::Workshop => self.render_workshop_tab(window, cx).into_any_element(),
             ActiveTab::Rules => render_rules_tab(self, rules, cx).into_any_element(),
+            ActiveTab::Playlists => render_playlists_tab(self, cx).into_any_element(),
         };
 
         let inspector: Option<AnyElement> = if show_library_inspector {
