@@ -1,6 +1,9 @@
 use crate::MediaPlaybackSnapshot;
 use crate::audio_fft::{AudioMonitorLease, AudioSpectrumFrame};
-use crate::gpu::{SharedGpuTexture, trim_allocator_memory};
+use crate::bc3_compress::is_data_texture_path;
+use crate::gpu::{
+    EffectPipelineCacheKey, SharedEffectPipeline, SharedGpuTexture, trim_allocator_memory,
+};
 use crate::particles::{
     PARTICLE_WGSL, ParticleRuntimeOverrides, ParticleSystemInstance, ParticleUniforms,
     ParticleVertex, generate_soft_radial_glow_rgba,
@@ -45,6 +48,9 @@ pub const SCENE_BLIT_WGSL: &str = include_str!("shaders/scene_blit.wgsl");
 
 const MAX_SCENE_FBO_DIM: u32 = 3840;
 const MAX_EFFECT_FBO_DIM: u32 = 3840;
+/// Minimum width or height (in pixels) for large color/albedo RGBA8 textures to be
+/// GPU-compressed into BC3 (4:1 VRAM savings) when hardware BC compression is supported.
+const BC3_COMPRESS_MIN_DIM: u32 = 1024;
 /// Submit and drain `wgpu` texture staging buffers after uploading this many bytes so
 /// large 4K scenes do not pile up gigabytes of transient staging memory at once.
 const TEXTURE_UPLOAD_FLUSH_BYTES: usize = 64 * 1024 * 1024;
@@ -129,6 +135,17 @@ enum BlendKind {
 }
 
 impl BlendKind {
+    fn cache_discriminant(self) -> u8 {
+        match self {
+            Self::Translucent => 0,
+            Self::Additive => 1,
+            Self::Screen => 2,
+            Self::Lighten => 3,
+            Self::Multiply => 4,
+            Self::Opaque => 5,
+        }
+    }
+
     fn from_we(blending: Option<&str>, color_blend_mode: i32) -> Self {
         // Wallpaper Engine `colorBlendMode` overrides the base material `"translucent"` mode
         // (from `common_blending.h`: 6/10 = Lighten/Max, 7/8 = Screen/Dodge, 9/31/32 = Add, 2 = Multiply).
@@ -617,6 +634,8 @@ struct GpuTexEntry {
     extra_quad_bgs_clamp: Vec<wgpu::BindGroup>,
     particle_t_bg: wgpu::BindGroup,
     video_driver: Option<VideoWallpaper>,
+    video_visible_last: bool,
+    video_needs_blit: bool,
 }
 
 struct GpuTexBindResources<'a> {
@@ -713,6 +732,8 @@ impl GpuTexEntry {
             extra_quad_bgs_default,
             extra_quad_bgs_clamp,
             particle_t_bg,
+            video_needs_blit: video_driver.is_some(),
+            video_visible_last: true,
             video_driver,
         }
     }
@@ -821,8 +842,7 @@ impl GpuTexEntry {
 }
 
 struct GpuEffectPass {
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    shared: Arc<SharedEffectPipeline>,
     uniform_buffer: Option<wgpu::Buffer>,
     /// Cached bind groups keyed by `(PingTier, src_is_a)`, stamped with `bind_group_generation`.
     cached_bgs: Mutex<HashMap<(PingTier, bool), (u64, wgpu::BindGroup)>>,
@@ -868,6 +888,7 @@ struct SceneGpuState {
     fallback_black_view: wgpu::TextureView,
     _fallback_black_tex: wgpu::Texture,
     textures: HashMap<String, GpuTexEntry>,
+    has_embedded_video_textures: bool,
     scene_fbo: RenderTargetTex,
     ping_full: Option<PingPair>,
     ping_half: Option<PingPair>,
@@ -1304,6 +1325,8 @@ fn upload_tex_image(
     video_pool: &SharedVideoPool,
     max_texture_dim: u32,
     allow_mipmaps: bool,
+    start_video_paused: bool,
+    allow_bc3_compress: bool,
 ) -> Result<(GpuTexEntry, usize)> {
     let clamp_uvs = tex.flags.clamp_uvs();
     let nearest = tex.flags.no_interpolation();
@@ -1323,6 +1346,8 @@ fn upload_tex_image(
         Some(video_pool),
         max_texture_dim,
         allow_mipmaps,
+        start_video_paused,
+        allow_bc3_compress,
     )?;
     if tex.extra_images.is_empty() {
         return Ok((entry, total_bytes));
@@ -1346,6 +1371,8 @@ fn upload_tex_image(
             None,
             max_texture_dim,
             allow_mipmaps,
+            start_video_paused,
+            allow_bc3_compress,
         ) {
             total_bytes += extra_bytes;
             extra_views.push(extra_entry.view);
@@ -1374,6 +1401,8 @@ fn upload_tex_payload(
     video_pool: Option<&SharedVideoPool>,
     max_texture_dim: u32,
     allow_mipmaps: bool,
+    start_video_paused: bool,
+    allow_bc3_compress: bool,
 ) -> Result<(GpuTexEntry, usize)> {
     let gpu_max_dim = gpu.device.limits().max_texture_dimension_2d;
     let max_rgba_dim = gpu_max_dim.min(max_texture_dim.clamp(256, 8192));
@@ -1402,8 +1431,9 @@ fn upload_tex_payload(
                 muted: true,
                 volume: 0.0,
             };
-            let video_driver =
-                video_pool.and_then(|pool| VideoWallpaper::from_spec(&video_spec, pool).ok());
+            let video_driver = video_pool.and_then(|pool| {
+                VideoWallpaper::from_spec_with_pause(&video_spec, pool, start_video_paused).ok()
+            });
             let rt = create_render_target(
                 gpu,
                 bind_res.quad_bgl,
@@ -1449,6 +1479,35 @@ fn upload_tex_payload(
             } else {
                 (orig_w, orig_h, std::borrow::Cow::Borrowed(rgba.as_slice()))
             };
+            if allow_bc3_compress
+                && gpu.supports_bc_compression
+                && (up_w >= BC3_COMPRESS_MIN_DIM || up_h >= BC3_COMPRESS_MIN_DIM)
+                && let Ok((texture, aligned_w, aligned_h, uploaded_bytes)) =
+                    gpu.upload_rgba8_as_bc3(label, up_w, up_h, &up_rgba)
+            {
+                let logical_w = ((orig_w as u64) * (aligned_w as u64))
+                    .div_ceil(up_w.max(1) as u64)
+                    .max(orig_w as u64) as u32;
+                let logical_h = ((orig_h as u64) * (aligned_h as u64))
+                    .div_ceil(up_h.max(1) as u64)
+                    .max(orig_h as u64) as u32;
+                return Ok((
+                    GpuTexEntry::from_parts(
+                        gpu,
+                        bind_res,
+                        texture,
+                        logical_w,
+                        logical_h,
+                        img_width.min(orig_w).max(1),
+                        img_height.min(orig_h).max(1),
+                        0,
+                        clamp_uvs,
+                        nearest,
+                        None,
+                    ),
+                    uploaded_bytes,
+                ));
+            }
             let texture = try_upload_rgba8_texture(gpu, label, up_w, up_h, &up_rgba)?;
             let uploaded_bytes = up_rgba.len();
             Ok((
@@ -1688,38 +1747,83 @@ fn upload_tex_payload(
                 std::borrow::Cow::Owned(padded)
             };
 
-            if wgpu_fmt == wgpu::TextureFormat::Rgba8Unorm && (w > max_rgba_dim || h > max_rgba_dim)
-            {
-                let (dw, dh) = scaled_fbo_dims(w, h, max_rgba_dim);
-                debug!(
-                    texture = %label,
-                    orig_w = w,
-                    orig_h = h,
-                    dw,
-                    dh,
-                    "downscaling oversized raw RGBA8 texture to save VRAM"
-                );
-                let scaled = downscale_rgba8_bilinear(&data_cow, w, h, dw, dh);
-                let texture = try_upload_rgba8_texture(gpu, label, dw, dh, &scaled)?;
-                let uploaded_bytes = scaled.len();
-                let logical_w = mip0_width.max(w);
-                let logical_h = mip0_height.max(h);
-                return Ok((
-                    GpuTexEntry::from_parts(
-                        gpu,
-                        bind_res,
-                        texture,
-                        logical_w,
-                        logical_h,
-                        img_width.min(logical_w).max(1),
-                        img_height.min(logical_h).max(1),
-                        0,
-                        clamp_uvs,
-                        nearest,
-                        None,
-                    ),
-                    uploaded_bytes,
-                ));
+            if wgpu_fmt == wgpu::TextureFormat::Rgba8Unorm {
+                let (up_w, up_h, up_rgba): (u32, u32, std::borrow::Cow<'_, [u8]>) = if w
+                    > max_rgba_dim
+                    || h > max_rgba_dim
+                {
+                    let (dw, dh) = scaled_fbo_dims(w, h, max_rgba_dim);
+                    debug!(
+                        texture = %label,
+                        orig_w = w,
+                        orig_h = h,
+                        dw,
+                        dh,
+                        "downscaling oversized raw RGBA8 texture to save VRAM"
+                    );
+                    (
+                        dw,
+                        dh,
+                        std::borrow::Cow::Owned(downscale_rgba8_bilinear(&data_cow, w, h, dw, dh)),
+                    )
+                } else {
+                    (w, h, std::borrow::Cow::Borrowed(data_cow.as_ref()))
+                };
+
+                if allow_bc3_compress
+                    && gpu.supports_bc_compression
+                    && (up_w >= BC3_COMPRESS_MIN_DIM || up_h >= BC3_COMPRESS_MIN_DIM)
+                    && let Ok((texture, aligned_w, aligned_h, uploaded_bytes)) =
+                        gpu.upload_rgba8_as_bc3(label, up_w, up_h, &up_rgba)
+                {
+                    let base_w = mip0_width.max(w);
+                    let base_h = mip0_height.max(h);
+                    let logical_w = ((base_w as u64) * (aligned_w as u64))
+                        .div_ceil(up_w.max(1) as u64)
+                        .max(base_w as u64) as u32;
+                    let logical_h = ((base_h as u64) * (aligned_h as u64))
+                        .div_ceil(up_h.max(1) as u64)
+                        .max(base_h as u64) as u32;
+                    return Ok((
+                        GpuTexEntry::from_parts(
+                            gpu,
+                            bind_res,
+                            texture,
+                            logical_w,
+                            logical_h,
+                            img_width.min(base_w).max(1),
+                            img_height.min(base_h).max(1),
+                            0,
+                            clamp_uvs,
+                            nearest,
+                            None,
+                        ),
+                        uploaded_bytes,
+                    ));
+                }
+
+                if up_w != w || up_h != h {
+                    let texture = try_upload_rgba8_texture(gpu, label, up_w, up_h, &up_rgba)?;
+                    let uploaded_bytes = up_rgba.len();
+                    let logical_w = mip0_width.max(w);
+                    let logical_h = mip0_height.max(h);
+                    return Ok((
+                        GpuTexEntry::from_parts(
+                            gpu,
+                            bind_res,
+                            texture,
+                            logical_w,
+                            logical_h,
+                            img_width.min(logical_w).max(1),
+                            img_height.min(logical_h).max(1),
+                            0,
+                            clamp_uvs,
+                            nearest,
+                            None,
+                        ),
+                        uploaded_bytes,
+                    ));
+                }
             }
 
             let valid_mips = if allow_mipmaps {
@@ -2043,6 +2147,52 @@ fn build_effect_pipeline(
     pass: &PreparedEffectPass,
     fbo_format: wgpu::TextureFormat,
 ) -> Option<GpuEffectPass> {
+    let has_uniforms = !pass.program.reflection.uniforms.is_empty();
+    let uniform_buffer = if has_uniforms {
+        Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("vitrail-we-ubo-{}", pass.shader_name)),
+            size: pass.program.reflection.uniform_block_size.max(16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
+    } else {
+        None
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(pass.program.vert_wgsl.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(pass.program.frag_wgsl.as_bytes());
+    let shader_hash: [u8; 32] = *hasher.finalize().as_bytes();
+    let texture_bindings: Vec<(u32, u32)> = pass
+        .program
+        .reflection
+        .textures
+        .iter()
+        .map(|t| (t.tex_binding, t.sampler_binding))
+        .collect();
+    let primitive = wgpu::PrimitiveState::default();
+    let multisample = wgpu::MultisampleState::default();
+
+    let cache_key = EffectPipelineCacheKey {
+        shader_hash,
+        fbo_format,
+        blend_kind: pass.blend.cache_discriminant(),
+        has_uniforms,
+        texture_bindings,
+        primitive_topology: primitive.topology,
+        cull_mode: primitive.cull_mode,
+        sample_count: multisample.count,
+    };
+
+    if let Some(shared) = gpu.get_cached_effect_pipeline(&cache_key) {
+        return Some(GpuEffectPass {
+            shared,
+            uniform_buffer,
+            cached_bgs: Mutex::new(HashMap::new()),
+        });
+    }
+
     let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
 
     let vert_mod = gpu
@@ -2059,7 +2209,7 @@ fn build_effect_pipeline(
         });
 
     let mut entries = Vec::new();
-    let uniform_buffer = if !pass.program.reflection.uniforms.is_empty() {
+    if has_uniforms {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -2070,15 +2220,7 @@ fn build_effect_pipeline(
             },
             count: None,
         });
-        Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&format!("vitrail-we-ubo-{}", pass.shader_name)),
-            size: pass.program.reflection.uniform_block_size.max(16) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }))
-    } else {
-        None
-    };
+    }
 
     for tex in &pass.program.reflection.textures {
         entries.push(wgpu::BindGroupLayoutEntry {
@@ -2135,9 +2277,9 @@ fn build_effect_pipeline(
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
+            primitive,
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample,
             multiview_mask: None,
             cache: None,
         });
@@ -2152,9 +2294,14 @@ fn build_effect_pipeline(
         return None;
     }
 
-    Some(GpuEffectPass {
+    let shared = Arc::new(SharedEffectPipeline {
         pipeline,
         bind_group_layout,
+    });
+    gpu.cache_effect_pipeline(cache_key, &shared);
+
+    Some(GpuEffectPass {
+        shared,
         uniform_buffer,
         cached_bgs: Mutex::new(HashMap::new()),
     })
@@ -3832,6 +3979,114 @@ impl SceneWallpaper {
         }
     }
 
+    /// Returns `true` if `tex_key` is referenced by at least one currently visible
+    /// image layer, active effect aux texture, or particle layer.
+    fn is_texture_used_by_visible_layer(&self, tex_key: &str) -> bool {
+        let script_engine = self.script_engine.as_ref();
+        for layer in &self.layers {
+            let uses_tex = layer.base_tex_path == tex_key
+                || layer.effects.iter().any(|pass| {
+                    pass.aux_textures
+                        .iter()
+                        .any(|opt| opt.as_deref() == Some(tex_key))
+                });
+            if !uses_tex {
+                continue;
+            }
+            let default_vis = layer.visible_prop.resolve(true, &self.properties);
+            let default_alpha =
+                layer
+                    .alpha_prop
+                    .resolve_animated(1.0, &self.properties, self.elapsed_secs);
+            let default_color = layer
+                .color_prop
+                .resolve_color([1.0, 1.0, 1.0], &self.properties);
+            let (visible, alpha, ..) = Self::resolve_object_world_state_ctx(
+                &self.assets.hierarchy,
+                script_engine,
+                &self.properties,
+                self.elapsed_secs,
+                layer.obj_idx,
+                layer.origin,
+                layer.scale,
+                layer.angles_z_rad,
+                default_vis,
+                default_alpha,
+                default_color,
+                &self.attachment_transforms_scratch,
+            );
+            if visible && alpha > 0.001 {
+                return true;
+            }
+        }
+        for part in &self.particles {
+            if part.tex_path != tex_key {
+                continue;
+            }
+            let default_vis = part.visible_prop.resolve(true, &self.properties);
+            let default_alpha = part.alpha_prop.resolve(1.0, &self.properties);
+            let default_color = part
+                .color_prop
+                .resolve_color([1.0, 1.0, 1.0], &self.properties);
+            let (visible, alpha, ..) = Self::resolve_object_world_state_ctx(
+                &self.assets.hierarchy,
+                script_engine,
+                &self.properties,
+                self.elapsed_secs,
+                part.obj_idx,
+                part.origin,
+                part.scale,
+                0.0,
+                default_vis,
+                default_alpha,
+                default_color,
+                &self.attachment_transforms_scratch,
+            );
+            if visible && alpha > 0.001 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Synchronizes pause/resume state of embedded MP4-in-TEX video textures with
+    /// both global scene pause and per-layer visibility so hidden video layers burn
+    /// 0% CPU while visible transitions (`false -> true`) resume and blit immediately.
+    fn sync_embedded_video_visibility(&mut self) {
+        let has_videos = self
+            .gpu
+            .as_ref()
+            .is_some_and(|s| s.has_embedded_video_textures);
+        if !has_videos {
+            return;
+        }
+        let video_keys: Vec<(String, bool)> = self
+            .gpu
+            .as_ref()
+            .expect("gpu present")
+            .textures
+            .iter()
+            .filter(|(_, e)| e.video_driver.is_some())
+            .map(|(k, _)| {
+                let vis = !self.paused && self.is_texture_used_by_visible_layer(k);
+                (k.clone(), vis)
+            })
+            .collect();
+        if let Some(state) = &mut self.gpu {
+            for (k, vis) in video_keys {
+                if let Some(entry) = state.textures.get_mut(&k)
+                    && let Some(vid) = &mut entry.video_driver
+                {
+                    if vis && !entry.video_visible_last {
+                        entry.video_needs_blit = true;
+                    }
+                    entry.video_visible_last = vis;
+                    vid.set_paused(!vis);
+                }
+            }
+        }
+    }
+
     fn flush_pending_media_thumbnail(&mut self, gpu: &GpuContext) {
         let Some(url) = self.pending_media_thumbnail_url.take() else {
             return;
@@ -4540,6 +4795,17 @@ impl SceneWallpaper {
             );
         }
 
+        // Collect all textures bound to auxiliary effect slots (`g_Texture1+`) so BC3
+        // compression NEVER touches flowmasks, normal maps, noise maps, or effect masks.
+        let mut aux_effect_textures = std::collections::HashSet::new();
+        for layer in &self.layers {
+            for pass in &layer.effects {
+                for t in pass.aux_textures.iter().flatten() {
+                    aux_effect_textures.insert(t.as_str());
+                }
+            }
+        }
+
         // Stream missing scene textures one-by-one from VFS (opened lazily ONLY on cache miss),
         // immediately dropping each decompressed `TexImage` after GPU upload so CPU RAM stays minimal.
         let max_tex_dim = self.quality.max_texture_dim;
@@ -4593,6 +4859,14 @@ impl SceneWallpaper {
                 };
             drop(raw_bytes);
             let actual_cacheable = !matches!(tex_img.payload, TexPayload::EmbeddedMp4(_));
+            let start_video_paused = if !actual_cacheable {
+                self.paused || !self.is_texture_used_by_visible_layer(vpath)
+            } else {
+                false
+            };
+            let allow_bc3_compress = gpu.supports_bc_compression
+                && !aux_effect_textures.contains(vpath.as_str())
+                && !is_data_texture_path(vpath);
             match upload_tex_image(
                 gpu,
                 &bind_res,
@@ -4601,8 +4875,13 @@ impl SceneWallpaper {
                 &self.video_pool,
                 max_tex_dim,
                 allow_mipmaps,
+                start_video_paused,
+                allow_bc3_compress,
             ) {
-                Ok((entry, uploaded_bytes)) => {
+                Ok((mut entry, uploaded_bytes)) => {
+                    if !actual_cacheable {
+                        entry.video_visible_last = !start_video_paused;
+                    }
                     if actual_cacheable {
                         gpu.cache_scene_texture(
                             self.assets.canonical_path.clone(),
@@ -4741,6 +5020,7 @@ impl SceneWallpaper {
             "vitrail-scene-present-nobloom-init",
         );
 
+        let has_embedded_video_textures = textures.values().any(|e| e.video_driver.is_some());
         self.gpu = Some(SceneGpuState {
             quad_vb,
             ndc_vb,
@@ -4773,6 +5053,7 @@ impl SceneWallpaper {
             fallback_black_view,
             _fallback_black_tex: fallback_black_tex,
             textures,
+            has_embedded_video_textures,
             scene_fbo,
             ping_full: None,
             ping_half: None,
@@ -5226,6 +5507,7 @@ impl WallpaperInstance for SceneWallpaper {
                     }
                 }
                 self.refresh_text_layers();
+                self.sync_embedded_video_visibility();
             }
             if (props_changed || audio_changed)
                 && let Some(lease) = &self.sound_lease
@@ -5279,13 +5561,7 @@ impl WallpaperInstance for SceneWallpaper {
         if let Some(lease) = &mut self.sound_lease {
             lease.set_paused(paused);
         }
-        if let Some(state) = &mut self.gpu {
-            for entry in state.textures.values_mut() {
-                if let Some(vid) = &mut entry.video_driver {
-                    vid.set_paused(paused);
-                }
-            }
-        }
+        self.sync_embedded_video_visibility();
     }
 
     fn on_pointer_click(&mut self, normalized: [f32; 2]) {
@@ -5398,9 +5674,14 @@ impl WallpaperInstance for SceneWallpaper {
             }
         }
 
-        if let Some(state) = &mut self.gpu {
+        self.sync_embedded_video_visibility();
+        if let Some(state) = &mut self.gpu
+            && state.has_embedded_video_textures
+        {
             for entry in state.textures.values_mut() {
-                if let Some(vid) = &mut entry.video_driver {
+                if entry.video_visible_last
+                    && let Some(vid) = &mut entry.video_driver
+                {
                     vid.update(dt, target_pointer);
                 }
             }
@@ -5421,18 +5702,30 @@ impl WallpaperInstance for SceneWallpaper {
         self.flush_pending_media_thumbnail(gpu);
 
         let dt = Duration::from_secs_f32(self.last_dt_secs);
-        // Step 1: Advance any embedded MP4-in-TEX video textures.
-        if let Some(state) = &mut self.gpu {
+        self.sync_embedded_video_visibility();
+        // Step 1: Advance only visible embedded MP4-in-TEX video textures.
+        if let Some(state) = &mut self.gpu
+            && state.has_embedded_video_textures
+        {
             for entry in state.textures.values_mut() {
-                if let Some(vid) = &mut entry.video_driver
-                    && vid.poll_frame_ready(dt)
-                {
-                    let _ = vid.render(
-                        gpu,
-                        &entry.view,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                        [entry.tex_width, entry.tex_height],
-                    );
+                if !entry.video_visible_last {
+                    continue;
+                }
+                if let Some(vid) = &mut entry.video_driver {
+                    let ready = vid.poll_frame_ready(dt);
+                    if (ready || entry.video_needs_blit)
+                        && vid
+                            .render(
+                                gpu,
+                                &entry.view,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                                [entry.tex_width, entry.tex_height],
+                            )
+                            .is_ok()
+                        && ready
+                    {
+                        entry.video_needs_blit = false;
+                    }
                 }
             }
         }
@@ -6332,7 +6625,7 @@ impl WallpaperInstance for SceneWallpaper {
                                     let created =
                                         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                             label: Some("vitrail-scene-effect-bg"),
-                                            layout: &gpu_pass.bind_group_layout,
+                                            layout: &gpu_pass.shared.bind_group_layout,
                                             entries: &bg_entries,
                                         });
                                     cache.insert(
@@ -6365,7 +6658,7 @@ impl WallpaperInstance for SceneWallpaper {
                                         timestamp_writes: None,
                                         multiview_mask: None,
                                     });
-                                rp.set_pipeline(&gpu_pass.pipeline);
+                                rp.set_pipeline(&gpu_pass.shared.pipeline);
                                 rp.set_bind_group(0, &eff_bg, &[]);
                                 rp.set_vertex_buffer(0, state.ndc_vb.slice(..));
                                 rp.set_index_buffer(

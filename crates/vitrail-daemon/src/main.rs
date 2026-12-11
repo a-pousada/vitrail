@@ -256,7 +256,9 @@ struct DaemonState {
 impl DaemonState {
     fn ensure_gpu(&mut self) -> Result<&GpuContext> {
         if self.gpu.is_none() {
-            self.gpu = Some(GpuContext::new(None)?);
+            let gpu = GpuContext::new(None)?;
+            self.video_pool.set_vulkan_bridge(gpu.vulkan_video_bridge());
+            self.gpu = Some(gpu);
         }
         Ok(self.gpu.as_ref().expect("gpu initialized"))
     }
@@ -1194,8 +1196,9 @@ impl DaemonState {
                         }
                     }
                 }
-                // Drop all wgpu::Surfaces BEFORE dropping the GpuContext.
+                // Drop all wgpu::Surfaces and detach shared Vulkan video contexts BEFORE dropping GpuContext.
                 self.render_outputs.clear();
+                self.video_pool.clear_vulkan_bridge();
                 self.gpu = None;
                 self.broadcast_status();
                 gate.mark_drained();
@@ -1535,8 +1538,9 @@ impl DaemonState {
                 }
             }
         }
-        // Drop GPU surfaces strictly before Wayland/X11 surfaces & connections.
+        // Drop GPU surfaces and detach shared Vulkan video contexts BEFORE dropping GpuContext.
         self.render_outputs.clear();
+        self.video_pool.clear_vulkan_bridge();
         self.gpu = None;
 
         match &mut self.display {

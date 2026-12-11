@@ -1,5 +1,6 @@
 use crate::audio_fft::SharedAudioMonitor;
 use crate::scene_audio::{SharedSceneAudioPool, StereoF32Resampler};
+use crate::vk_video::{DecodedVkVideoFrame, SharedHwDeviceCtx, VulkanVideoBridge};
 use crate::{GpuContext, VideoPresentationPath, WallpaperInstance};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -100,11 +101,69 @@ struct VideoStreamKey {
 
 static NEXT_VIDEO_PLANE_GEN: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone)]
+pub enum DecodedFrameData {
+    Cpu(Arc<DecodedYuvFrame>),
+    GpuVulkan(Arc<DecodedVkVideoFrame>),
+}
+
+impl DecodedFrameData {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.seq,
+            Self::GpuVulkan(f) => f.seq,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.width,
+            Self::GpuVulkan(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.height,
+            Self::GpuVulkan(f) => f.height,
+        }
+    }
+
+    pub fn is_nv12(&self) -> bool {
+        match self {
+            Self::Cpu(f) => matches!(f.planes, YuvPlanes::Nv12 { .. }),
+            Self::GpuVulkan(_) => true,
+        }
+    }
+
+    pub fn color_matrix(&self) -> YuvColorMatrix {
+        match self {
+            Self::Cpu(f) => f.color_matrix,
+            Self::GpuVulkan(f) => {
+                if f.color_matrix_bt601 {
+                    YuvColorMatrix::Bt601
+                } else {
+                    YuvColorMatrix::Bt709
+                }
+            }
+        }
+    }
+
+    pub fn full_range(&self) -> bool {
+        match self {
+            Self::Cpu(f) => f.full_range,
+            Self::GpuVulkan(f) => f.full_range,
+        }
+    }
+}
+
 struct SharedGpuVideoPlanes {
     generation: u64,
     width: u32,
     height: u32,
     is_nv12: bool,
+    is_concurrent_vk: bool,
+    wgpu_tracked_sampled: bool,
     uploaded_seq: u64,
     tex_y: wgpu::Texture,
     tex_uv: wgpu::Texture,
@@ -117,16 +176,18 @@ struct SharedGpuVideoPlanes {
 }
 
 struct WorkerSharedState {
-    latest_frame: Mutex<Option<Arc<DecodedYuvFrame>>>,
+    latest_frame: Mutex<Option<DecodedFrameData>>,
     frame_seq: AtomicU64,
     backend_name: Mutex<String>,
     frame_interval_us: AtomicU64,
     control: Mutex<WorkerControl>,
     control_cvar: Condvar,
     stop: AtomicBool,
+    force_cpu_transfer: AtomicBool,
     active_consumers: AtomicU32,
     paused_consumers: AtomicU32,
     gpu_planes: Mutex<Option<SharedGpuVideoPlanes>>,
+    vk_bridge: Arc<Mutex<Option<Arc<VulkanVideoBridge>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +212,15 @@ pub struct SharedVideoStream {
 }
 
 impl SharedVideoStream {
-    fn spawn(path: PathBuf, speed: f32, muted: bool, volume: f32) -> Self {
+    fn spawn(
+        path: PathBuf,
+        speed: f32,
+        muted: bool,
+        volume: f32,
+        initial_active: u32,
+        initial_paused: u32,
+        vk_bridge: Arc<Mutex<Option<Arc<VulkanVideoBridge>>>>,
+    ) -> Self {
         ensure_ffmpeg_initialized();
         let shared = Arc::new(WorkerSharedState {
             latest_frame: Mutex::new(None),
@@ -165,9 +234,11 @@ impl SharedVideoStream {
             }),
             control_cvar: Condvar::new(),
             stop: AtomicBool::new(false),
-            active_consumers: AtomicU32::new(0),
-            paused_consumers: AtomicU32::new(0),
+            force_cpu_transfer: AtomicBool::new(false),
+            active_consumers: AtomicU32::new(initial_active),
+            paused_consumers: AtomicU32::new(initial_paused),
             gpu_planes: Mutex::new(None),
+            vk_bridge,
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -192,7 +263,7 @@ impl SharedVideoStream {
         self.shared.control_cvar.notify_all();
     }
 
-    pub fn latest_frame(&self) -> Option<Arc<DecodedYuvFrame>> {
+    pub fn latest_frame(&self) -> Option<DecodedFrameData> {
         self.shared.latest_frame.lock().clone()
     }
 
@@ -233,11 +304,36 @@ pub struct SharedVideoPool {
     scene_audio: SharedSceneAudioPool,
     audio_monitor: SharedAudioMonitor,
     scene_assets: Arc<Mutex<HashMap<PathBuf, Weak<crate::scene::PreparedSceneAssets>>>>,
+    vk_bridge: Arc<Mutex<Option<Arc<VulkanVideoBridge>>>>,
 }
 
 impl SharedVideoPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_vulkan_bridge(&self, bridge: Option<Arc<VulkanVideoBridge>>) {
+        *self.vk_bridge.lock() = bridge;
+    }
+
+    /// Detaches any active shared Vulkan Video bridge and drops cached GPU frames/planes
+    /// BEFORE `GpuContext` destroys its `VkDevice` (e.g. `PrepareForSleep` / daemon shutdown).
+    pub fn clear_vulkan_bridge(&self) {
+        let old = self.vk_bridge.lock().take();
+        let streams: Vec<Arc<SharedVideoStream>> = self
+            .streams
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for s in streams {
+            *s.shared.latest_frame.lock() = None;
+            *s.shared.gpu_planes.lock() = None;
+            s.shared.control_cvar.notify_all();
+        }
+        if let Some(bridge) = old {
+            bridge.mark_dead_and_drain();
+        }
     }
 
     pub fn scene_audio(&self) -> &SharedSceneAudioPool {
@@ -280,6 +376,17 @@ impl SharedVideoPool {
         muted: bool,
         volume: f32,
     ) -> Arc<SharedVideoStream> {
+        self.acquire_with_pause(path, speed, muted, volume, false)
+    }
+
+    pub fn acquire_with_pause(
+        &self,
+        path: &Path,
+        speed: f32,
+        muted: bool,
+        volume: f32,
+        start_paused: bool,
+    ) -> Arc<SharedVideoStream> {
         let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let key = VideoStreamKey {
             canonical_path: canonical_path.clone(),
@@ -288,6 +395,16 @@ impl SharedVideoPool {
         map.retain(|_, weak| weak.strong_count() > 0);
         if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
             existing.update_controls(speed, muted, volume);
+            existing
+                .shared
+                .active_consumers
+                .fetch_add(1, Ordering::AcqRel);
+            if start_paused {
+                existing
+                    .shared
+                    .paused_consumers
+                    .fetch_add(1, Ordering::AcqRel);
+            }
             return existing;
         }
         let created = Arc::new(SharedVideoStream::spawn(
@@ -295,6 +412,9 @@ impl SharedVideoPool {
             speed,
             muted,
             volume,
+            1,
+            u32::from(start_paused),
+            Arc::clone(&self.vk_bridge),
         ));
         map.insert(key, Arc::downgrade(&created));
         created
@@ -406,12 +526,21 @@ struct OpenedVideoDecoder {
     backend_name: &'static str,
     // Kept alive as long as `decoder` exists because `AVCodecContext.opaque` points here.
     _opaque_pix_fmt: Option<Box<ffi::AVPixelFormat>>,
+    // Keeps our shared `AVVulkanDeviceContext` alive & counted until `decoder` drops.
+    shared_vk_hw_ctx: Option<SharedHwDeviceCtx>,
 }
 
+#[allow(clippy::type_complexity)]
 fn try_attach_hw_device(
     codec: ffmpeg::Codec,
     raw_ctx: *mut ffi::AVCodecContext,
-) -> Option<(ffi::AVPixelFormat, &'static str, Box<ffi::AVPixelFormat>)> {
+    vk_bridge: Option<&Arc<VulkanVideoBridge>>,
+) -> Option<(
+    ffi::AVPixelFormat,
+    &'static str,
+    Box<ffi::AVPixelFormat>,
+    Option<SharedHwDeviceCtx>,
+)> {
     let candidates = [
         (ffi::AVHWDeviceType::VULKAN, "vulkan"),
         (ffi::AVHWDeviceType::CUDA, "cuda"),
@@ -440,6 +569,23 @@ fn try_attach_hw_device(
             continue;
         };
 
+        // Fast path: share wgpu's Vulkan VkDevice directly (zero-copy VRAM-to-VRAM + 0 duplicate VkDevice).
+        #[cfg(vitrail_vk_video_zerocopy)]
+        if dev_type == ffi::AVHWDeviceType::VULKAN
+            && let Some(bridge) = vk_bridge
+            && let Some(shared_ctx) = bridge.create_ffmpeg_hw_device_ctx()
+        {
+            let mut boxed_fmt = Box::new(pix_fmt);
+            unsafe {
+                (*raw_ctx).hw_device_ctx = ffi::av_buffer_ref(shared_ctx.as_ptr());
+                (*raw_ctx).opaque = (&mut *boxed_fmt as *mut ffi::AVPixelFormat).cast();
+                (*raw_ctx).get_format = Some(select_hw_pix_fmt);
+            }
+            return Some((pix_fmt, "vulkan-zerocopy", boxed_fmt, Some(shared_ctx)));
+        }
+        #[cfg(not(vitrail_vk_video_zerocopy))]
+        let _ = vk_bridge;
+
         let mut hw_device_ctx: *mut ffi::AVBufferRef = std::ptr::null_mut();
         let ret = unsafe {
             ffi::av_hwdevice_ctx_create(
@@ -466,35 +612,41 @@ fn try_attach_hw_device(
             (*raw_ctx).get_format = Some(select_hw_pix_fmt);
         }
 
-        return Some((pix_fmt, name, boxed_fmt));
+        return Some((pix_fmt, name, boxed_fmt, None));
     }
 
     None
 }
 
-fn open_video_decoder(stream: &ffmpeg::Stream<'_>, allow_hw: bool) -> Result<OpenedVideoDecoder> {
+fn open_video_decoder(
+    stream: &ffmpeg::Stream<'_>,
+    allow_hw: bool,
+    vk_bridge: Option<&Arc<VulkanVideoBridge>>,
+) -> Result<OpenedVideoDecoder> {
     let params = stream.parameters();
     let codec = ffmpeg::decoder::find(params.id())
         .with_context(|| format!("finding FFmpeg video decoder for {:?}", params.id()))?;
     let mut ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
     ctx.set_parameters(params)?;
 
-    let (hw_pix_fmt, backend_name, opaque_pix_fmt) = if allow_hw {
-        if let Some((fmt, name, boxed)) = try_attach_hw_device(codec, unsafe { ctx.as_mut_ptr() }) {
-            (Some(fmt), name, Some(boxed))
+    let (hw_pix_fmt, backend_name, opaque_pix_fmt, shared_vk_hw_ctx) = if allow_hw {
+        if let Some((fmt, name, boxed, shared_vk)) =
+            try_attach_hw_device(codec, unsafe { ctx.as_mut_ptr() }, vk_bridge)
+        {
+            (Some(fmt), name, Some(boxed), shared_vk)
         } else {
             ctx.set_threading(ffmpeg::threading::Config {
                 kind: ffmpeg::threading::Type::Frame,
                 count: 2,
             });
-            (None, "software", None)
+            (None, "software", None, None)
         }
     } else {
         ctx.set_threading(ffmpeg::threading::Config {
             kind: ffmpeg::threading::Type::Frame,
             count: 2,
         });
-        (None, "software", None)
+        (None, "software", None, None)
     };
 
     let decoder = ctx
@@ -506,6 +658,7 @@ fn open_video_decoder(stream: &ffmpeg::Stream<'_>, allow_hw: bool) -> Result<Ope
         hw_pix_fmt,
         backend_name,
         _opaque_pix_fmt: opaque_pix_fmt,
+        shared_vk_hw_ctx,
     })
 }
 
@@ -716,6 +869,17 @@ fn run_video_worker(path: &Path, shared: &Arc<WorkerSharedState>) {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
+        // If spawned paused (e.g. hidden EmbeddedMp4 layer in a scene), park BEFORE opening
+        // the demuxer/HW decoder so invisible layers consume 0% CPU, 0 VRAM, and 0 FDs.
+        if shared.is_effectively_paused() {
+            let mut ctrl = shared.control.lock();
+            while !shared.stop.load(Ordering::Acquire) && shared.is_effectively_paused() {
+                shared.control_cvar.wait(&mut ctrl);
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+        }
         match run_video_session(path, shared, allow_hw) {
             Ok(()) => return,
             Err(VideoSessionOutcome::Restart) => {
@@ -774,9 +938,10 @@ fn run_video_session(
         .frame_interval_us
         .store((1_000_000.0 / avg_fps).round() as u64, Ordering::Relaxed);
 
+    let active_vk_bridge = shared.vk_bridge.lock().clone().filter(|b| b.is_alive());
     let mut video_dec = {
         let stream = ictx.stream(video_stream_idx).unwrap();
-        open_video_decoder(&stream, allow_hw)
+        open_video_decoder(&stream, allow_hw, active_vk_bridge.as_ref())
             .map_err(|e| VideoSessionOutcome::Fatal(format!("open video decoder: {e}")))?
     };
 
@@ -814,6 +979,14 @@ fn run_video_session(
     loop {
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());
+        }
+
+        // If the shared Vulkan VkDevice was torn down (e.g. PrepareForSleep), release the
+        // FFmpeg AVVulkanDeviceContext immediately and restart cleanly.
+        if let Some(hw_ctx) = &video_dec.shared_vk_hw_ctx
+            && !hw_ctx.bridge().is_alive()
+        {
+            return Err(VideoSessionOutcome::Restart);
         }
 
         // Park cleanly at 0% CPU and close audio sink when paused.
@@ -978,6 +1151,90 @@ fn drain_video_frames(
     loop {
         match video_dec.decoder.receive_frame(raw_frame) {
             Ok(()) => {
+                let pts_secs = raw_frame
+                    .timestamp()
+                    .map(|ts| ts as f64 * video_tb)
+                    .unwrap_or(*last_pts_secs + (1.0 / avg_fps));
+
+                let base = *first_pts_secs.get_or_insert(pts_secs);
+                let rel_pts = (pts_secs - base).max(0.0);
+                *last_pts_secs = rel_pts;
+
+                let speed = shared.control.lock().speed.max(0.1) as f64;
+                let frame_interval_us = (1_000_000.0 / (avg_fps * speed)).round() as u64;
+                shared
+                    .frame_interval_us
+                    .store(frame_interval_us, Ordering::Relaxed);
+
+                let target_instant = *loop_anchor + Duration::from_secs_f64(rel_pts / speed);
+                let now = Instant::now();
+                if target_instant > now {
+                    let wait_dur = (target_instant - now).min(Duration::from_millis(250));
+                    let mut ctrl = shared.control.lock();
+                    if !shared.stop.load(Ordering::Acquire) && !shared.is_effectively_paused() {
+                        let _ = shared.control_cvar.wait_for(&mut ctrl, wait_dur);
+                    }
+                }
+                if shared.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+
+                // If the shared Vulkan VkDevice is shutting down, exit immediately to release AVBufferRefs.
+                if let Some(hw_ctx) = &video_dec.shared_vk_hw_ctx
+                    && !hw_ctx.bridge().is_alive()
+                {
+                    return Err(VideoSessionOutcome::Restart);
+                }
+
+                *seq = seq.wrapping_add(1);
+
+                // Zero-copy GPU path: when decoding onto our shared Vulkan VkDevice in NV12 with
+                // even dimensions, publish a refcounted AVFrame directly — 0 bytes copied to CPU!
+                #[cfg(vitrail_vk_video_zerocopy)]
+                if !shared.force_cpu_transfer.load(Ordering::Acquire)
+                    && let Some(hw_ctx) = &video_dec.shared_vk_hw_ctx
+                    && let Some(hw_fmt) = video_dec.hw_pix_fmt
+                    && unsafe { (*raw_frame.as_ptr()).format } == hw_fmt.0
+                {
+                    let w = raw_frame.width();
+                    let h = raw_frame.height();
+                    let is_nv12_sw = unsafe {
+                        let fc_ref = (*raw_frame.as_ptr()).hw_frames_ctx;
+                        if fc_ref.is_null() {
+                            false
+                        } else {
+                            let fc = (*fc_ref).data as *const ffi::AVHWFramesContext;
+                            !fc.is_null() && (*fc).sw_format == ffi::AVPixelFormat::NV12
+                        }
+                    };
+                    if is_nv12_sw
+                        && w >= 16
+                        && h >= 16
+                        && w.is_multiple_of(2)
+                        && h.is_multiple_of(2)
+                    {
+                        let color_matrix = detect_color_matrix(raw_frame, h);
+                        let full_range = raw_frame.color_range() == ColorRange::JPEG;
+                        if let Ok(vk_frame) = unsafe {
+                            DecodedVkVideoFrame::clone_from_avframe(
+                                raw_frame.as_ptr(),
+                                *seq,
+                                w,
+                                h,
+                                color_matrix == YuvColorMatrix::Bt601,
+                                full_range,
+                                Arc::clone(hw_ctx.bridge()),
+                            )
+                        } {
+                            *decoded_any_frame = true;
+                            *shared.latest_frame.lock() =
+                                Some(DecodedFrameData::GpuVulkan(Arc::new(vk_frame)));
+                            shared.frame_seq.store(*seq, Ordering::Release);
+                            continue;
+                        }
+                    }
+                }
+
                 let frame_for_extract: &ffmpeg::frame::Video = if let Some(hw_fmt) =
                     video_dec.hw_pix_fmt
                     && unsafe { (*raw_frame.as_ptr()).format } == hw_fmt.0
@@ -1009,35 +1266,6 @@ fn drain_video_frames(
                     raw_frame
                 };
 
-                let pts_secs = raw_frame
-                    .timestamp()
-                    .map(|ts| ts as f64 * video_tb)
-                    .unwrap_or(*last_pts_secs + (1.0 / avg_fps));
-
-                let base = *first_pts_secs.get_or_insert(pts_secs);
-                let rel_pts = (pts_secs - base).max(0.0);
-                *last_pts_secs = rel_pts;
-
-                let speed = shared.control.lock().speed.max(0.1) as f64;
-                let frame_interval_us = (1_000_000.0 / (avg_fps * speed)).round() as u64;
-                shared
-                    .frame_interval_us
-                    .store(frame_interval_us, Ordering::Relaxed);
-
-                let target_instant = *loop_anchor + Duration::from_secs_f64(rel_pts / speed);
-                let now = Instant::now();
-                if target_instant > now {
-                    let wait_dur = (target_instant - now).min(Duration::from_millis(250));
-                    let mut ctrl = shared.control.lock();
-                    if !shared.stop.load(Ordering::Acquire) && !shared.is_effectively_paused() {
-                        let _ = shared.control_cvar.wait_for(&mut ctrl, wait_dur);
-                    }
-                }
-                if shared.stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-
-                *seq = seq.wrapping_add(1);
                 // Reuse a free pooled YUV frame buffer in-place (`strong_count == 1`) so
                 // 4K video playback performs 0 heap allocations per frame instead of ~620 MB/s.
                 let reusable_idx = frame_pool.iter().position(|f| Arc::strong_count(f) == 1);
@@ -1072,7 +1300,7 @@ fn drain_video_frames(
                 match publish_res {
                     Ok(published) => {
                         *decoded_any_frame = true;
-                        *shared.latest_frame.lock() = Some(published);
+                        *shared.latest_frame.lock() = Some(DecodedFrameData::Cpu(published));
                         shared.frame_seq.store(*seq, Ordering::Release);
                     }
                     Err(err) => {
@@ -1155,6 +1383,14 @@ pub struct VideoWallpaper {
 
 impl VideoWallpaper {
     pub fn from_spec(spec: &WallpaperSpec, pool: &SharedVideoPool) -> Result<Self> {
+        Self::from_spec_with_pause(spec, pool, false)
+    }
+
+    pub fn from_spec_with_pause(
+        spec: &WallpaperSpec,
+        pool: &SharedVideoPool,
+        start_paused: bool,
+    ) -> Result<Self> {
         let WallpaperSpec::Video {
             path,
             fit,
@@ -1168,12 +1404,10 @@ impl VideoWallpaper {
             anyhow::bail!("VideoWallpaper requires WallpaperSpec::Video");
         };
 
-        let stream = pool.acquire(path, *speed, *muted, *volume);
-        stream
-            .shared
-            .active_consumers
-            .fetch_add(1, Ordering::AcqRel);
-        stream.shared.control_cvar.notify_all();
+        let stream = pool.acquire_with_pause(path, *speed, *muted, *volume, start_paused);
+        if !start_paused {
+            stream.shared.control_cvar.notify_all();
+        }
 
         Ok(Self {
             pool: pool.clone(),
@@ -1184,7 +1418,7 @@ impl VideoWallpaper {
             speed: *speed,
             muted: *muted,
             volume: *volume,
-            paused: false,
+            paused: start_paused,
             compositor_dmabuf_nv12: false,
             stream,
             rendered_seq: 0,
@@ -1327,17 +1561,25 @@ impl VideoWallpaper {
         });
     }
 
-    /// Ensures the shared GPU YUV plane textures exist on `self.stream`, uploads the
-    /// decoded frame AT MOST ONCE per `frame.seq` across all monitors, and keeps this
-    /// output's `BindGroup` synchronized with the shared plane views.
-    fn ensure_and_upload_shared_planes(&mut self, gpu: &GpuContext, frame: &DecodedYuvFrame) {
-        let is_nv12 = matches!(frame.planes, YuvPlanes::Nv12 { .. });
-        let (cw, ch) = frame.chroma_dimensions();
+    /// Ensures the shared GPU YUV plane textures exist on `self.stream`, uploads or
+    /// GPU-to-GPU copies the decoded frame AT MOST ONCE per `frame.seq` across all monitors,
+    /// and keeps this output's `BindGroup` synchronized with the shared plane views.
+    fn ensure_and_upload_shared_planes(&mut self, gpu: &GpuContext, frame: &DecodedFrameData) {
+        let width = frame.width();
+        let height = frame.height();
+        let is_nv12 = frame.is_nv12();
+        let want_concurrent_vk = matches!(frame, DecodedFrameData::GpuVulkan(_));
+        let (cw, ch) = chroma_dims(width, height);
         let pipe = self.pipeline.as_ref().expect("pipeline ready");
 
         let mut planes_guard = self.stream.shared.gpu_planes.lock();
         let needs_new = match planes_guard.as_ref() {
-            Some(p) => p.width != frame.width || p.height != frame.height || p.is_nv12 != is_nv12,
+            Some(p) => {
+                p.width != width
+                    || p.height != height
+                    || p.is_nv12 != is_nv12
+                    || p.is_concurrent_vk != want_concurrent_vk
+            }
             None => true,
         };
         if needs_new {
@@ -1358,24 +1600,69 @@ impl VideoWallpaper {
                 })
             };
 
-            let tex_y = make_tex(
-                "vitrail-y",
-                frame.width,
-                frame.height,
-                wgpu::TextureFormat::R8Unorm,
-            );
-            let (tex_uv, tex_u, tex_v) = if is_nv12 {
-                (
-                    make_tex("vitrail-uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
-                    make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
-                    make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
-                )
+            let mut actual_concurrent = false;
+            let (tex_y, tex_uv, tex_u, tex_v) = if let DecodedFrameData::GpuVulkan(vk_f) = frame {
+                match (
+                    vk_f.bridge().create_concurrent_plane_texture(
+                        &gpu.device,
+                        &gpu.queue,
+                        "vitrail-y-zc",
+                        width,
+                        height,
+                        wgpu::TextureFormat::R8Unorm,
+                    ),
+                    vk_f.bridge().create_concurrent_plane_texture(
+                        &gpu.device,
+                        &gpu.queue,
+                        "vitrail-uv-zc",
+                        cw,
+                        ch,
+                        wgpu::TextureFormat::Rg8Unorm,
+                    ),
+                ) {
+                    (Ok(ty), Ok(tuv)) => {
+                        actual_concurrent = true;
+                        (
+                            ty,
+                            tuv,
+                            make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                            make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                        )
+                    }
+                    (res_y, res_uv) => {
+                        warn!(
+                            err_y = ?res_y.err(),
+                            err_uv = ?res_uv.err(),
+                            "failed creating concurrent Vulkan video planes; falling back to CPU transfer"
+                        );
+                        self.stream
+                            .shared
+                            .force_cpu_transfer
+                            .store(true, Ordering::Release);
+                        (
+                            make_tex("vitrail-y", width, height, wgpu::TextureFormat::R8Unorm),
+                            make_tex("vitrail-uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
+                            make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                            make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                        )
+                    }
+                }
             } else {
-                (
-                    make_tex("vitrail-uv-dummy", 1, 1, wgpu::TextureFormat::Rg8Unorm),
-                    make_tex("vitrail-u", cw, ch, wgpu::TextureFormat::R8Unorm),
-                    make_tex("vitrail-v", cw, ch, wgpu::TextureFormat::R8Unorm),
-                )
+                let ty = make_tex("vitrail-y", width, height, wgpu::TextureFormat::R8Unorm);
+                let (tuv, tu, tv) = if is_nv12 {
+                    (
+                        make_tex("vitrail-uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
+                        make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                        make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                    )
+                } else {
+                    (
+                        make_tex("vitrail-uv-dummy", 1, 1, wgpu::TextureFormat::Rg8Unorm),
+                        make_tex("vitrail-u", cw, ch, wgpu::TextureFormat::R8Unorm),
+                        make_tex("vitrail-v", cw, ch, wgpu::TextureFormat::R8Unorm),
+                    )
+                };
+                (ty, tuv, tu, tv)
             };
 
             let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1386,9 +1673,11 @@ impl VideoWallpaper {
 
             *planes_guard = Some(SharedGpuVideoPlanes {
                 generation,
-                width: frame.width,
-                height: frame.height,
+                width,
+                height,
                 is_nv12,
+                is_concurrent_vk: actual_concurrent,
+                wgpu_tracked_sampled: false,
                 uploaded_seq: 0,
                 tex_y,
                 tex_uv,
@@ -1402,80 +1691,60 @@ impl VideoWallpaper {
         }
 
         let planes = planes_guard.as_mut().expect("shared video planes ready");
-        if planes.uploaded_seq != frame.seq {
-            match &frame.planes {
-                YuvPlanes::Nv12 { y, uv } => {
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &planes.tex_y,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        y,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(frame.width),
-                            rows_per_image: Some(frame.height),
-                        },
-                        wgpu::Extent3d {
-                            width: frame.width,
-                            height: frame.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &planes.tex_uv,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        uv,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(cw * 2),
-                            rows_per_image: Some(ch),
-                        },
-                        wgpu::Extent3d {
-                            width: cw,
-                            height: ch,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+        let seq = frame.seq();
+        if planes.uploaded_seq != seq {
+            match frame {
+                DecodedFrameData::GpuVulkan(vk_frame) => {
+                    if planes.is_concurrent_vk
+                        && let Err(err) = vk_frame.bridge().copy_nv12_frame_to_planes(
+                            &gpu.device,
+                            vk_frame,
+                            &planes.tex_y,
+                            &planes.tex_uv,
+                            width,
+                            height,
+                            planes.wgpu_tracked_sampled,
+                        )
+                    {
+                        warn!(%err, "Vulkan zero-copy video plane copy failed; falling back to CPU transfer");
+                        self.stream
+                            .shared
+                            .force_cpu_transfer
+                            .store(true, Ordering::Release);
+                    }
                 }
-                YuvPlanes::I420 { y, u, v } => {
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &planes.tex_y,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        y,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(frame.width),
-                            rows_per_image: Some(frame.height),
-                        },
-                        wgpu::Extent3d {
-                            width: frame.width,
-                            height: frame.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    for (tex, data) in [(&planes.tex_u, u), (&planes.tex_v, v)] {
+                DecodedFrameData::Cpu(cpu_frame) => match &cpu_frame.planes {
+                    YuvPlanes::Nv12 { y, uv } => {
                         gpu.queue.write_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: tex,
+                                texture: &planes.tex_y,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
                             },
-                            data,
+                            y,
                             wgpu::TexelCopyBufferLayout {
                                 offset: 0,
-                                bytes_per_row: Some(cw),
+                                bytes_per_row: Some(width),
+                                rows_per_image: Some(height),
+                            },
+                            wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &planes.tex_uv,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            uv,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(cw * 2),
                                 rows_per_image: Some(ch),
                             },
                             wgpu::Extent3d {
@@ -1485,9 +1754,51 @@ impl VideoWallpaper {
                             },
                         );
                     }
-                }
+                    YuvPlanes::I420 { y, u, v } => {
+                        gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &planes.tex_y,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            y,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(width),
+                                rows_per_image: Some(height),
+                            },
+                            wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        for (tex, data) in [(&planes.tex_u, u), (&planes.tex_v, v)] {
+                            gpu.queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                data,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(cw),
+                                    rows_per_image: Some(ch),
+                                },
+                                wgpu::Extent3d {
+                                    width: cw,
+                                    height: ch,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                    }
+                },
             }
-            planes.uploaded_seq = frame.seq;
+            planes.uploaded_seq = seq;
         }
 
         if self.bind_group.is_none() || self.bound_planes_gen != planes.generation {
@@ -1575,17 +1886,9 @@ impl WallpaperInstance for VideoWallpaper {
             self.stream.shared.control_cvar.notify_all();
 
             self.path = path.clone();
-            self.stream = self.pool.acquire(path, *speed, *muted, *volume);
-            self.stream
-                .shared
-                .active_consumers
-                .fetch_add(1, Ordering::AcqRel);
-            if self.paused {
-                self.stream
-                    .shared
-                    .paused_consumers
-                    .fetch_add(1, Ordering::AcqRel);
-            }
+            self.stream = self
+                .pool
+                .acquire_with_pause(path, *speed, *muted, *volume, self.paused);
             self.stream.shared.control_cvar.notify_all();
             self.rendered_seq = 0;
             self.bound_planes_gen = 0;
@@ -1643,6 +1946,15 @@ impl WallpaperInstance for VideoWallpaper {
     }
 
     fn presentation_path_name(&self) -> &'static str {
+        if self.stream.backend_name() == "vulkan-zerocopy"
+            && !self
+                .stream
+                .shared
+                .force_cpu_transfer
+                .load(Ordering::Relaxed)
+        {
+            return "wgpu-yuv-zerocopy";
+        }
         match self.presentation_path() {
             VideoPresentationPath::DirectDmaBuf => "direct-dmabuf",
             VideoPresentationPath::WgpuBaseline => "wgpu-yuv",
@@ -1698,7 +2010,7 @@ impl WallpaperInstance for VideoWallpaper {
 
         self.ensure_pipeline(gpu, format);
         self.ensure_and_upload_shared_planes(gpu, &frame);
-        self.rendered_seq = frame.seq;
+        self.rendered_seq = frame.seq();
         self.dirty_params = false;
 
         let pipe = self.pipeline.as_ref().expect("pipeline ready");
@@ -1709,15 +2021,11 @@ impl WallpaperInstance for VideoWallpaper {
                 physical_size[0].max(1) as f32,
                 physical_size[1].max(1) as f32,
             ],
-            video_size: [frame.width as f32, frame.height as f32],
+            video_size: [frame.width() as f32, frame.height() as f32],
             fit_mode: self.fit.shader_id(),
-            yuv_mode: if matches!(frame.planes, YuvPlanes::Nv12 { .. }) {
-                0
-            } else {
-                1
-            },
-            color_matrix: frame.color_matrix.shader_id(),
-            full_range: u32::from(frame.full_range),
+            yuv_mode: if frame.is_nv12() { 0 } else { 1 },
+            color_matrix: frame.color_matrix().shader_id(),
+            full_range: u32::from(frame.full_range()),
             target_is_srgb: u32::from(format.is_srgb()),
             align_x: self.align_x,
             align_y: self.align_y,
@@ -1753,6 +2061,9 @@ impl WallpaperInstance for VideoWallpaper {
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(p) = self.stream.shared.gpu_planes.lock().as_mut() {
+            p.wgpu_tracked_sampled = true;
+        }
         Ok(())
     }
 

@@ -1,4 +1,5 @@
 pub mod audio_fft;
+pub mod bc3_compress;
 pub mod gpu;
 pub mod particles;
 pub mod procedural;
@@ -9,6 +10,7 @@ pub mod scenescript;
 pub mod surface;
 pub mod text;
 pub mod video;
+pub mod vk_video;
 
 pub use audio_fft::{
     AudioMonitorLease, AudioSpectrumFrame, DemandAudioMonitor, SharedAudioMonitor,
