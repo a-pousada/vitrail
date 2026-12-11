@@ -66,6 +66,179 @@ impl Default for ParticleRuntimeOverrides {
     }
 }
 
+fn spawn_particle_with(
+    doc: &ParticleDocument,
+    rng: &mut Xorshift64,
+    pointer_scene: [f32; 2],
+    emitter: &ParticleEmitter,
+    system_origin: [f32; 3],
+    overrides: ParticleRuntimeOverrides,
+    is_trail_renderer: bool,
+) -> LiveParticle {
+    let cp_pos = resolve_control_point(
+        emitter.controlpoint,
+        &doc.controlpoints,
+        system_origin,
+        pointer_scene,
+    );
+    let base_origin = [
+        cp_pos[0] + emitter.origin[0],
+        cp_pos[1] + emitter.origin[1],
+        cp_pos[2] + emitter.origin[2],
+    ];
+
+    let offset = if emitter.kind == "boxrandom" {
+        let rx = rng.range_sym() * emitter.distance_max[0];
+        let ry = rng.range_sym() * emitter.distance_max[1];
+        let rz = rng.range_sym() * emitter.distance_max[2];
+        [
+            rx * emitter.directions[0],
+            ry * emitter.directions[1],
+            rz * emitter.directions[2],
+        ]
+    } else {
+        // sphererandom
+        let angle = rng.next_f32() * std::f32::consts::TAU;
+        let r_t = rng.next_f32().sqrt();
+        let rad_x =
+            emitter.distance_min[0] + (emitter.distance_max[0] - emitter.distance_min[0]) * r_t;
+        let rad_y =
+            emitter.distance_min[1] + (emitter.distance_max[1] - emitter.distance_min[1]) * r_t;
+        [
+            angle.cos() * rad_x * emitter.directions[0],
+            angle.sin() * rad_y * emitter.directions[1],
+            0.0,
+        ]
+    };
+
+    let pos = [
+        base_origin[0] + offset[0],
+        base_origin[1] + offset[1],
+        base_origin[2] + offset[2],
+    ];
+
+    let mut lifetime = 2.0f32;
+    let mut size = 24.0f32;
+    let mut alpha = 1.0f32;
+    let mut color = [1.0f32; 3];
+    let mut vel = [0.0f32; 3];
+    let mut rot = [0.0f32; 3];
+    let mut ang_vel = [0.0f32; 3];
+
+    for init in &doc.initializers {
+        match init {
+            ParticleInitializer::LifetimeRandom { min, max } => {
+                lifetime = rng.range(*min, *max);
+            }
+            ParticleInitializer::SizeRandom { min, max, exponent } => {
+                let t = rng.next_f32().powf(*exponent);
+                size = min + (max - min) * t;
+            }
+            ParticleInitializer::ColorRandom { min, max } => {
+                let t = rng.next_f32();
+                for c in 0..3 {
+                    color[c] = min[c] + (max[c] - min[c]) * t;
+                }
+            }
+            ParticleInitializer::VelocityRandom { min, max } => {
+                for c in 0..3 {
+                    vel[c] += rng.range(min[c], max[c]);
+                }
+            }
+            ParticleInitializer::RotationRandom { min, max } => {
+                for c in 0..3 {
+                    rot[c] = rng.range(min[c], max[c]);
+                }
+            }
+            ParticleInitializer::AlphaRandom { min, max } => {
+                alpha = rng.range(*min, *max);
+            }
+            ParticleInitializer::TurbulentVelocityRandom {
+                speed_min,
+                speed_max,
+                forward,
+                right,
+                ..
+            } => {
+                let spd = rng.range(*speed_min, *speed_max);
+                let ang = rng.range_sym() * std::f32::consts::FRAC_PI_2;
+                let ca = ang.cos();
+                let sa = ang.sin();
+                for c in 0..3 {
+                    vel[c] += (forward[c] * ca + right[c] * sa) * spd;
+                }
+            }
+            ParticleInitializer::AngularVelocityRandom { min, max } => {
+                for c in 0..3 {
+                    ang_vel[c] = rng.range(min[c], max[c]);
+                }
+            }
+            ParticleInitializer::Unknown(_) => {}
+        }
+    }
+
+    // Sample per-particle oscillation frequencies once
+    let mut osc_freq_alpha = 1.5f32;
+    let mut osc_freq_size = 1.5f32;
+    let mut osc_freq_pos = 1.0f32;
+    for op in &doc.operators {
+        match op {
+            ParticleOperator::OscillateAlpha {
+                frequency_min,
+                frequency_max,
+                ..
+            } => {
+                osc_freq_alpha = rng.range(*frequency_min, *frequency_max);
+            }
+            ParticleOperator::OscillateSize {
+                frequency_min,
+                frequency_max,
+                ..
+            } => {
+                osc_freq_size = rng.range(*frequency_min, *frequency_max);
+            }
+            ParticleOperator::OscillatePosition {
+                frequency_min,
+                frequency_max,
+                ..
+            } => {
+                osc_freq_pos = rng.range(*frequency_min, *frequency_max);
+            }
+            _ => {}
+        }
+    }
+
+    let eff_life = (lifetime * overrides.lifetime.max(0.05)).max(0.05);
+    LiveParticle {
+        pos,
+        vel,
+        rot,
+        ang_vel,
+        size: size * overrides.size,
+        base_size: size,
+        alpha: alpha * overrides.alpha,
+        base_alpha: alpha,
+        color: [
+            color[0] * overrides.color[0],
+            color[1] * overrides.color[1],
+            color[2] * overrides.color[2],
+        ],
+        base_color: color,
+        age: 0.0,
+        lifetime: eff_life,
+        phase: rng.next_f32() * std::f32::consts::TAU,
+        osc_freq_alpha,
+        osc_freq_size,
+        osc_freq_pos,
+        frame_seed: rng.next_f32(),
+        trail: if is_trail_renderer {
+            vec![pos]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LiveParticle {
     pos: [f32; 3],
@@ -172,45 +345,10 @@ impl ParticleSystemInstance {
         let max_particles = ((self.doc.maxcount as f32) * overrides.count.max(0.05))
             .round()
             .clamp(1.0, 4096.0) as usize;
-
-        // 1. Emit new particles
-        let emitter_count = self.doc.emitters.len();
-        for idx in 0..emitter_count {
-            let emitter = self.doc.emitters[idx].clone();
-            let audio_scale = if emitter.audio_mode > 0 {
-                let energy = audio.band_energy(emitter.audio_bounds);
-                if energy < 0.03 {
-                    0.0
-                } else {
-                    energy.clamp(0.0, 2.0)
-                }
-            } else {
-                1.0
-            };
-
-            let mut to_spawn = 0usize;
-            if emitter.instantaneous > 0 && !self.instantaneous_done[idx] {
-                self.instantaneous_done[idx] = true;
-                to_spawn += emitter.instantaneous as usize;
-            }
-            let rate = emitter.rate * overrides.rate.max(0.0) * audio_scale;
-            if rate > 0.0 {
-                self.emitter_accum[idx] += rate * dt;
-                let whole = self.emitter_accum[idx].floor() as usize;
-                self.emitter_accum[idx] -= whole as f32;
-                to_spawn += whole;
-            }
-
-            // Cap spawns per frame to avoid spikes
-            let room = max_particles.saturating_sub(self.particles.len());
-            let count = to_spawn.min(room).min(64);
-            for _ in 0..count {
-                let p = self.spawn_particle(&emitter, system_origin, overrides);
-                self.particles.push(p);
-            }
+        if self.particles.len() > max_particles {
+            self.particles.truncate(max_particles);
         }
 
-        // 2. Advance & apply operators
         let is_trail_renderer = self
             .doc
             .renderers
@@ -224,13 +362,70 @@ impl ParticleSystemInstance {
             .max()
             .unwrap_or(8);
 
-        let operators = self.doc.operators.clone();
-        let controlpoints = self.doc.controlpoints.clone();
-        let elapsed = self.elapsed;
-        let ptr_scene = self.pointer_scene;
+        // Destructure `self` to borrow `doc` immutably while mutating `particles`/`rng`,
+        // avoiding per-frame `.clone()` allocations of emitters, operators, and controlpoints.
+        let Self {
+            doc,
+            particles,
+            emitter_accum,
+            instantaneous_done,
+            rng,
+            elapsed,
+            pointer_scene,
+            ..
+        } = self;
+
+        // 1. Emit new particles
+        for (idx, emitter) in doc.emitters.iter().enumerate() {
+            let audio_scale = if emitter.audio_mode > 0 {
+                let energy = audio.band_energy(emitter.audio_bounds);
+                if energy < 0.03 {
+                    0.0
+                } else {
+                    energy.clamp(0.0, 2.0)
+                }
+            } else {
+                1.0
+            };
+
+            let mut to_spawn = 0usize;
+            if emitter.instantaneous > 0 && !instantaneous_done[idx] {
+                instantaneous_done[idx] = true;
+                to_spawn += emitter.instantaneous as usize;
+            }
+            let rate = emitter.rate * overrides.rate.max(0.0) * audio_scale;
+            if rate > 0.0 {
+                emitter_accum[idx] += rate * dt;
+                let whole = emitter_accum[idx].floor() as usize;
+                emitter_accum[idx] -= whole as f32;
+                to_spawn += whole;
+            }
+
+            // Cap spawns per frame to avoid spikes
+            let room = max_particles.saturating_sub(particles.len());
+            let count = to_spawn.min(room).min(64);
+            for _ in 0..count {
+                let p = spawn_particle_with(
+                    doc,
+                    rng,
+                    *pointer_scene,
+                    emitter,
+                    system_origin,
+                    overrides,
+                    is_trail_renderer,
+                );
+                particles.push(p);
+            }
+        }
+
+        // 2. Advance & apply operators
+        let operators = &doc.operators;
+        let controlpoints = &doc.controlpoints;
+        let elapsed = *elapsed;
+        let ptr_scene = *pointer_scene;
 
         // 2a. Boids flocking pre-pass (neighbor-capped O(N) scan)
-        for op in &operators {
+        for op in operators {
             if let ParticleOperator::Boids {
                 radius,
                 separation,
@@ -238,14 +433,16 @@ impl ParticleSystemInstance {
                 cohesion,
                 max_speed,
             } = op
-                && self.particles.len() > 1
+                && particles.len() > 1
             {
+                let radius = *radius;
+                let max_speed = *max_speed;
                 let snapshot: Vec<([f32; 3], [f32; 3])> =
-                    self.particles.iter().map(|p| (p.pos, p.vel)).collect();
+                    particles.iter().map(|p| (p.pos, p.vel)).collect();
                 let n = snapshot.len();
                 let step = (n / 64).max(1);
                 let r_sq = radius * radius;
-                for (pi, p) in self.particles.iter_mut().enumerate() {
+                for (pi, p) in particles.iter_mut().enumerate() {
                     let (px, py, pz) = (p.pos[0], p.pos[1], p.pos[2]);
                     let mut sep = [0.0f32; 3];
                     let mut ali = [0.0f32; 3];
@@ -261,10 +458,10 @@ impl ParticleSystemInstance {
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 > 1e-5 && d2 < r_sq {
                                 let d = d2.sqrt();
-                                let inv = (1.0 - d / *radius) / d;
-                                sep[0] += dx * inv * *radius;
-                                sep[1] += dy * inv * *radius;
-                                sep[2] += dz * inv * *radius;
+                                let inv = (1.0 - d / radius) / d;
+                                sep[0] += dx * inv * radius;
+                                sep[1] += dy * inv * radius;
+                                sep[2] += dz * inv * radius;
                                 ali[0] += nvel[0];
                                 ali[1] += nvel[1];
                                 ali[2] += nvel[2];
@@ -292,8 +489,8 @@ impl ParticleSystemInstance {
                         p.vel[2] += az * dt;
                         let spd = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
                             .sqrt();
-                        if spd > *max_speed {
-                            let scale = *max_speed / spd;
+                        if spd > max_speed {
+                            let scale = max_speed / spd;
                             p.vel[0] *= scale;
                             p.vel[1] *= scale;
                             p.vel[2] *= scale;
@@ -304,11 +501,11 @@ impl ParticleSystemInstance {
         }
 
         let mut i = 0;
-        while i < self.particles.len() {
-            let p = &mut self.particles[i];
+        while i < particles.len() {
+            let p = &mut particles[i];
             p.age += dt;
             if p.age >= p.lifetime {
-                self.particles.swap_remove(i);
+                particles.swap_remove(i);
                 continue;
             }
 
@@ -318,7 +515,7 @@ impl ParticleSystemInstance {
             let mut color_cur = p.base_color;
             let mut has_movement = false;
 
-            for op in &operators {
+            for op in operators {
                 match op {
                     ParticleOperator::Movement { gravity, drag } => {
                         has_movement = true;
@@ -443,7 +640,7 @@ impl ParticleSystemInstance {
                     } => {
                         let target = resolve_control_point(
                             *controlpoint,
-                            &controlpoints,
+                            controlpoints,
                             system_origin,
                             ptr_scene,
                         );
@@ -471,7 +668,7 @@ impl ParticleSystemInstance {
                     } => {
                         let target = resolve_control_point(
                             *controlpoint,
-                            &controlpoints,
+                            controlpoints,
                             system_origin,
                             ptr_scene,
                         );
@@ -532,7 +729,7 @@ impl ParticleSystemInstance {
                     } => {
                         let target = resolve_control_point(
                             *controlpoint,
-                            &controlpoints,
+                            controlpoints,
                             system_origin,
                             ptr_scene,
                         );
@@ -567,7 +764,7 @@ impl ParticleSystemInstance {
                     } => {
                         let target = resolve_control_point(
                             *controlpoint,
-                            &controlpoints,
+                            controlpoints,
                             system_origin,
                             ptr_scene,
                         );
@@ -643,172 +840,6 @@ impl ParticleSystemInstance {
             }
 
             i += 1;
-        }
-    }
-
-    fn spawn_particle(
-        &mut self,
-        emitter: &ParticleEmitter,
-        system_origin: [f32; 3],
-        overrides: ParticleRuntimeOverrides,
-    ) -> LiveParticle {
-        let cp_pos = resolve_control_point(
-            emitter.controlpoint,
-            &self.doc.controlpoints,
-            system_origin,
-            self.pointer_scene,
-        );
-        let base_origin = [
-            cp_pos[0] + emitter.origin[0],
-            cp_pos[1] + emitter.origin[1],
-            cp_pos[2] + emitter.origin[2],
-        ];
-
-        let offset = if emitter.kind == "boxrandom" {
-            let rx = self.rng.range_sym() * emitter.distance_max[0];
-            let ry = self.rng.range_sym() * emitter.distance_max[1];
-            let rz = self.rng.range_sym() * emitter.distance_max[2];
-            [
-                rx * emitter.directions[0],
-                ry * emitter.directions[1],
-                rz * emitter.directions[2],
-            ]
-        } else {
-            // sphererandom
-            let angle = self.rng.next_f32() * std::f32::consts::TAU;
-            let r_t = self.rng.next_f32().sqrt();
-            let rad_x =
-                emitter.distance_min[0] + (emitter.distance_max[0] - emitter.distance_min[0]) * r_t;
-            let rad_y =
-                emitter.distance_min[1] + (emitter.distance_max[1] - emitter.distance_min[1]) * r_t;
-            [
-                angle.cos() * rad_x * emitter.directions[0],
-                angle.sin() * rad_y * emitter.directions[1],
-                0.0,
-            ]
-        };
-
-        let pos = [
-            base_origin[0] + offset[0],
-            base_origin[1] + offset[1],
-            base_origin[2] + offset[2],
-        ];
-
-        let mut lifetime = 2.0f32;
-        let mut size = 24.0f32;
-        let mut alpha = 1.0f32;
-        let mut color = [1.0f32; 3];
-        let mut vel = [0.0f32; 3];
-        let mut rot = [0.0f32; 3];
-        let mut ang_vel = [0.0f32; 3];
-
-        for init in &self.doc.initializers {
-            match init {
-                ParticleInitializer::LifetimeRandom { min, max } => {
-                    lifetime = self.rng.range(*min, *max);
-                }
-                ParticleInitializer::SizeRandom { min, max, exponent } => {
-                    let t = self.rng.next_f32().powf(*exponent);
-                    size = min + (max - min) * t;
-                }
-                ParticleInitializer::ColorRandom { min, max } => {
-                    let t = self.rng.next_f32();
-                    for c in 0..3 {
-                        color[c] = min[c] + (max[c] - min[c]) * t;
-                    }
-                }
-                ParticleInitializer::VelocityRandom { min, max } => {
-                    for c in 0..3 {
-                        vel[c] += self.rng.range(min[c], max[c]);
-                    }
-                }
-                ParticleInitializer::RotationRandom { min, max } => {
-                    for c in 0..3 {
-                        rot[c] = self.rng.range(min[c], max[c]);
-                    }
-                }
-                ParticleInitializer::AlphaRandom { min, max } => {
-                    alpha = self.rng.range(*min, *max);
-                }
-                ParticleInitializer::TurbulentVelocityRandom {
-                    speed_min,
-                    speed_max,
-                    forward,
-                    right,
-                    ..
-                } => {
-                    let spd = self.rng.range(*speed_min, *speed_max);
-                    let ang = self.rng.range_sym() * std::f32::consts::FRAC_PI_2;
-                    let ca = ang.cos();
-                    let sa = ang.sin();
-                    for c in 0..3 {
-                        vel[c] += (forward[c] * ca + right[c] * sa) * spd;
-                    }
-                }
-                ParticleInitializer::AngularVelocityRandom { min, max } => {
-                    for c in 0..3 {
-                        ang_vel[c] = self.rng.range(min[c], max[c]);
-                    }
-                }
-                ParticleInitializer::Unknown(_) => {}
-            }
-        }
-
-        // Sample per-particle oscillation frequencies once
-        let mut osc_freq_alpha = 1.5f32;
-        let mut osc_freq_size = 1.5f32;
-        let mut osc_freq_pos = 1.0f32;
-        for op in &self.doc.operators {
-            match op {
-                ParticleOperator::OscillateAlpha {
-                    frequency_min,
-                    frequency_max,
-                    ..
-                } => {
-                    osc_freq_alpha = self.rng.range(*frequency_min, *frequency_max);
-                }
-                ParticleOperator::OscillateSize {
-                    frequency_min,
-                    frequency_max,
-                    ..
-                } => {
-                    osc_freq_size = self.rng.range(*frequency_min, *frequency_max);
-                }
-                ParticleOperator::OscillatePosition {
-                    frequency_min,
-                    frequency_max,
-                    ..
-                } => {
-                    osc_freq_pos = self.rng.range(*frequency_min, *frequency_max);
-                }
-                _ => {}
-            }
-        }
-
-        let eff_life = (lifetime * overrides.lifetime.max(0.05)).max(0.05);
-        LiveParticle {
-            pos,
-            vel,
-            rot,
-            ang_vel,
-            size: size * overrides.size,
-            base_size: size,
-            alpha: alpha * overrides.alpha,
-            base_alpha: alpha,
-            color: [
-                color[0] * overrides.color[0],
-                color[1] * overrides.color[1],
-                color[2] * overrides.color[2],
-            ],
-            base_color: color,
-            age: 0.0,
-            lifetime: eff_life,
-            phase: self.rng.next_f32() * std::f32::consts::TAU,
-            osc_freq_alpha,
-            osc_freq_size,
-            osc_freq_pos,
-            frame_seed: self.rng.next_f32(),
-            trail: vec![pos],
         }
     }
 

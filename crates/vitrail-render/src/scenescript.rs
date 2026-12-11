@@ -1,7 +1,7 @@
 use crate::MediaPlaybackSnapshot;
 use crate::audio_fft::AudioSpectrumFrame;
 use anyhow::{Context as _, Result};
-use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value};
+use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, TypedArray, Value};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -439,10 +439,42 @@ impl SceneScriptEngine {
             return &self.last_output;
         }
 
-        // 1. Update frame globals + audio buffers
-        self.arm_deadline();
-        let _ = self.context.with(|ctx| -> Result<()> {
+        let needs_init = !self.initialized;
+        self.initialized = true;
+        let uses_audio = self.uses_audio;
+        let layer_count = self.layer_count;
+
+        let mut audio_flat = [0.0f32; 224];
+        if uses_audio {
+            audio_flat[0..16].copy_from_slice(&audio.left16);
+            audio_flat[16..32].copy_from_slice(&audio.right16);
+            audio_flat[32..64].copy_from_slice(&audio.left32);
+            audio_flat[64..96].copy_from_slice(&audio.right32);
+            audio_flat[96..160].copy_from_slice(&audio.left64);
+            audio_flat[160..224].copy_from_slice(&audio.right64);
+        }
+
+        let bindings = &mut self.bindings;
+        let last_output = &mut self.last_output;
+        let epoch = self.epoch;
+        let deadline_ns = &self.deadline_ns;
+        let arm = || {
+            let now = epoch.elapsed().as_nanos() as u64;
+            deadline_ns.store(now.saturating_add(CALL_TIMEOUT_NANOS), Ordering::Relaxed);
+        };
+        let disarm = || {
+            deadline_ns.store(0, Ordering::Relaxed);
+        };
+
+        let mut refreshed_audio_flag: Option<bool> = None;
+
+        // Consolidate the entire per-frame QuickJS interaction into ONE context lock
+        // with zero-JSON TypedArray readback and audio upload.
+        self.context.with(|ctx| {
             let globals = ctx.globals();
+
+            // 1. Update frame globals + flat Float32Array audio upload
+            arm();
             if let Ok(update_globals) = globals.get::<_, Function>("__vitrail_update_frame") {
                 let _ = update_globals.call::<_, ()>((
                     runtime_sec as f64,
@@ -453,85 +485,141 @@ impl SceneScriptEngine {
                     cursor_norm[1] as f64,
                 ));
             }
-            if self.uses_audio
-                && let Ok(push_audio) = globals.get::<_, Function>("__vitrail_push_audio")
+            if uses_audio
+                && let Ok(push_audio) = globals.get::<_, Function>("__vitrail_push_audio_flat")
+                && let Ok(ta) = TypedArray::<f32>::new_copy(ctx.clone(), audio_flat)
             {
-                let l16: Vec<f64> = audio.left16.iter().map(|&v| v as f64).collect();
-                let r16: Vec<f64> = audio.right16.iter().map(|&v| v as f64).collect();
-                let l32: Vec<f64> = audio.left32.iter().map(|&v| v as f64).collect();
-                let r32: Vec<f64> = audio.right32.iter().map(|&v| v as f64).collect();
-                let l64: Vec<f64> = audio.left64.iter().map(|&v| v as f64).collect();
-                let r64: Vec<f64> = audio.right64.iter().map(|&v| v as f64).collect();
-                let _ = push_audio.call::<_, ()>((l16, r16, l32, r32, l64, r64));
+                let _ = push_audio.call::<_, ()>((ta,));
             }
-            Ok(())
-        });
-        self.disarm_deadline();
+            disarm();
 
-        // 2. Run `init(value)` and `applyUserProperties` once on first frame
-        if !self.initialized {
-            self.initialized = true;
-            for idx in 0..self.bindings.len() {
-                if self.bindings[idx].disabled {
-                    continue;
+            // 2. Run `init(value)`, `applyUserProperties`, and initial `mediaPlaybackChanged` once
+            if needs_init {
+                let init_fn = globals.get::<_, Function>("__vitrail_call_init").ok();
+                let props_fn = globals
+                    .get::<_, Function>("__vitrail_call_apply_user_props")
+                    .ok();
+                let media_fn = globals
+                    .get::<_, Function>("__vitrail_call_media_playback")
+                    .ok();
+
+                for binding in bindings.iter_mut() {
+                    if binding.disabled {
+                        continue;
+                    }
+                    if binding.has_init
+                        && let Some(ref call_fn) = init_fn
+                    {
+                        arm();
+                        let res = run_value_hook_in_ctx(&ctx, call_fn, binding);
+                        disarm();
+                        apply_hook_outcome(&ctx, binding, last_output, "__vitrail_call_init", res);
+                    }
+                    if !binding.disabled
+                        && binding.has_apply_user_props
+                        && let Some(ref call_fn) = props_fn
+                    {
+                        arm();
+                        let _ =
+                            call_fn.call::<_, ()>((binding.id as i32, binding.layer_index as i32));
+                        disarm();
+                    }
+                    if !binding.disabled
+                        && binding.has_media_playback_changed
+                        && let Some(ref call_fn) = media_fn
+                    {
+                        arm();
+                        let _ = call_fn.call::<_, ()>((
+                            binding.id as i32,
+                            binding.layer_index as i32,
+                            0i32,
+                        ));
+                        disarm();
+                    }
                 }
-                if self.bindings[idx].has_init {
-                    self.invoke_value_hook(idx, "__vitrail_call_init");
-                }
-                if !self.bindings[idx].disabled && self.bindings[idx].has_apply_user_props {
-                    let id = self.bindings[idx].id;
-                    let layer_idx = self.bindings[idx].layer_index;
-                    self.arm_deadline();
-                    self.context.with(|ctx| {
-                        if let Ok(call_fn) = ctx
-                            .globals()
-                            .get::<_, Function>("__vitrail_call_apply_user_props")
-                        {
-                            let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32));
-                        }
-                    });
-                    self.disarm_deadline();
-                }
-                if !self.bindings[idx].disabled && self.bindings[idx].has_media_playback_changed {
-                    let id = self.bindings[idx].id;
-                    let layer_idx = self.bindings[idx].layer_index;
-                    self.arm_deadline();
-                    self.context.with(|ctx| {
-                        if let Ok(call_fn) = ctx
-                            .globals()
-                            .get::<_, Function>("__vitrail_call_media_playback")
-                        {
-                            let _ = call_fn.call::<_, ()>((id as i32, layer_idx as i32, 0i32));
-                        }
-                    });
-                    self.disarm_deadline();
+                arm();
+                refreshed_audio_flag = globals.get::<_, bool>("__vitrail_uses_audio").ok();
+                disarm();
+            }
+
+            // 3. Run `update(value)` for every active binding
+            if let Ok(update_fn) = globals.get::<_, Function>("__vitrail_call_update") {
+                for binding in bindings.iter_mut() {
+                    if binding.disabled || !binding.has_update {
+                        continue;
+                    }
+                    arm();
+                    let res = run_value_hook_in_ctx(&ctx, &update_fn, binding);
+                    disarm();
+                    apply_hook_outcome(&ctx, binding, last_output, "__vitrail_call_update", res);
                 }
             }
-            self.refresh_audio_flag();
-        }
 
-        // 3. Run `update(value)` for every active binding
-        for idx in 0..self.bindings.len() {
-            if self.bindings[idx].disabled || !self.bindings[idx].has_update {
-                continue;
-            }
-            self.invoke_value_hook(idx, "__vitrail_call_update");
-        }
-
-        // 4. Advance sandboxed `setTimeout`/`setInterval` timers
-        self.arm_deadline();
-        self.context.with(|ctx| {
-            if let Ok(tick_fn) = ctx.globals().get::<_, Function>("__vitrail_tick_timers")
+            // 4. Advance sandboxed `setTimeout`/`setInterval` timers
+            arm();
+            if let Ok(tick_fn) = globals.get::<_, Function>("__vitrail_tick_timers")
                 && let Err(err) = tick_fn.call::<_, ()>((dt_sec as f64,))
             {
                 let detail = format_js_error(&ctx, err);
                 debug!(error = %detail, "SceneScript timer tick failed");
             }
-        });
-        self.disarm_deadline();
+            disarm();
 
-        // 5. Sync all JS layer state back into `self.last_output`
-        self.read_back_layers();
+            // 5. Zero-JSON flat Float32Array readback of all layer transforms/effects + dirty texts
+            arm();
+            if let Ok(fill_fn) = globals.get::<_, Function>("__vitrail_fill_flat_dump")
+                && let Ok(text_dirty) = fill_fn.call::<_, bool>(())
+                && let Ok(flat_ta) = globals.get::<_, TypedArray<f32>>("__vitrail_flat_dump")
+            {
+                {
+                    // SAFETY: No JS code runs while `flat` is borrowed; `flat` is dropped
+                    // before any subsequent JS property access below.
+                    let flat: &[f32] = unsafe { flat_ta.as_slice() };
+                    let stride = 14usize;
+                    let base_needed = layer_count * stride;
+                    if flat.len() >= base_needed {
+                        for (idx, dst) in
+                            last_output.layers.iter_mut().take(layer_count).enumerate()
+                        {
+                            let o = idx * stride;
+                            dst.visible = flat[o] > 0.5;
+                            dst.alpha = flat[o + 1];
+                            dst.origin = [flat[o + 2], flat[o + 3], flat[o + 4]];
+                            dst.scale = [flat[o + 5], flat[o + 6], flat[o + 7]];
+                            dst.angles = [flat[o + 8], flat[o + 9], flat[o + 10]];
+                            dst.color = [flat[o + 11], flat[o + 12], flat[o + 13]];
+                        }
+                        let mut eff_cursor = base_needed;
+                        for dst in last_output.layers.iter_mut().take(layer_count) {
+                            for ev in &mut dst.effect_visible {
+                                if eff_cursor < flat.len() {
+                                    *ev = flat[eff_cursor] > 0.5;
+                                    eff_cursor += 1;
+                                }
+                            }
+                        }
+                        if eff_cursor < flat.len() {
+                            last_output.camerashake = Some(flat[eff_cursor] > 0.5);
+                        }
+                    }
+                }
+                if text_dirty && let Ok(arr) = globals.get::<_, Object>("__vitrail_layers") {
+                    for (idx, dst) in last_output.layers.iter_mut().take(layer_count).enumerate() {
+                        if let Ok(layer_obj) = arr.get::<_, Object>(idx as u32)
+                            && let Ok(txt) = layer_obj.get::<_, String>("text")
+                            && !txt.is_empty()
+                        {
+                            dst.text = Some(txt);
+                        }
+                    }
+                }
+            }
+            disarm();
+        });
+
+        if let Some(flag) = refreshed_audio_flag {
+            self.uses_audio = flag;
+        }
         &self.last_output
     }
 
@@ -698,197 +786,6 @@ impl SceneScriptEngine {
         }
     }
 
-    fn invoke_value_hook(&mut self, binding_idx: usize, helper_name: &str) {
-        let id = self.bindings[binding_idx].id;
-        let layer_idx = self.bindings[binding_idx].layer_index;
-        let target = self.bindings[binding_idx].target.clone();
-        let current_val = self.bindings[binding_idx].last_val.clone();
-
-        self.arm_deadline();
-        let outcome: std::result::Result<Option<ScriptVal>, String> = self.context.with(|ctx| {
-            let globals = ctx.globals();
-            let call_fn: Function = globals
-                .get(helper_name)
-                .map_err(|e| format_js_error(&ctx, e))?;
-            let js_arg = script_val_to_js(&ctx, &current_val).map_err(|e| e.to_string())?;
-            let ret: Value = call_fn
-                .call((id as i32, layer_idx as i32, js_arg))
-                .map_err(|e| format_js_error(&ctx, e))?;
-            if ret.is_undefined() || ret.is_null() {
-                return Ok(None);
-            }
-            let parsed = js_to_script_val(&ret, &target);
-            // Mirror direct target mutation onto JS `thisLayer` so subsequent scripts see it immediately
-            if let Some(ref val) = parsed {
-                apply_val_to_js_layer(&ctx, layer_idx, &target, val);
-            }
-            Ok(parsed)
-        });
-        self.disarm_deadline();
-
-        match outcome {
-            Ok(Some(new_val)) => {
-                self.apply_output_value(layer_idx, &target, &new_val);
-                self.bindings[binding_idx].last_val = new_val;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(script_id = id, layer = layer_idx, hook = helper_name, error = %err, "disabling failing SceneScript binding");
-                self.bindings[binding_idx].disabled = true;
-            }
-        }
-    }
-
-    fn apply_output_value(&mut self, layer_idx: usize, target: &ScriptTarget, val: &ScriptVal) {
-        match (target, val) {
-            (ScriptTarget::LayerVisible, ScriptVal::Bool(b)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.visible = *b;
-                }
-            }
-            (ScriptTarget::LayerAlpha, ScriptVal::Float(f)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.alpha = f.clamp(0.0, 1.0);
-                }
-            }
-            (ScriptTarget::LayerOrigin, ScriptVal::Vec3(v)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.origin = *v;
-                }
-            }
-            (ScriptTarget::LayerScale, ScriptVal::Vec3(v)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.scale = *v;
-                }
-            }
-            (ScriptTarget::LayerAngles, ScriptVal::Vec3(v)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.angles = *v;
-                }
-            }
-            (ScriptTarget::LayerColor, ScriptVal::Vec3(v)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.color = *v;
-                }
-            }
-            (ScriptTarget::LayerText, ScriptVal::String(s)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx) {
-                    l.text = Some(s.clone());
-                }
-                let text_val = s.clone();
-                self.context.with(|ctx| {
-                    if let Ok(arr) = ctx.globals().get::<_, Object>("__vitrail_layers")
-                        && let Ok(layer_obj) = arr.get::<_, Object>(layer_idx as u32)
-                    {
-                        let _ = layer_obj.set("text", text_val);
-                    }
-                });
-            }
-            (ScriptTarget::EffectVisible { effect_index }, ScriptVal::Bool(b)) => {
-                if let Some(l) = self.last_output.layers.get_mut(layer_idx)
-                    && let Some(ev) = l.effect_visible.get_mut(*effect_index)
-                {
-                    *ev = *b;
-                }
-            }
-            (
-                ScriptTarget::EffectConstant {
-                    effect_index,
-                    pass_index,
-                    uniform_name,
-                },
-                ScriptVal::Floats(fs),
-            ) => {
-                self.last_output.effect_constants.insert(
-                    (layer_idx, *effect_index, *pass_index, uniform_name.clone()),
-                    fs.clone(),
-                );
-            }
-            (ScriptTarget::ParticleOverride { field }, ScriptVal::Float(f)) => {
-                self.last_output
-                    .particle_overrides
-                    .insert((layer_idx, *field as u8), *f);
-            }
-            _ => {}
-        }
-    }
-
-    fn read_back_layers(&mut self) {
-        self.arm_deadline();
-        let snapshot: Option<Vec<LayerSnapshotRow>> = self.context.with(|ctx| {
-            let globals = ctx.globals();
-            let dump_fn: Function = globals.get("__vitrail_dump_layers").ok()?;
-            let json_str: String = dump_fn.call(()).ok()?;
-            let arr: JsonValue = serde_json::from_str(&json_str).ok()?;
-            let items = arr.as_array()?;
-            let mut rows = Vec::with_capacity(items.len());
-            for item in items {
-                let obj = item.as_object()?;
-                let read_v3 = |key: &str, def: [f32; 3]| -> [f32; 3] {
-                    obj.get(key)
-                        .and_then(JsonValue::as_array)
-                        .filter(|a| a.len() >= 3)
-                        .map(|a| {
-                            [
-                                a[0].as_f64().unwrap_or(def[0] as f64) as f32,
-                                a[1].as_f64().unwrap_or(def[1] as f64) as f32,
-                                a[2].as_f64().unwrap_or(def[2] as f64) as f32,
-                            ]
-                        })
-                        .unwrap_or(def)
-                };
-                let effects = obj
-                    .get("effects")
-                    .and_then(JsonValue::as_array)
-                    .map(|a| a.iter().map(|v| v.as_bool().unwrap_or(true)).collect())
-                    .unwrap_or_default();
-                rows.push(LayerSnapshotRow {
-                    visible: obj
-                        .get("visible")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(true),
-                    alpha: obj.get("alpha").and_then(JsonValue::as_f64).unwrap_or(1.0) as f32,
-                    origin: read_v3("origin", [0.0; 3]),
-                    scale: read_v3("scale", [1.0; 3]),
-                    angles: read_v3("angles", [0.0; 3]),
-                    color: read_v3("color", [1.0; 3]),
-                    text: obj
-                        .get("text")
-                        .and_then(JsonValue::as_str)
-                        .map(ToString::to_string),
-                    effects,
-                });
-            }
-            Some(rows)
-        });
-        let shake: Option<bool> = self.context.with(|ctx| {
-            let scene: Object = ctx.globals().get("thisScene").ok()?;
-            scene.get::<_, bool>("camerashake").ok()
-        });
-        self.disarm_deadline();
-
-        if let Some(rows) = snapshot {
-            for (idx, row) in rows.into_iter().enumerate() {
-                if idx >= self.layer_count {
-                    break;
-                }
-                if let Some(dst) = self.last_output.layers.get_mut(idx) {
-                    dst.visible = row.visible;
-                    dst.alpha = row.alpha;
-                    dst.origin = row.origin;
-                    dst.scale = row.scale;
-                    dst.angles = row.angles;
-                    dst.color = row.color;
-                    if row.text.is_some() {
-                        dst.text = row.text;
-                    }
-                    dst.effect_visible = row.effects;
-                }
-            }
-        }
-        self.last_output.camerashake = shake;
-    }
-
     fn refresh_audio_flag(&mut self) {
         self.arm_deadline();
         let flag = self.context.with(|ctx| {
@@ -901,15 +798,132 @@ impl SceneScriptEngine {
     }
 }
 
-struct LayerSnapshotRow {
-    visible: bool,
-    alpha: f32,
-    origin: [f32; 3],
-    scale: [f32; 3],
-    angles: [f32; 3],
-    color: [f32; 3],
-    text: Option<String>,
-    effects: Vec<bool>,
+fn run_value_hook_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+    call_fn: &Function<'js>,
+    binding: &CompiledBinding,
+) -> std::result::Result<Option<ScriptVal>, String> {
+    let js_arg = script_val_to_js(ctx, &binding.last_val).map_err(|e| e.to_string())?;
+    let ret: Value = call_fn
+        .call((binding.id as i32, binding.layer_index as i32, js_arg))
+        .map_err(|e| format_js_error(ctx, e))?;
+    if ret.is_undefined() || ret.is_null() {
+        return Ok(None);
+    }
+    let parsed = js_to_script_val(&ret, &binding.target);
+    if let Some(ref val) = parsed {
+        apply_val_to_js_layer(ctx, binding.layer_index, &binding.target, val);
+    }
+    Ok(parsed)
+}
+
+fn apply_hook_outcome(
+    ctx: &Ctx<'_>,
+    binding: &mut CompiledBinding,
+    last_output: &mut ScriptFrameOutput,
+    hook_name: &str,
+    outcome: std::result::Result<Option<ScriptVal>, String>,
+) {
+    match outcome {
+        Ok(Some(new_val)) => {
+            apply_output_value_in_ctx(
+                ctx,
+                last_output,
+                binding.layer_index,
+                &binding.target,
+                &new_val,
+            );
+            binding.last_val = new_val;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(
+                script_id = binding.id,
+                layer = binding.layer_index,
+                hook = hook_name,
+                error = %err,
+                "disabling failing SceneScript binding"
+            );
+            binding.disabled = true;
+        }
+    }
+}
+
+fn apply_output_value_in_ctx(
+    ctx: &Ctx<'_>,
+    last_output: &mut ScriptFrameOutput,
+    layer_idx: usize,
+    target: &ScriptTarget,
+    val: &ScriptVal,
+) {
+    match (target, val) {
+        (ScriptTarget::LayerVisible, ScriptVal::Bool(b)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.visible = *b;
+            }
+        }
+        (ScriptTarget::LayerAlpha, ScriptVal::Float(f)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.alpha = f.clamp(0.0, 1.0);
+            }
+        }
+        (ScriptTarget::LayerOrigin, ScriptVal::Vec3(v)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.origin = *v;
+            }
+        }
+        (ScriptTarget::LayerScale, ScriptVal::Vec3(v)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.scale = *v;
+            }
+        }
+        (ScriptTarget::LayerAngles, ScriptVal::Vec3(v)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.angles = *v;
+            }
+        }
+        (ScriptTarget::LayerColor, ScriptVal::Vec3(v)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.color = *v;
+            }
+        }
+        (ScriptTarget::LayerText, ScriptVal::String(s)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx) {
+                l.text = Some(s.clone());
+            }
+            if let Ok(arr) = ctx.globals().get::<_, Object>("__vitrail_layers")
+                && let Ok(layer_obj) = arr.get::<_, Object>(layer_idx as u32)
+            {
+                let _ = layer_obj.set("text", s.as_str());
+            }
+        }
+        (ScriptTarget::EffectVisible { effect_index }, ScriptVal::Bool(b)) => {
+            if let Some(l) = last_output.layers.get_mut(layer_idx)
+                && let Some(ev) = l.effect_visible.get_mut(*effect_index)
+            {
+                *ev = *b;
+            }
+        }
+        (
+            ScriptTarget::EffectConstant {
+                effect_index,
+                pass_index,
+                uniform_name,
+            },
+            ScriptVal::Floats(fs),
+        ) => {
+            last_output.effect_constants.insert(
+                (layer_idx, *effect_index, *pass_index, uniform_name.clone()),
+                fs.clone(),
+            );
+        }
+        (ScriptTarget::ParticleOverride { field }, ScriptVal::Float(f)) => {
+            last_output
+                .particle_overrides
+                .insert((layer_idx, *field as u8), *f);
+        }
+        _ => {}
+    }
 }
 
 fn script_val_to_js<'js>(ctx: &Ctx<'js>, val: &ScriptVal) -> rquickjs::Result<Value<'js>> {
@@ -1730,9 +1744,22 @@ globalThis.thisScene = {
 globalThis.thisLayer = null;
 globalThis.thisObject = null;
 
+globalThis.__vitrail_base_layer_count = 0;
+globalThis.__vitrail_flat_dump = new Float32Array(1);
+globalThis.__vitrail_last_texts = [];
+
 globalThis.__vitrail_setup_layers = function(jsonStr) {
     const arr = JSON.parse(jsonStr);
     globalThis.__vitrail_layers = arr.map(makeLayerProxy);
+    globalThis.__vitrail_base_layer_count = globalThis.__vitrail_layers.length;
+    let totalEffects = 0;
+    for (let i = 0; i < globalThis.__vitrail_base_layer_count; i++) {
+        totalEffects += globalThis.__vitrail_layers[i]._effects.length;
+    }
+    globalThis.__vitrail_flat_dump = new Float32Array(
+        globalThis.__vitrail_base_layer_count * 14 + totalEffects + 1
+    );
+    globalThis.__vitrail_last_texts = new Array(globalThis.__vitrail_base_layer_count).fill('');
 };
 
 globalThis.__vitrail_set_user_props = function(jsonStr) {
@@ -1763,13 +1790,14 @@ globalThis.__vitrail_update_frame = function(runtime, dt, cwX, cwY, csX, csY) {
     input.cursorScreenPosition.y = csY;
 };
 
-globalThis.__vitrail_push_audio = function(l16, r16, l32, r32, l64, r64) {
+globalThis.__vitrail_push_audio_flat = function(flat) {
     for (const buf of globalThis.__vitrail_audio_buffers) {
-        const srcL = buf.resolution === 64 ? l64 : (buf.resolution === 32 ? l32 : l16);
-        const srcR = buf.resolution === 64 ? r64 : (buf.resolution === 32 ? r32 : r16);
-        for (let i = 0; i < buf.resolution; i++) {
-            const lv = srcL[i] || 0;
-            const rv = srcR[i] || 0;
+        const res = buf.resolution;
+        const offL = res === 64 ? 96 : (res === 32 ? 32 : 0);
+        const offR = res === 64 ? 160 : (res === 32 ? 64 : 16);
+        for (let i = 0; i < res; i++) {
+            const lv = flat[offL + i] || 0;
+            const rv = flat[offR + i] || 0;
             buf.left[i] = lv;
             buf.right[i] = rv;
             buf.average[i] = 0.5 * (lv + rv);
@@ -1857,22 +1885,49 @@ globalThis.__vitrail_apply_effect_visible = function(layerIdx, effectIdx, vis) {
     layer._effects[effectIdx].visible = !!vis;
 };
 
-globalThis.__vitrail_dump_layers = function() {
-    const finiteOr = (v, fb) => {
-        const n = Number(v);
-        return Number.isFinite(n) ? n : fb;
-    };
-    const out = globalThis.__vitrail_layers.map((l) => ({
-        visible: typeof l.visible === 'number' ? l.visible > 0 : !!l.visible,
-        alpha: finiteOr(l.alpha, 1.0),
-        origin: [finiteOr(l.origin.x, 0), finiteOr(l.origin.y, 0), finiteOr(l.origin.z, 0)],
-        scale: [finiteOr(l.scale.x, 1), finiteOr(l.scale.y, 1), finiteOr(l.scale.z, 1)],
-        angles: [finiteOr(l.angles.x, 0), finiteOr(l.angles.y, 0), finiteOr(l.angles.z, 0)],
-        color: [finiteOr(l.color.x, 1), finiteOr(l.color.y, 1), finiteOr(l.color.z, 1)],
-        text: typeof l.text === 'string' ? l.text : null,
-        effects: l._effects.map((e) => (typeof e.visible === 'number' ? e.visible > 0 : !!e.visible)),
-    }));
-    return JSON.stringify(out);
+globalThis.__vitrail_fill_flat_dump = function() {
+    const layers = globalThis.__vitrail_layers;
+    const count = globalThis.__vitrail_base_layer_count;
+    const out = globalThis.__vitrail_flat_dump;
+    const lastTexts = globalThis.__vitrail_last_texts;
+    let textDirty = false;
+    let o = 0;
+    for (let i = 0; i < count; i++) {
+        const l = layers[i];
+        const vis = typeof l.visible === 'number' ? l.visible > 0 : !!l.visible;
+        out[o++] = vis ? 1.0 : 0.0;
+        const a = Number(l.alpha);
+        out[o++] = Number.isFinite(a) ? a : 1.0;
+        const ox = Number(l.origin.x), oy = Number(l.origin.y), oz = Number(l.origin.z);
+        out[o++] = Number.isFinite(ox) ? ox : 0.0;
+        out[o++] = Number.isFinite(oy) ? oy : 0.0;
+        out[o++] = Number.isFinite(oz) ? oz : 0.0;
+        const sx = Number(l.scale.x), sy = Number(l.scale.y), sz = Number(l.scale.z);
+        out[o++] = Number.isFinite(sx) ? sx : 1.0;
+        out[o++] = Number.isFinite(sy) ? sy : 1.0;
+        out[o++] = Number.isFinite(sz) ? sz : 1.0;
+        const ax = Number(l.angles.x), ay = Number(l.angles.y), az = Number(l.angles.z);
+        out[o++] = Number.isFinite(ax) ? ax : 0.0;
+        out[o++] = Number.isFinite(ay) ? ay : 0.0;
+        out[o++] = Number.isFinite(az) ? az : 0.0;
+        const cx = Number(l.color.x), cy = Number(l.color.y), cz = Number(l.color.z);
+        out[o++] = Number.isFinite(cx) ? cx : 1.0;
+        out[o++] = Number.isFinite(cy) ? cy : 1.0;
+        out[o++] = Number.isFinite(cz) ? cz : 1.0;
+        if (typeof l.text === 'string' && l.text !== lastTexts[i]) {
+            lastTexts[i] = l.text;
+            textDirty = true;
+        }
+    }
+    for (let i = 0; i < count; i++) {
+        const effs = layers[i]._effects;
+        for (let e = 0; e < effs.length; e++) {
+            const ev = effs[e].visible;
+            out[o++] = (typeof ev === 'number' ? ev > 0 : !!ev) ? 1.0 : 0.0;
+        }
+    }
+    out[o] = globalThis.thisScene.camerashake ? 1.0 : 0.0;
+    return textDirty;
 };
 "#;
 

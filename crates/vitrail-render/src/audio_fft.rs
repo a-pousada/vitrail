@@ -19,7 +19,7 @@ const CHUNK_FRAMES: usize = 512;
 /// which would capture the user's default microphone instead of desktop audio output.
 pub const MONITOR_DEVICE_NAME: &str = "@DEFAULT_MONITOR@";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct AudioSpectrumFrame {
     pub left16: [f32; 16],
     pub right16: [f32; 16],
@@ -251,7 +251,7 @@ impl DemandAudioMonitor {
         if self.worker.is_none() {
             return AudioSpectrumFrame::default();
         }
-        self.latest.lock().clone()
+        *self.latest.lock()
     }
 
     fn start(&mut self) {
@@ -284,6 +284,86 @@ impl DemandAudioMonitor {
 impl Drop for DemandAudioMonitor {
     fn drop(&mut self) {
         self.stop_now();
+    }
+}
+
+struct SharedAudioInner {
+    active_leases: usize,
+    monitor: DemandAudioMonitor,
+}
+
+/// Process-wide deduplicated PipeWire/PulseAudio desktop monitor shared across all
+/// active monitors and scenes so multi-monitor setups only run ONE FFT capture thread.
+#[derive(Clone)]
+pub struct SharedAudioMonitor {
+    inner: Arc<Mutex<SharedAudioInner>>,
+}
+
+impl Default for SharedAudioMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedAudioMonitor {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SharedAudioInner {
+                active_leases: 0,
+                monitor: DemandAudioMonitor::new(),
+            })),
+        }
+    }
+
+    pub fn lease(&self) -> AudioMonitorLease {
+        AudioMonitorLease {
+            shared: self.clone(),
+            active: false,
+        }
+    }
+
+    pub fn snapshot(&self) -> AudioSpectrumFrame {
+        self.inner.lock().monitor.snapshot()
+    }
+}
+
+/// RAII lease into `SharedAudioMonitor`. Releases its active reference on drop.
+pub struct AudioMonitorLease {
+    shared: SharedAudioMonitor,
+    active: bool,
+}
+
+impl AudioMonitorLease {
+    pub fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        let mut guard = self.shared.inner.lock();
+        if active {
+            guard.active_leases += 1;
+            if guard.active_leases == 1 {
+                guard.monitor.set_active(true);
+            }
+        } else {
+            guard.active_leases = guard.active_leases.saturating_sub(1);
+            if guard.active_leases == 0 {
+                guard.monitor.set_active(false);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> AudioSpectrumFrame {
+        if !self.active {
+            return AudioSpectrumFrame::default();
+        }
+        self.shared.snapshot()
+    }
+}
+
+impl Drop for AudioMonitorLease {
+    fn drop(&mut self) {
+        self.set_active(false);
     }
 }
 
@@ -344,7 +424,7 @@ fn capture_loop(latest: Arc<Mutex<AudioSpectrumFrame>>, stop: Arc<AtomicBool>) {
             *dst = f32::from_ne_bytes(chunk);
         }
         let frame = analyzer.process_interleaved_stereo(&samples);
-        *latest.lock() = frame.clone();
+        *latest.lock() = *frame;
     }
 
     debug!("closed demand-driven desktop audio monitor");
@@ -367,7 +447,7 @@ mod tests {
         // Feed multiple blocks so smoothing rises cleanly
         let mut frame = AudioSpectrumFrame::default();
         for _ in 0..8 {
-            frame = analyzer.process_interleaved_stereo(&samples).clone();
+            frame = *analyzer.process_interleaved_stereo(&samples);
         }
 
         let left_peak = frame

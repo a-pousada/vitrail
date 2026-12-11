@@ -1,3 +1,4 @@
+use crate::audio_fft::SharedAudioMonitor;
 use crate::scene_audio::{SharedSceneAudioPool, StereoF32Resampler};
 use crate::{GpuContext, VideoPresentationPath, WallpaperInstance};
 use anyhow::{Context, Result};
@@ -97,6 +98,24 @@ struct VideoStreamKey {
     canonical_path: PathBuf,
 }
 
+static NEXT_VIDEO_PLANE_GEN: AtomicU64 = AtomicU64::new(1);
+
+struct SharedGpuVideoPlanes {
+    generation: u64,
+    width: u32,
+    height: u32,
+    is_nv12: bool,
+    uploaded_seq: u64,
+    tex_y: wgpu::Texture,
+    tex_uv: wgpu::Texture,
+    tex_u: wgpu::Texture,
+    tex_v: wgpu::Texture,
+    view_y: wgpu::TextureView,
+    view_uv: wgpu::TextureView,
+    view_u: wgpu::TextureView,
+    view_v: wgpu::TextureView,
+}
+
 struct WorkerSharedState {
     latest_frame: Mutex<Option<Arc<DecodedYuvFrame>>>,
     frame_seq: AtomicU64,
@@ -107,6 +126,7 @@ struct WorkerSharedState {
     stop: AtomicBool,
     active_consumers: AtomicU32,
     paused_consumers: AtomicU32,
+    gpu_planes: Mutex<Option<SharedGpuVideoPlanes>>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +167,7 @@ impl SharedVideoStream {
             stop: AtomicBool::new(false),
             active_consumers: AtomicU32::new(0),
             paused_consumers: AtomicU32::new(0),
+            gpu_planes: Mutex::new(None),
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -210,6 +231,8 @@ impl Drop for SharedVideoStream {
 pub struct SharedVideoPool {
     streams: Arc<Mutex<HashMap<VideoStreamKey, Weak<SharedVideoStream>>>>,
     scene_audio: SharedSceneAudioPool,
+    audio_monitor: SharedAudioMonitor,
+    scene_assets: Arc<Mutex<HashMap<PathBuf, Weak<crate::scene::PreparedSceneAssets>>>>,
 }
 
 impl SharedVideoPool {
@@ -219,6 +242,35 @@ impl SharedVideoPool {
 
     pub fn scene_audio(&self) -> &SharedSceneAudioPool {
         &self.scene_audio
+    }
+
+    pub fn audio_monitor(&self) -> &SharedAudioMonitor {
+        &self.audio_monitor
+    }
+
+    pub(crate) fn get_cached_scene_assets(
+        &self,
+        canonical_path: &Path,
+    ) -> Option<Arc<crate::scene::PreparedSceneAssets>> {
+        self.scene_assets
+            .lock()
+            .get(canonical_path)
+            .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn cache_scene_assets(
+        &self,
+        canonical_path: PathBuf,
+        assets: &Arc<crate::scene::PreparedSceneAssets>,
+    ) {
+        let mut map = self.scene_assets.lock();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(canonical_path, Arc::downgrade(assets));
+    }
+
+    pub fn prune_dead_caches(&self) {
+        self.streams.lock().retain(|_, w| w.strong_count() > 0);
+        self.scene_assets.lock().retain(|_, w| w.strong_count() > 0);
     }
 
     pub fn acquire(
@@ -473,8 +525,15 @@ fn detect_color_matrix(frame: &ffmpeg::frame::Video, height: u32) -> YuvColorMat
     }
 }
 
-fn copy_plane_tight(src: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Vec<u8> {
-    let mut out = vec![0u8; row_bytes * rows];
+fn copy_plane_tight_into(
+    src: &[u8],
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    out: &mut Vec<u8>,
+) {
+    let needed = row_bytes * rows;
+    out.resize(needed, 0);
     for r in 0..rows {
         let src_start = r * stride;
         let dst_start = r * row_bytes;
@@ -483,7 +542,6 @@ fn copy_plane_tight(src: &[u8], stride: usize, row_bytes: usize, rows: usize) ->
                 .copy_from_slice(&src[src_start..src_start + row_bytes]);
         }
     }
-    out
 }
 
 /// Fast 10-bit P010LE -> 8-bit NV12 packing (takes high 8 bits of each 16-bit LE sample)
@@ -494,7 +552,20 @@ pub fn pack_p010le_plane_to_8bit(
     samples_per_row: usize,
     rows: usize,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; samples_per_row * rows];
+    let mut out = Vec::new();
+    pack_p010le_plane_to_8bit_into(src, stride, samples_per_row, rows, &mut out);
+    out
+}
+
+fn pack_p010le_plane_to_8bit_into(
+    src: &[u8],
+    stride: usize,
+    samples_per_row: usize,
+    rows: usize,
+    out: &mut Vec<u8>,
+) {
+    let needed = samples_per_row * rows;
+    out.resize(needed, 0);
     for r in 0..rows {
         let src_row = r * stride;
         let dst_row = r * samples_per_row;
@@ -505,14 +576,14 @@ pub fn pack_p010le_plane_to_8bit(
             }
         }
     }
-    out
 }
 
-fn extract_yuv_frame(
+fn extract_yuv_frame_into(
     sw_frame: &ffmpeg::frame::Video,
     seq: u64,
     scaler_cache: &mut Option<(Pixel, u32, u32, scaling::Context)>,
-) -> Result<DecodedYuvFrame> {
+    dst: &mut DecodedYuvFrame,
+) -> Result<()> {
     let width = sw_frame.width().max(1);
     let height = sw_frame.height().max(1);
     let (cw, ch) = chroma_dims(width, height);
@@ -521,59 +592,77 @@ fn extract_yuv_frame(
     let full_range = sw_frame.color_range() == ColorRange::JPEG
         || matches!(fmt, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
 
-    let planes = match fmt {
-        Pixel::NV12 => {
-            let y = copy_plane_tight(
+    let want_i420 = matches!(fmt, Pixel::YUV420P | Pixel::YUVJ420P);
+    if want_i420 && !matches!(dst.planes, YuvPlanes::I420 { .. }) {
+        dst.planes = YuvPlanes::I420 {
+            y: Vec::new(),
+            u: Vec::new(),
+            v: Vec::new(),
+        };
+    } else if !want_i420 && !matches!(dst.planes, YuvPlanes::Nv12 { .. }) {
+        dst.planes = YuvPlanes::Nv12 {
+            y: Vec::new(),
+            uv: Vec::new(),
+        };
+    }
+
+    match (fmt, &mut dst.planes) {
+        (Pixel::NV12, YuvPlanes::Nv12 { y, uv }) => {
+            copy_plane_tight_into(
                 sw_frame.data(0),
                 sw_frame.stride(0),
                 width as usize,
                 height as usize,
+                y,
             );
-            let uv = copy_plane_tight(
+            copy_plane_tight_into(
                 sw_frame.data(1),
                 sw_frame.stride(1),
                 (cw as usize) * 2,
                 ch as usize,
+                uv,
             );
-            YuvPlanes::Nv12 { y, uv }
         }
-        Pixel::YUV420P | Pixel::YUVJ420P => {
-            let y = copy_plane_tight(
+        (Pixel::YUV420P | Pixel::YUVJ420P, YuvPlanes::I420 { y, u, v }) => {
+            copy_plane_tight_into(
                 sw_frame.data(0),
                 sw_frame.stride(0),
                 width as usize,
                 height as usize,
+                y,
             );
-            let u = copy_plane_tight(
+            copy_plane_tight_into(
                 sw_frame.data(1),
                 sw_frame.stride(1),
                 cw as usize,
                 ch as usize,
+                u,
             );
-            let v = copy_plane_tight(
+            copy_plane_tight_into(
                 sw_frame.data(2),
                 sw_frame.stride(2),
                 cw as usize,
                 ch as usize,
+                v,
             );
-            YuvPlanes::I420 { y, u, v }
         }
-        Pixel::P010LE => {
-            let y = pack_p010le_plane_to_8bit(
+        (Pixel::P010LE, YuvPlanes::Nv12 { y, uv }) => {
+            pack_p010le_plane_to_8bit_into(
                 sw_frame.data(0),
                 sw_frame.stride(0),
                 width as usize,
                 height as usize,
+                y,
             );
-            let uv = pack_p010le_plane_to_8bit(
+            pack_p010le_plane_to_8bit_into(
                 sw_frame.data(1),
                 sw_frame.stride(1),
                 (cw as usize) * 2,
                 ch as usize,
+                uv,
             );
-            YuvPlanes::Nv12 { y, uv }
         }
-        other => {
+        (other, YuvPlanes::Nv12 { y, uv }) => {
             let need_new = match scaler_cache {
                 Some((f, w, h, _)) => *f != other || *w != width || *h != height,
                 None => true,
@@ -594,25 +683,30 @@ fn extract_yuv_frame(
             let (_, _, _, scaler) = scaler_cache.as_mut().expect("scaler initialized");
             let mut conv = ffmpeg::frame::Video::empty();
             scaler.run(sw_frame, &mut conv)?;
-            let y = copy_plane_tight(
+            copy_plane_tight_into(
                 conv.data(0),
                 conv.stride(0),
                 width as usize,
                 height as usize,
+                y,
             );
-            let uv = copy_plane_tight(conv.data(1), conv.stride(1), (cw as usize) * 2, ch as usize);
-            YuvPlanes::Nv12 { y, uv }
+            copy_plane_tight_into(
+                conv.data(1),
+                conv.stride(1),
+                (cw as usize) * 2,
+                ch as usize,
+                uv,
+            );
         }
-    };
+        _ => unreachable!("plane variant matched above"),
+    }
 
-    Ok(DecodedYuvFrame {
-        seq,
-        width,
-        height,
-        planes,
-        color_matrix,
-        full_range,
-    })
+    dst.seq = seq;
+    dst.width = width;
+    dst.height = height;
+    dst.color_matrix = color_matrix;
+    dst.full_range = full_range;
+    Ok(())
 }
 
 fn run_video_worker(path: &Path, shared: &Arc<WorkerSharedState>) {
@@ -708,6 +802,7 @@ fn run_video_session(
     let mut sw_transfer_frame = ffmpeg::frame::Video::empty();
     let mut audio_frame = ffmpeg::frame::Audio::empty();
     let mut scaler_cache: Option<(Pixel, u32, u32, scaling::Context)> = None;
+    let mut frame_pool: Vec<Arc<DecodedYuvFrame>> = Vec::with_capacity(3);
 
     let mut decoded_any_frame = false;
     let mut packets_since_seek = 0usize;
@@ -755,6 +850,7 @@ fn run_video_session(
                 &mut raw_frame,
                 &mut sw_transfer_frame,
                 &mut scaler_cache,
+                &mut frame_pool,
                 shared,
                 video_tb,
                 avg_fps,
@@ -813,6 +909,7 @@ fn run_video_session(
                 &mut raw_frame,
                 &mut sw_transfer_frame,
                 &mut scaler_cache,
+                &mut frame_pool,
                 shared,
                 video_tb,
                 avg_fps,
@@ -868,6 +965,7 @@ fn drain_video_frames(
     raw_frame: &mut ffmpeg::frame::Video,
     sw_transfer_frame: &mut ffmpeg::frame::Video,
     scaler_cache: &mut Option<(Pixel, u32, u32, scaling::Context)>,
+    frame_pool: &mut Vec<Arc<DecodedYuvFrame>>,
     shared: &Arc<WorkerSharedState>,
     video_tb: f64,
     avg_fps: f64,
@@ -940,10 +1038,41 @@ fn drain_video_frames(
                 }
 
                 *seq = seq.wrapping_add(1);
-                match extract_yuv_frame(frame_for_extract, *seq, scaler_cache) {
-                    Ok(decoded) => {
+                // Reuse a free pooled YUV frame buffer in-place (`strong_count == 1`) so
+                // 4K video playback performs 0 heap allocations per frame instead of ~620 MB/s.
+                let reusable_idx = frame_pool.iter().position(|f| Arc::strong_count(f) == 1);
+                let publish_res = if let Some(slot_idx) = reusable_idx {
+                    let slot = &mut frame_pool[slot_idx];
+                    let frame_mut = Arc::get_mut(slot).expect("unique pooled frame");
+                    extract_yuv_frame_into(frame_for_extract, *seq, scaler_cache, frame_mut)
+                        .map(|()| Arc::clone(slot))
+                } else {
+                    let mut fresh = DecodedYuvFrame {
+                        seq: *seq,
+                        width: 1,
+                        height: 1,
+                        planes: YuvPlanes::Nv12 {
+                            y: Vec::new(),
+                            uv: Vec::new(),
+                        },
+                        color_matrix: YuvColorMatrix::Bt709,
+                        full_range: false,
+                    };
+                    extract_yuv_frame_into(frame_for_extract, *seq, scaler_cache, &mut fresh).map(
+                        |()| {
+                            let arc = Arc::new(fresh);
+                            if frame_pool.len() < 3 {
+                                frame_pool.push(Arc::clone(&arc));
+                            }
+                            arc
+                        },
+                    )
+                };
+
+                match publish_res {
+                    Ok(published) => {
                         *decoded_any_frame = true;
-                        *shared.latest_frame.lock() = Some(Arc::new(decoded));
+                        *shared.latest_frame.lock() = Some(published);
                         shared.frame_seq.store(*seq, Ordering::Release);
                     }
                     Err(err) => {
@@ -982,17 +1111,6 @@ struct VideoPipelineCache {
     sampler: wgpu::Sampler,
 }
 
-struct VideoTextureSet {
-    width: u32,
-    height: u32,
-    is_nv12: bool,
-    tex_y: wgpu::Texture,
-    tex_uv: wgpu::Texture,
-    tex_u: wgpu::Texture,
-    tex_v: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
-}
-
 #[derive(Debug)]
 pub struct DmaBufPlane {
     pub fd: std::os::fd::OwnedFd,
@@ -1015,7 +1133,6 @@ pub struct DmaBufFrameExport {
 pub fn can_use_direct_dmabuf(hw_backend: Option<&str>, compositor_nv12: bool) -> bool {
     compositor_nv12 && hw_backend.is_some_and(|b| b.eq_ignore_ascii_case("vaapi"))
 }
-
 pub struct VideoWallpaper {
     pool: SharedVideoPool,
     path: PathBuf,
@@ -1028,11 +1145,12 @@ pub struct VideoWallpaper {
     paused: bool,
     compositor_dmabuf_nv12: bool,
     stream: Arc<SharedVideoStream>,
-    uploaded_seq: u64,
+    rendered_seq: u64,
+    bound_planes_gen: u64,
     dirty_params: bool,
     last_surface_size: [u32; 2],
     pipeline: Option<VideoPipelineCache>,
-    textures: Option<VideoTextureSet>,
+    bind_group: Option<wgpu::BindGroup>,
 }
 
 impl VideoWallpaper {
@@ -1069,11 +1187,12 @@ impl VideoWallpaper {
             paused: false,
             compositor_dmabuf_nv12: false,
             stream,
-            uploaded_seq: 0,
+            rendered_seq: 0,
+            bound_planes_gen: 0,
             dirty_params: true,
             last_surface_size: [0, 0],
             pipeline: None,
-            textures: None,
+            bind_group: None,
         })
     }
 
@@ -1098,7 +1217,8 @@ impl VideoWallpaper {
         if !needs_build {
             return;
         }
-        self.textures = None;
+        self.bind_group = None;
+        self.bound_planes_gen = 0;
 
         let shader = gpu
             .device
@@ -1207,102 +1327,202 @@ impl VideoWallpaper {
         });
     }
 
-    fn ensure_textures(&mut self, gpu: &GpuContext, frame: &DecodedYuvFrame) {
+    /// Ensures the shared GPU YUV plane textures exist on `self.stream`, uploads the
+    /// decoded frame AT MOST ONCE per `frame.seq` across all monitors, and keeps this
+    /// output's `BindGroup` synchronized with the shared plane views.
+    fn ensure_and_upload_shared_planes(&mut self, gpu: &GpuContext, frame: &DecodedYuvFrame) {
         let is_nv12 = matches!(frame.planes, YuvPlanes::Nv12 { .. });
-        let needs_new = match &self.textures {
-            Some(t) => t.width != frame.width || t.height != frame.height || t.is_nv12 != is_nv12,
+        let (cw, ch) = frame.chroma_dimensions();
+        let pipe = self.pipeline.as_ref().expect("pipeline ready");
+
+        let mut planes_guard = self.stream.shared.gpu_planes.lock();
+        let needs_new = match planes_guard.as_ref() {
+            Some(p) => p.width != frame.width || p.height != frame.height || p.is_nv12 != is_nv12,
             None => true,
         };
-        if !needs_new {
-            return;
+        if needs_new {
+            let make_tex = |label, w, h, format| {
+                gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+
+            let tex_y = make_tex(
+                "vitrail-y",
+                frame.width,
+                frame.height,
+                wgpu::TextureFormat::R8Unorm,
+            );
+            let (tex_uv, tex_u, tex_v) = if is_nv12 {
+                (
+                    make_tex("vitrail-uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
+                    make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                    make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
+                )
+            } else {
+                (
+                    make_tex("vitrail-uv-dummy", 1, 1, wgpu::TextureFormat::Rg8Unorm),
+                    make_tex("vitrail-u", cw, ch, wgpu::TextureFormat::R8Unorm),
+                    make_tex("vitrail-v", cw, ch, wgpu::TextureFormat::R8Unorm),
+                )
+            };
+
+            let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+            let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
+            let view_u = tex_u.create_view(&wgpu::TextureViewDescriptor::default());
+            let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+            let generation = NEXT_VIDEO_PLANE_GEN.fetch_add(1, Ordering::Relaxed);
+
+            *planes_guard = Some(SharedGpuVideoPlanes {
+                generation,
+                width: frame.width,
+                height: frame.height,
+                is_nv12,
+                uploaded_seq: 0,
+                tex_y,
+                tex_uv,
+                tex_u,
+                tex_v,
+                view_y,
+                view_uv,
+                view_u,
+                view_v,
+            });
         }
 
-        let pipe = self.pipeline.as_ref().expect("pipeline ready");
-        let (cw, ch) = frame.chroma_dimensions();
+        let planes = planes_guard.as_mut().expect("shared video planes ready");
+        if planes.uploaded_seq != frame.seq {
+            match &frame.planes {
+                YuvPlanes::Nv12 { y, uv } => {
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &planes.tex_y,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        y,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.width),
+                            rows_per_image: Some(frame.height),
+                        },
+                        wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &planes.tex_uv,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        uv,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(cw * 2),
+                            rows_per_image: Some(ch),
+                        },
+                        wgpu::Extent3d {
+                            width: cw,
+                            height: ch,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                YuvPlanes::I420 { y, u, v } => {
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &planes.tex_y,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        y,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.width),
+                            rows_per_image: Some(frame.height),
+                        },
+                        wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    for (tex, data) in [(&planes.tex_u, u), (&planes.tex_v, v)] {
+                        gpu.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            data,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(cw),
+                                rows_per_image: Some(ch),
+                            },
+                            wgpu::Extent3d {
+                                width: cw,
+                                height: ch,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+            }
+            planes.uploaded_seq = frame.seq;
+        }
 
-        let make_tex = |label, w, h, format| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
-
-        let tex_y = make_tex(
-            "vitrail-y",
-            frame.width,
-            frame.height,
-            wgpu::TextureFormat::R8Unorm,
-        );
-        let (tex_uv, tex_u, tex_v) = if is_nv12 {
-            (
-                make_tex("vitrail-uv", cw, ch, wgpu::TextureFormat::Rg8Unorm),
-                make_tex("vitrail-u-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
-                make_tex("vitrail-v-dummy", 1, 1, wgpu::TextureFormat::R8Unorm),
-            )
-        } else {
-            (
-                make_tex("vitrail-uv-dummy", 1, 1, wgpu::TextureFormat::Rg8Unorm),
-                make_tex("vitrail-u", cw, ch, wgpu::TextureFormat::R8Unorm),
-                make_tex("vitrail-v", cw, ch, wgpu::TextureFormat::R8Unorm),
-            )
-        };
-
-        let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_u = tex_u.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vitrail-video-bg"),
-            layout: &pipe.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pipe.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view_y),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&view_uv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&view_u),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&view_v),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&pipe.sampler),
-                },
-            ],
-        });
-
-        self.textures = Some(VideoTextureSet {
-            width: frame.width,
-            height: frame.height,
-            is_nv12,
-            tex_y,
-            tex_uv,
-            tex_u,
-            tex_v,
-            bind_group,
-        });
+        if self.bind_group.is_none() || self.bound_planes_gen != planes.generation {
+            self.bind_group = Some(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vitrail-video-bg"),
+                layout: &pipe.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: pipe.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&planes.view_y),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&planes.view_uv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&planes.view_u),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&planes.view_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&pipe.sampler),
+                    },
+                ],
+            }));
+            self.bound_planes_gen = planes.generation;
+        }
     }
 }
 
@@ -1367,8 +1587,9 @@ impl WallpaperInstance for VideoWallpaper {
                     .fetch_add(1, Ordering::AcqRel);
             }
             self.stream.shared.control_cvar.notify_all();
-            self.uploaded_seq = 0;
-            self.textures = None;
+            self.rendered_seq = 0;
+            self.bound_planes_gen = 0;
+            self.bind_group = None;
         } else {
             self.stream.update_controls(*speed, *muted, *volume);
         }
@@ -1407,7 +1628,7 @@ impl WallpaperInstance for VideoWallpaper {
     }
 
     fn poll_frame_ready(&mut self, _dt: Duration) -> bool {
-        self.dirty_params || self.stream.frame_seq() != self.uploaded_seq
+        self.dirty_params || self.stream.frame_seq() != self.rendered_seq
     }
 
     fn next_wakeup_delay(&self) -> Option<Duration> {
@@ -1476,100 +1697,12 @@ impl WallpaperInstance for VideoWallpaper {
         };
 
         self.ensure_pipeline(gpu, format);
-        self.ensure_textures(gpu, &frame);
-
-        let tex_set = self.textures.as_ref().expect("textures ready");
-        let pipe = self.pipeline.as_ref().expect("pipeline ready");
-
-        if frame.seq != self.uploaded_seq {
-            let (cw, ch) = frame.chroma_dimensions();
-            match &frame.planes {
-                YuvPlanes::Nv12 { y, uv } => {
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex_set.tex_y,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        y,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(frame.width),
-                            rows_per_image: Some(frame.height),
-                        },
-                        wgpu::Extent3d {
-                            width: frame.width,
-                            height: frame.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex_set.tex_uv,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        uv,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(cw * 2),
-                            rows_per_image: Some(ch),
-                        },
-                        wgpu::Extent3d {
-                            width: cw,
-                            height: ch,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-                YuvPlanes::I420 { y, u, v } => {
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex_set.tex_y,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        y,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(frame.width),
-                            rows_per_image: Some(frame.height),
-                        },
-                        wgpu::Extent3d {
-                            width: frame.width,
-                            height: frame.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    for (tex, data) in [(&tex_set.tex_u, u), (&tex_set.tex_v, v)] {
-                        gpu.queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            data,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(cw),
-                                rows_per_image: Some(ch),
-                            },
-                            wgpu::Extent3d {
-                                width: cw,
-                                height: ch,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                    }
-                }
-            }
-            self.uploaded_seq = frame.seq;
-        }
+        self.ensure_and_upload_shared_planes(gpu, &frame);
+        self.rendered_seq = frame.seq;
         self.dirty_params = false;
+
+        let pipe = self.pipeline.as_ref().expect("pipeline ready");
+        let bind_group = self.bind_group.as_ref().expect("video bind group ready");
 
         let uniforms = VideoUniforms {
             surface_size: [
@@ -1616,7 +1749,7 @@ impl WallpaperInstance for VideoWallpaper {
                 multiview_mask: None,
             });
             pass.set_pipeline(&pipe.pipeline);
-            pass.set_bind_group(0, &tex_set.bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit(std::iter::once(encoder.finish()));
@@ -1624,10 +1757,12 @@ impl WallpaperInstance for VideoWallpaper {
     }
 
     fn release_gpu_resources(&mut self) {
-        self.textures = None;
+        self.bind_group = None;
         self.pipeline = None;
-        self.uploaded_seq = 0;
+        self.bound_planes_gen = 0;
+        self.rendered_seq = 0;
         self.dirty_params = true;
+        let _ = self.stream.shared.gpu_planes.lock().take();
     }
 }
 

@@ -10,8 +10,10 @@ pub mod surface;
 pub mod text;
 pub mod video;
 
-pub use audio_fft::{AudioSpectrumFrame, DemandAudioMonitor};
-pub use gpu::GpuContext;
+pub use audio_fft::{
+    AudioMonitorLease, AudioSpectrumFrame, DemandAudioMonitor, SharedAudioMonitor,
+};
+pub use gpu::{GpuContext, configure_vulkan_loader_env, trim_allocator_memory};
 pub use procedural::ProceduralWallpaper;
 pub use scene::SceneWallpaper;
 pub use scene_audio::SharedSceneAudioPool;
@@ -20,7 +22,7 @@ pub use video::{SharedVideoPool, VideoWallpaper};
 
 use anyhow::Result;
 use std::time::Duration;
-use vitrail_proto::WallpaperSpec;
+use vitrail_proto::{QualityConfig, WallpaperSpec};
 
 /// Video presentation path:
 /// - `WgpuBaseline`: guaranteed cross-GPU path rendering planar NV12/I420 via minimal `wgpu` YUV shader.
@@ -59,6 +61,8 @@ pub trait WallpaperInstance: Send {
     fn update_media_state(&mut self, _media: &MediaPlaybackSnapshot) {}
 
     fn set_compositor_dmabuf_nv12(&mut self, _supported: bool) {}
+
+    fn apply_quality(&mut self, _quality: &QualityConfig) {}
 
     fn set_paused(&mut self, _paused: bool) {}
 
