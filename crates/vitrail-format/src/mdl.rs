@@ -35,7 +35,20 @@ pub struct MdlBone {
     pub parent_idx: i32,
     pub bind_local: [f32; 16],
     pub inv_world_bind: [f32; 16],
+    pub bind_pos: [f32; 3],
+    pub bind_ang: [f32; 3],
+    pub bind_scl: [f32; 3],
     pub ik: String,
+}
+
+/// Reusable scratch buffers for zero-allocation per-frame puppet skinning.
+#[derive(Debug, Default, Clone)]
+pub struct MdlEvalScratch {
+    pub active_anims: Vec<(usize, f32, f32, bool)>,
+    pub local_mats: Vec<[f32; 16]>,
+    pub world_anim: Vec<[f32; 16]>,
+    pub world_state: Vec<u8>,
+    pub skin_mats: Vec<[f32; 16]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +276,9 @@ impl MdlMesh {
                     parent_idx,
                     bind_local,
                     inv_world_bind: MAT4_IDENTITY,
+                    bind_pos: [0.0; 3],
+                    bind_ang: [0.0; 3],
+                    bind_scl: [1.0; 3],
                     ik,
                 });
             }
@@ -442,63 +458,99 @@ impl MdlMesh {
         layers: &[MdlAnimPlayback],
         time_sec: f32,
     ) -> (Vec<[f32; 3]>, Vec<EvaluatedAttachment>) {
+        let mut scratch = MdlEvalScratch::default();
+        let mut positions = Vec::with_capacity(self.vertices.len());
+        let mut raw_atts = Vec::with_capacity(self.attachments.len());
+        self.evaluate_into_scratch(
+            layers,
+            time_sec,
+            &mut scratch,
+            &mut positions,
+            &mut raw_atts,
+        );
+        let attachments = raw_atts
+            .into_iter()
+            .filter_map(|(idx, pos, angle_z)| {
+                self.attachments.get(idx).map(|att| EvaluatedAttachment {
+                    name: att.name.clone(),
+                    pos,
+                    angle_z,
+                })
+            })
+            .collect();
+        (positions, attachments)
+    }
+
+    /// Zero-allocation per-frame puppet evaluator writing into caller-owned scratch and output
+    /// buffers. Each attachment entry is `(attachment_index, pos, angle_z)` so no `String`
+    /// names are cloned in the hot loop.
+    pub fn evaluate_into_scratch(
+        &self,
+        layers: &[MdlAnimPlayback],
+        time_sec: f32,
+        scratch: &mut MdlEvalScratch,
+        out_positions: &mut Vec<[f32; 3]>,
+        out_attachments: &mut Vec<(usize, [f32; 3], f32)>,
+    ) {
+        out_positions.clear();
+        out_attachments.clear();
+
         if self.bones.is_empty() {
-            return (self.vertices.iter().map(|v| v.pos).collect(), Vec::new());
+            out_positions.reserve(self.vertices.len());
+            for v in &self.vertices {
+                out_positions.push(v.pos);
+            }
+            return;
         }
 
         let num_bones = self.bones.len();
-        let mut active: Vec<(&MdlAnimation, f32, f32, bool)> = Vec::new();
+        scratch.active_anims.clear();
         if !self.animations.is_empty() {
             for layer in layers {
                 if layer.blend <= 0.0001 {
                     continue;
                 }
-                if let Some(anim) = self.animations.iter().find(|a| a.id == layer.anim_id) {
-                    active.push((anim, layer.rate, layer.blend, layer.additive));
+                if let Some(anim_idx) = self.animations.iter().position(|a| a.id == layer.anim_id) {
+                    scratch
+                        .active_anims
+                        .push((anim_idx, layer.rate, layer.blend, layer.additive));
                 } else if self.animations.len() == 1 {
-                    active.push((&self.animations[0], layer.rate, layer.blend, layer.additive));
+                    scratch
+                        .active_anims
+                        .push((0, layer.rate, layer.blend, layer.additive));
                 }
             }
-            if active.is_empty() && layers.is_empty() {
-                active.push((&self.animations[0], 1.0, 1.0, false));
+            if scratch.active_anims.is_empty() && layers.is_empty() {
+                scratch.active_anims.push((0, 1.0, 1.0, false));
             }
         }
 
-        if active.is_empty() {
-            let bind_locals: Vec<[f32; 16]> = self.bones.iter().map(|b| b.bind_local).collect();
-            let world_bind = compute_world_matrices(&self.bones, &bind_locals);
-            let atts = evaluate_attachments(&self.attachments, &world_bind);
-            return (self.vertices.iter().map(|v| v.pos).collect(), atts);
+        if scratch.active_anims.is_empty() {
+            scratch.local_mats.clear();
+            scratch.local_mats.reserve(num_bones);
+            for b in &self.bones {
+                scratch.local_mats.push(b.bind_local);
+            }
+            compute_world_matrices_into(
+                &self.bones,
+                &scratch.local_mats,
+                &mut scratch.world_anim,
+                &mut scratch.world_state,
+            );
+            evaluate_attachments_into(&self.attachments, &scratch.world_anim, out_attachments);
+            out_positions.reserve(self.vertices.len());
+            for v in &self.vertices {
+                out_positions.push(v.pos);
+            }
+            return;
         }
 
-        let mut local_mats = Vec::with_capacity(num_bones);
+        scratch.local_mats.clear();
+        scratch.local_mats.reserve(num_bones);
         for (bone_idx, bone) in self.bones.iter().enumerate() {
-            let bind_pos = [
-                bone.bind_local[12],
-                bone.bind_local[13],
-                bone.bind_local[14],
-            ];
-            let bind_sx = (bone.bind_local[0] * bone.bind_local[0]
-                + bone.bind_local[1] * bone.bind_local[1]
-                + bone.bind_local[2] * bone.bind_local[2])
-                .sqrt()
-                .max(1e-5);
-            let bind_sy = (bone.bind_local[4] * bone.bind_local[4]
-                + bone.bind_local[5] * bone.bind_local[5]
-                + bone.bind_local[6] * bone.bind_local[6])
-                .sqrt()
-                .max(1e-5);
-            let bind_sz = (bone.bind_local[8] * bone.bind_local[8]
-                + bone.bind_local[9] * bone.bind_local[9]
-                + bone.bind_local[10] * bone.bind_local[10])
-                .sqrt()
-                .max(1e-5);
-            let bind_ang = [
-                0.0,
-                0.0,
-                (bone.bind_local[1] / bind_sx).atan2(bone.bind_local[0] / bind_sx),
-            ];
-            let bind_scl = [bind_sx, bind_sy, bind_sz];
+            let bind_pos = bone.bind_pos;
+            let bind_ang = bone.bind_ang;
+            let bind_scl = bone.bind_scl;
 
             let mut pos_acc = [0.0f32; 3];
             let mut ang_acc = [0.0f32; 3];
@@ -506,10 +558,11 @@ impl MdlMesh {
             let mut weight_sum = 0.0f32;
             let mut has_additive = false;
 
-            for &(anim, rate, blend, additive) in &active {
+            for &(anim_idx, rate, blend, additive) in &scratch.active_anims {
                 if additive {
                     continue;
                 }
+                let anim = &self.animations[anim_idx];
                 let Some(track) = anim.tracks.get(bone_idx) else {
                     continue;
                 };
@@ -542,10 +595,11 @@ impl MdlMesh {
                 (bind_pos, bind_ang, bind_scl)
             };
 
-            for &(anim, rate, blend, additive) in &active {
+            for &(anim_idx, rate, blend, additive) in &scratch.active_anims {
                 if !additive {
                     continue;
                 }
+                let anim = &self.animations[anim_idx];
                 let Some(track) = anim.tracks.get(bone_idx) else {
                     continue;
                 };
@@ -568,20 +622,30 @@ impl MdlMesh {
             }
 
             if weight_sum > 1e-5 || has_additive {
-                local_mats.push(mat4_from_trs(pos, ang, scl));
+                scratch.local_mats.push(mat4_from_trs(pos, ang, scl));
             } else {
-                local_mats.push(bone.bind_local);
+                scratch.local_mats.push(bone.bind_local);
             }
         }
 
-        let world_anim = compute_world_matrices(&self.bones, &local_mats);
-        let resolved_attachments = evaluate_attachments(&self.attachments, &world_anim);
-        let mut skin_mats = Vec::with_capacity(num_bones);
+        compute_world_matrices_into(
+            &self.bones,
+            &scratch.local_mats,
+            &mut scratch.world_anim,
+            &mut scratch.world_state,
+        );
+        evaluate_attachments_into(&self.attachments, &scratch.world_anim, out_attachments);
+
+        scratch.skin_mats.clear();
+        scratch.skin_mats.reserve(num_bones);
         for i in 0..num_bones {
-            skin_mats.push(mat4_mul(&world_anim[i], &self.bones[i].inv_world_bind));
+            scratch.skin_mats.push(mat4_mul(
+                &scratch.world_anim[i],
+                &self.bones[i].inv_world_bind,
+            ));
         }
 
-        let mut out = Vec::with_capacity(self.vertices.len());
+        out_positions.reserve(self.vertices.len());
         for v in &self.vertices {
             let mut accum = [0.0f32; 3];
             let mut w_sum = 0.0f32;
@@ -591,7 +655,7 @@ impl MdlMesh {
                     continue;
                 }
                 let b_idx = v.bone_indices[k] as usize;
-                if let Some(m) = skin_mats.get(b_idx) {
+                if let Some(m) = scratch.skin_mats.get(b_idx) {
                     let tp = mat4_transform_point(m, v.pos);
                     accum[0] += tp[0] * w;
                     accum[1] += tp[1] * w;
@@ -601,21 +665,22 @@ impl MdlMesh {
             }
             if w_sum > 1e-6 {
                 let inv = 1.0 / w_sum;
-                out.push([accum[0] * inv, accum[1] * inv, accum[2] * inv]);
+                out_positions.push([accum[0] * inv, accum[1] * inv, accum[2] * inv]);
             } else {
-                out.push(v.pos);
+                out_positions.push(v.pos);
             }
         }
-        (out, resolved_attachments)
     }
 }
 
-fn evaluate_attachments(
+fn evaluate_attachments_into(
     attachments: &[MdlAttachment],
     world_bones: &[[f32; 16]],
-) -> Vec<EvaluatedAttachment> {
-    let mut out = Vec::with_capacity(attachments.len());
-    for att in attachments {
+    out: &mut Vec<(usize, [f32; 3], f32)>,
+) {
+    out.clear();
+    out.reserve(attachments.len());
+    for (idx, att) in attachments.iter().enumerate() {
         let m = if let Some(bm) = world_bones.get(att.bone_idx) {
             mat4_mul(bm, &att.local_mat)
         } else {
@@ -623,13 +688,8 @@ fn evaluate_attachments(
         };
         let pos = [m[12], m[13], m[14]];
         let angle_z = m[1].atan2(m[0]);
-        out.push(EvaluatedAttachment {
-            name: att.name.clone(),
-            pos,
-            angle_z,
-        });
+        out.push((idx, pos, angle_z));
     }
-    out
 }
 
 fn sample_track(
@@ -727,10 +787,17 @@ const MAT4_IDENTITY: [f32; 16] = [
     0.0, 0.0, 0.0, 1.0, // col 3
 ];
 
-fn compute_world_matrices(bones: &[MdlBone], locals: &[[f32; 16]]) -> Vec<[f32; 16]> {
+fn compute_world_matrices_into(
+    bones: &[MdlBone],
+    locals: &[[f32; 16]],
+    worlds: &mut Vec<[f32; 16]>,
+    state: &mut Vec<u8>,
+) {
     let n = bones.len();
-    let mut worlds = vec![MAT4_IDENTITY; n];
-    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+    worlds.clear();
+    worlds.resize(n, MAT4_IDENTITY);
+    state.clear();
+    state.resize(n, 0); // 0 = unvisited, 1 = visiting, 2 = done
 
     fn resolve(
         idx: usize,
@@ -760,16 +827,43 @@ fn compute_world_matrices(bones: &[MdlBone], locals: &[[f32; 16]]) -> Vec<[f32; 
     }
 
     for i in 0..n {
-        resolve(i, bones, locals, &mut worlds, &mut state);
+        resolve(i, bones, locals, worlds, state);
     }
-    worlds
 }
 
 fn compute_inv_world_binds(bones: &mut [MdlBone]) {
     let locals: Vec<[f32; 16]> = bones.iter().map(|b| b.bind_local).collect();
-    let worlds = compute_world_matrices(bones, &locals);
+    let mut worlds = Vec::with_capacity(bones.len());
+    let mut state = Vec::with_capacity(bones.len());
+    compute_world_matrices_into(bones, &locals, &mut worlds, &mut state);
     for (bone, world) in bones.iter_mut().zip(worlds.iter()) {
         bone.inv_world_bind = mat4_invert(world).unwrap_or(MAT4_IDENTITY);
+        bone.bind_pos = [
+            bone.bind_local[12],
+            bone.bind_local[13],
+            bone.bind_local[14],
+        ];
+        let bind_sx = (bone.bind_local[0] * bone.bind_local[0]
+            + bone.bind_local[1] * bone.bind_local[1]
+            + bone.bind_local[2] * bone.bind_local[2])
+            .sqrt()
+            .max(1e-5);
+        let bind_sy = (bone.bind_local[4] * bone.bind_local[4]
+            + bone.bind_local[5] * bone.bind_local[5]
+            + bone.bind_local[6] * bone.bind_local[6])
+            .sqrt()
+            .max(1e-5);
+        let bind_sz = (bone.bind_local[8] * bone.bind_local[8]
+            + bone.bind_local[9] * bone.bind_local[9]
+            + bone.bind_local[10] * bone.bind_local[10])
+            .sqrt()
+            .max(1e-5);
+        bone.bind_ang = [
+            0.0,
+            0.0,
+            (bone.bind_local[1] / bind_sx).atan2(bone.bind_local[0] / bind_sx),
+        ];
+        bone.bind_scl = [bind_sx, bind_sy, bind_sz];
     }
 }
 

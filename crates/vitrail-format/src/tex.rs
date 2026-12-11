@@ -121,6 +121,18 @@ pub enum TexPayload {
 }
 
 #[derive(Debug, Clone)]
+pub struct TexHeaderMeta {
+    pub format: TexFormat,
+    pub flags: TexFlags,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub is_video_mp4: bool,
+    pub spritesheet_frames: Vec<TexSpriteFrame>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TexImage {
     pub format: TexFormat,
     pub flags: TexFlags,
@@ -128,6 +140,11 @@ pub struct TexImage {
     pub texture_height: u32,
     pub image_width: u32,
     pub image_height: u32,
+    /// Actual pixel dimensions of the top (`mip 0`) image in the `.tex` payload before any
+    /// `max_dim` leading-mip skipping. Used to compute exact UV ratios without assuming the
+    /// `.tex` header's `texture_width`/`texture_height` POT field matches non-POT payloads.
+    pub mip0_width: u32,
+    pub mip0_height: u32,
     pub payload: TexPayload,
     pub extra_images: Vec<TexPayload>,
     pub spritesheet_frames: Vec<TexSpriteFrame>,
@@ -210,24 +227,100 @@ fn looks_like_mp4(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
-fn classify_tex_payload(
+struct RawMipEntry<'a> {
+    width: u32,
+    height: u32,
+    is_lz4: bool,
+    decompressed_size: usize,
+    raw: &'a [u8],
+}
+
+fn decode_raw_mip(entry: &RawMipEntry<'_>) -> Result<TexMipmap, TexError> {
+    let data = if entry.is_lz4 {
+        if entry.decompressed_size > MAX_TEX_MIP_BYTES {
+            return Err(TexError::DecompressedTooLarge(entry.decompressed_size));
+        }
+        lz4_flex::block::decompress(entry.raw, entry.decompressed_size)
+            .map_err(|e| TexError::Lz4(e.to_string()))?
+    } else {
+        entry.raw.to_vec()
+    };
+    Ok(TexMipmap {
+        width: entry.width,
+        height: entry.height,
+        data,
+    })
+}
+
+fn decode_image_payload_with_limits(
+    entries: &[RawMipEntry<'_>],
     format: TexFormat,
     flags: TexFlags,
     free_image_format: i32,
     is_video_mp4: bool,
-    mips: Vec<TexMipmap>,
+    max_dim: u32,
+    load_mip_chain: bool,
 ) -> Result<TexPayload, TexError> {
-    let Some(top_mip) = mips.first() else {
+    let Some(first_entry) = entries.first() else {
         return Err(TexError::EmptyPayload);
     };
-    if is_video_mp4
+    let is_embedded_mp4_hint = is_video_mp4
         || flags.is_video_texture()
         || free_image_format == 35
-        || looks_like_mp4(&top_mip.data)
-    {
-        Ok(TexPayload::EmbeddedMp4(top_mip.data.clone()))
-    } else if free_image_format >= 0 {
-        Ok(TexPayload::EmbeddedImage(top_mip.data.clone()))
+        || (!first_entry.is_lz4 && looks_like_mp4(first_entry.raw));
+
+    if is_embedded_mp4_hint {
+        let top_mip = decode_raw_mip(first_entry)?;
+        return Ok(TexPayload::EmbeddedMp4(top_mip.data));
+    }
+    if free_image_format >= 0 {
+        let top_mip = decode_raw_mip(first_entry)?;
+        return if looks_like_mp4(&top_mip.data) {
+            Ok(TexPayload::EmbeddedMp4(top_mip.data))
+        } else {
+            Ok(TexPayload::EmbeddedImage(top_mip.data))
+        };
+    }
+
+    let mip0_w = first_entry.width;
+    let mip0_h = first_entry.height;
+    let mut start_lvl = 0usize;
+    if max_dim < u32::MAX && entries.len() > 1 {
+        while start_lvl + 1 < entries.len() {
+            let cur = &entries[start_lvl];
+            if cur.width.max(cur.height) <= max_dim {
+                break;
+            }
+            let next_lvl = start_lvl + 1;
+            let next = &entries[next_lvl];
+            let expected_w = (mip0_w >> next_lvl).max(1);
+            let expected_h = (mip0_h >> next_lvl).max(1);
+            if next.width != expected_w || next.height != expected_h {
+                break;
+            }
+            if format.is_block_compressed()
+                && (next.width < 4
+                    || next.height < 4
+                    || !next.width.is_multiple_of(4)
+                    || !next.height.is_multiple_of(4))
+            {
+                break;
+            }
+            start_lvl = next_lvl;
+        }
+    }
+
+    let end_lvl = if load_mip_chain {
+        entries.len()
+    } else {
+        (start_lvl + 1).min(entries.len())
+    };
+    let mut mips = Vec::with_capacity(end_lvl - start_lvl);
+    for entry in &entries[start_lvl..end_lvl] {
+        mips.push(decode_raw_mip(entry)?);
+    }
+    if start_lvl == 0 && mips.first().is_some_and(|m| looks_like_mp4(&m.data)) {
+        Ok(TexPayload::EmbeddedMp4(mips.swap_remove(0).data))
     } else {
         Ok(TexPayload::GpuMipmaps {
             format,
@@ -236,8 +329,137 @@ fn classify_tex_payload(
     }
 }
 
+fn parse_texs_frames(r: &mut Reader<'_>, flags: TexFlags) -> Vec<TexSpriteFrame> {
+    let mut spritesheet_frames = Vec::new();
+    if flags.is_gif()
+        && r.remaining() >= 13
+        && let Ok(texs) = r.read_magic9()
+        && let Ok(texs_ver) = parse_magic_version(texs, b"TEXS")
+        && let Ok(frame_count) = r.read_u32()
+    {
+        if texs_ver >= 3 {
+            let _sheet_w = r.read_u32().ok();
+            let _sheet_h = r.read_u32().ok();
+        }
+        for _ in 0..(frame_count as usize).min(4096) {
+            let Ok(image_id) = r.read_u32() else { break };
+            let Ok(frame_time) = r.read_f32() else { break };
+            let Ok(x) = r.read_f32() else { break };
+            let Ok(y) = r.read_f32() else { break };
+            // TEXS stores 2D basis vectors: x_axis = (wx, wy), y_axis = (hx, hy).
+            // For upright frames wy == 0 and hx == 0, so width = wx and height = hy.
+            // For 90-degree rotated frames wx == 0 and hy == 0, so width = hx and height = wy.
+            let Ok(wx) = r.read_f32() else { break };
+            let Ok(wy) = r.read_f32() else { break };
+            let Ok(hx) = r.read_f32() else { break };
+            let Ok(hy) = r.read_f32() else { break };
+            let width = if wx.abs() > 1e-3 { wx } else { hx };
+            let height = if hy.abs() > 1e-3 { hy } else { wy };
+            spritesheet_frames.push(TexSpriteFrame {
+                image_id,
+                frame_time,
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+    }
+    spritesheet_frames
+}
+
 impl TexImage {
+    /// Parses only the TEX headers and optional trailing `TEXS` spritesheet metadata
+    /// without decompressing any LZ4 mipmap payloads or allocating pixel buffers.
+    pub fn parse_header_meta(bytes: &[u8]) -> Result<TexHeaderMeta, TexError> {
+        let mut r = Reader::new(bytes);
+
+        let texv = r.read_magic9()?;
+        let _texv_ver = parse_magic_version(texv, b"TEXV")?;
+
+        let texi = r.read_magic9()?;
+        let _texi_ver = parse_magic_version(texi, b"TEXI")?;
+
+        let format = TexFormat::from_u32(r.read_u32()?)?;
+        let flags = TexFlags(r.read_u32()?);
+        let texture_width = r.read_u32()?.max(1);
+        let texture_height = r.read_u32()?.max(1);
+        let image_width = r.read_u32()?.max(1);
+        let image_height = r.read_u32()?.max(1);
+        let _unk_int0 = r.read_u32()?;
+
+        let texb = r.read_magic9()?;
+        let texb_ver = parse_magic_version(texb, b"TEXB")?;
+
+        let image_count = (r.read_u32()? as usize).min(MAX_TEX_IMAGES);
+        let free_image_format = if texb_ver >= 3 { r.read_i32()? } else { -1 };
+        let mut is_video_mp4 = if texb_ver >= 4 {
+            r.read_u32()? != 0
+        } else {
+            false
+        };
+        if flags.is_video_texture() || free_image_format == 35 {
+            is_video_mp4 = true;
+        }
+
+        let mut saw_first_mip = false;
+        for img_idx in 0..image_count {
+            let mip_count = (r.read_u32()? as usize).min(MAX_TEX_MIPMAPS);
+            for mip_idx in 0..mip_count {
+                let _width = r.read_u32()?;
+                let _height = r.read_u32()?;
+                let (is_lz4, raw_size) = if texb_ver >= 2 {
+                    let lz4 = r.read_u32()? != 0;
+                    let _dec = r.read_u32()?;
+                    let sz = r.read_u32()? as usize;
+                    (lz4, sz)
+                } else {
+                    let sz = r.read_u32()? as usize;
+                    (false, sz)
+                };
+                let raw = r.read_slice(raw_size)?;
+                if img_idx == 0 && mip_idx == 0 {
+                    saw_first_mip = true;
+                    if !is_lz4 && looks_like_mp4(raw) {
+                        is_video_mp4 = true;
+                    }
+                }
+            }
+        }
+        if !saw_first_mip {
+            return Err(TexError::EmptyPayload);
+        }
+
+        let spritesheet_frames = parse_texs_frames(&mut r, flags);
+        Ok(TexHeaderMeta {
+            format,
+            flags,
+            texture_width,
+            texture_height,
+            image_width,
+            image_height,
+            is_video_mp4,
+            spritesheet_frames,
+        })
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TexError> {
+        Self::from_bytes_with_limits(bytes, u32::MAX, true)
+    }
+
+    /// Parses a TEX payload while respecting a maximum mip dimension (`max_dim`) and
+    /// whether the full mipmap chain should be decompressed (`load_mip_chain`).
+    ///
+    /// When a `GpuMipmaps` texture ships precomputed mip levels larger than `max_dim`,
+    /// leading oversized mips are skipped *before* LZ4 decompression so neither RAM nor
+    /// CPU time is spent on discarded levels. `texture_width`/`texture_height` and
+    /// `image_width`/`image_height` remain the original logical `mip0` header dimensions
+    /// so spritesheet UVs and quad sizing stay intact.
+    pub fn from_bytes_with_limits(
+        bytes: &[u8],
+        max_dim: u32,
+        load_mip_chain: bool,
+    ) -> Result<Self, TexError> {
         let mut r = Reader::new(bytes);
 
         let texv = r.read_magic9()?;
@@ -265,10 +487,10 @@ impl TexImage {
             false
         };
 
-        let mut all_images: Vec<Vec<TexMipmap>> = Vec::with_capacity(image_count);
+        let mut all_image_entries: Vec<Vec<RawMipEntry<'_>>> = Vec::with_capacity(image_count);
         for _ in 0..image_count {
             let mip_count = (r.read_u32()? as usize).min(MAX_TEX_MIPMAPS);
-            let mut mips = Vec::with_capacity(mip_count);
+            let mut entries = Vec::with_capacity(mip_count);
             for _ in 0..mip_count {
                 let width = r.read_u32()?.max(1);
                 let height = r.read_u32()?.max(1);
@@ -283,75 +505,47 @@ impl TexImage {
                 };
 
                 let raw = r.read_slice(raw_size)?;
-                let data = if is_lz4 {
-                    if decompressed_size > MAX_TEX_MIP_BYTES {
-                        return Err(TexError::DecompressedTooLarge(decompressed_size));
-                    }
-                    lz4_flex::block::decompress(raw, decompressed_size)
-                        .map_err(|e| TexError::Lz4(e.to_string()))?
-                } else {
-                    raw.to_vec()
-                };
-
-                mips.push(TexMipmap {
+                entries.push(RawMipEntry {
                     width,
                     height,
-                    data,
+                    is_lz4,
+                    decompressed_size,
+                    raw,
                 });
             }
-            all_images.push(mips);
+            all_image_entries.push(entries);
         }
 
-        let mut spritesheet_frames = Vec::new();
-        if flags.is_gif()
-            && r.remaining() >= 13
-            && let Ok(texs) = r.read_magic9()
-            && let Ok(texs_ver) = parse_magic_version(texs, b"TEXS")
-            && let Ok(frame_count) = r.read_u32()
-        {
-            if texs_ver >= 3 {
-                let _sheet_w = r.read_u32().ok();
-                let _sheet_h = r.read_u32().ok();
-            }
-            for _ in 0..(frame_count as usize).min(4096) {
-                let Ok(image_id) = r.read_u32() else { break };
-                let Ok(frame_time) = r.read_f32() else { break };
-                let Ok(x) = r.read_f32() else { break };
-                let Ok(y) = r.read_f32() else { break };
-                // TEXS stores 2D basis vectors: x_axis = (wx, wy), y_axis = (hx, hy).
-                // For upright frames wy == 0 and hx == 0, so width = wx and height = hy.
-                // For 90-degree rotated frames wx == 0 and hy == 0, so width = hx and height = wy.
-                let Ok(wx) = r.read_f32() else { break };
-                let Ok(wy) = r.read_f32() else { break };
-                let Ok(hx) = r.read_f32() else { break };
-                let Ok(hy) = r.read_f32() else { break };
-                let width = if wx.abs() > 1e-3 { wx } else { hx };
-                let height = if hy.abs() > 1e-3 { hy } else { wy };
-                spritesheet_frames.push(TexSpriteFrame {
-                    image_id,
-                    frame_time,
-                    x,
-                    y,
-                    width,
-                    height,
-                });
-            }
-        }
+        let spritesheet_frames = parse_texs_frames(&mut r, flags);
 
-        let mut img_iter = all_images.into_iter();
-        let first_image_mips = img_iter.next().ok_or(TexError::EmptyPayload)?;
-        let payload = classify_tex_payload(
+        let mut img_iter = all_image_entries.into_iter();
+        let first_image_entries = img_iter.next().ok_or(TexError::EmptyPayload)?;
+        let Some(first_entry) = first_image_entries.first() else {
+            return Err(TexError::EmptyPayload);
+        };
+        let mip0_width = first_entry.width.max(1);
+        let mip0_height = first_entry.height.max(1);
+
+        let payload = decode_image_payload_with_limits(
+            &first_image_entries,
             format,
             flags,
             free_image_format,
             is_video_mp4,
-            first_image_mips,
+            max_dim,
+            load_mip_chain,
         )?;
         let mut extra_images = Vec::new();
-        for mips in img_iter {
-            if let Ok(extra) =
-                classify_tex_payload(format, flags, free_image_format, is_video_mp4, mips)
-            {
+        for entries in img_iter {
+            if let Ok(extra) = decode_image_payload_with_limits(
+                &entries,
+                format,
+                flags,
+                free_image_format,
+                is_video_mp4,
+                max_dim,
+                load_mip_chain,
+            ) {
                 extra_images.push(extra);
             }
         }
@@ -363,6 +557,8 @@ impl TexImage {
             texture_height,
             image_width,
             image_height,
+            mip0_width,
+            mip0_height,
             payload,
             extra_images,
             spritesheet_frames,
@@ -667,5 +863,81 @@ mod tests {
         assert_eq!(parsed.spritesheet_frames.len(), 2);
         assert_eq!(parsed.spritesheet_frames[0].image_id, 0);
         assert_eq!(parsed.spritesheet_frames[1].image_id, 1);
+    }
+
+    #[test]
+    fn header_meta_and_mip_limits_skip_oversized_mips_without_decompressing() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"TEXV0005\0");
+        out.extend_from_slice(b"TEXI0001\0");
+        out.extend_from_slice(&0u32.to_le_bytes()); // Rgba8888
+        out.extend_from_slice(&2u32.to_le_bytes()); // clamp_uvs
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&12u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"TEXB0004\0");
+        out.extend_from_slice(&1u32.to_le_bytes()); // image_count
+        out.extend_from_slice(&(-1i32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // is_mp4
+        out.extend_from_slice(&3u32.to_le_bytes()); // 3 mip levels: 16x16, 8x8, 4x4
+
+        // Mip 0 (16x16) intentionally has invalid LZ4 payload to prove it is never decompressed!
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // is_lz4
+        out.extend_from_slice(&(16u32 * 16 * 4).to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+
+        // Mip 1 (8x8) valid raw
+        let mip1 = vec![0xAAu8; 8 * 8 * 4];
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(mip1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(mip1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mip1);
+
+        // Mip 2 (4x4) valid raw
+        let mip2 = vec![0x55u8; 4 * 4 * 4];
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(mip2.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(mip2.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mip2);
+
+        let meta = TexImage::parse_header_meta(&out).expect("header meta skips lz4");
+        assert_eq!(meta.texture_width, 16);
+        assert_eq!(meta.image_width, 12);
+        assert!(!meta.is_video_mp4);
+
+        let capped_chain = TexImage::from_bytes_with_limits(&out, 8, true).expect("skip mip0");
+        assert_eq!(capped_chain.texture_width, 16);
+        assert_eq!(capped_chain.image_width, 12);
+        assert_eq!(
+            (capped_chain.mip0_width, capped_chain.mip0_height),
+            (16, 16)
+        );
+        match capped_chain.payload {
+            TexPayload::GpuMipmaps { mipmaps, .. } => {
+                assert_eq!(mipmaps.len(), 2);
+                assert_eq!((mipmaps[0].width, mipmaps[0].height), (8, 8));
+                assert_eq!((mipmaps[1].width, mipmaps[1].height), (4, 4));
+            }
+            other => panic!("expected GpuMipmaps, got {other:?}"),
+        }
+
+        let capped_single =
+            TexImage::from_bytes_with_limits(&out, 8, false).expect("skip mip0 + no chain");
+        match capped_single.payload {
+            TexPayload::GpuMipmaps { mipmaps, .. } => {
+                assert_eq!(mipmaps.len(), 1);
+                assert_eq!((mipmaps[0].width, mipmaps[0].height), (8, 8));
+            }
+            other => panic!("expected GpuMipmaps, got {other:?}"),
+        }
     }
 }

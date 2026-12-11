@@ -8,7 +8,7 @@ pub mod vfs;
 
 pub use mdl::{
     EvaluatedAttachment, MdlAnimMode, MdlAnimPlayback, MdlAnimTrack, MdlAnimation, MdlAttachment,
-    MdlBlendShape, MdlBone, MdlError, MdlKeyframe, MdlMesh, MdlVertex,
+    MdlBlendShape, MdlBone, MdlError, MdlEvalScratch, MdlKeyframe, MdlMesh, MdlVertex,
 };
 pub use particle::{
     ParticleChild, ParticleControlPoint, ParticleDocument, ParticleEmitter, ParticleInitializer,
@@ -23,5 +23,7 @@ pub use scene::{
     SceneObject, SceneTimelineAnimation, SceneValue, TimelineMode, extract_shader_constant_script,
     parse_timeline_animation, parse_vec2, parse_vec3, parse_vec4, resolve_shader_constant_animated,
 };
-pub use tex::{TexError, TexFlags, TexFormat, TexImage, TexMipmap, TexPayload, TexSpriteFrame};
+pub use tex::{
+    TexError, TexFlags, TexFormat, TexHeaderMeta, TexImage, TexMipmap, TexPayload, TexSpriteFrame,
+};
 pub use vfs::SceneVfs;
