@@ -40,6 +40,36 @@ fn extract_resolution_tag(entry: &CatalogEntry) -> Option<&'static str> {
     None
 }
 
+/// Collapses multi-line Steam Workshop descriptions (and strips Braille/divider ASCII art)
+/// into a single bounded summary string so it never expands a flex header off-screen.
+fn compact_description(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for tok in raw.split_whitespace() {
+        let is_art = tok.chars().all(|c| {
+            ('\u{2800}'..='\u{28FF}').contains(&c)
+                || matches!(c, '-' | '_' | '=' | '*' | '~' | '─' | '━' | '═')
+        });
+        if is_art {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    let char_count = out.chars().count();
+    if char_count > max_chars {
+        let mut truncated: String = out.chars().take(max_chars.saturating_sub(3)).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        out
+    }
+}
+
 /// Renders Zone C — Floating Right Inspector (`330px`, `12px` inset, `rounded-2xl`, `bg_inspector`):
 /// - Dynamic ambient glow behind top hero area derived from dominant thumbnail color
 /// - Sharp 16:9 Hero Preview
@@ -320,6 +350,8 @@ pub fn render_inspector(
         ),
     };
 
+    let description_summary = compact_description(&entry.description, 150);
+
     div()
         .h_full()
         .w(px(theme::INSPECTOR_WIDTH + theme::INSPECTOR_INSET))
@@ -348,119 +380,141 @@ pub fn render_inspector(
                         .rounded_t(px(theme::RADIUS_INSPECTOR))
                         .bg(theme::ambient_glow_bg(entry.dominant_color)),
                 )
-                // Top non-scrolling block: Hero + Title + Primary Actions + Fit
+                // Full-panel vertical scroll container so Hero, Actions, Fit/Audio, and
+                // Properties are always reachable even on compact screens or tall descriptions.
                 .child(
                     div()
-                        .v_flex()
-                        .flex_shrink_0()
-                        .p_4()
-                        .gap_3p5()
-                        // 16:9 Hero Preview (298x168 inside 330px inspector)
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(px(168.0))
-                                .rounded(px(theme::RADIUS_CARD))
-                                .overflow_hidden()
-                                .bg(theme::bg_elevated())
-                                .border_1()
-                                .border_color(theme::border_medium())
-                                .child(hero_preview)
-                                .child(
-                                    div().absolute().top(px(8.0)).right(px(8.0)).child(
-                                        IconButton::new(
-                                            "insp-close-btn",
-                                            LucideIcon::X,
-                                            "Close Inspector (I)",
-                                        )
-                                        .size(26.0, theme::ICON_XS)
-                                        .rounded_full()
-                                        .frosted()
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.inspector_open = false;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                                )
-                                .when(is_previewing, |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(8.0))
-                                            .left(px(8.0))
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(theme::pill_frosted_bg())
-                                            .border_1()
-                                            .border_color(theme::border_strong())
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(theme::status_warn()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .font_medium()
-                                                    .text_color(theme::text_primary())
-                                                    .child("Live Preview"),
-                                            ),
-                                    )
-                                }),
-                        )
-                        // Title + Favorite button + clean subtitle
+                        .id("inspector-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.inspector_scroll)
                         .child(
                             div()
                                 .v_flex()
-                                .gap_1()
+                                .w_full()
+                                .min_w_0()
+                                // Top block: Hero + Title + Primary Actions + Fit + Audio
                                 .child(
                                     div()
-                                        .h_flex()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap_2()
+                                        .v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_4()
+                                        .gap_3p5()
+                                        // 16:9 Hero Preview (298x168 inside 330px inspector)
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_base()
-                                                .font_semibold()
-                                                .text_color(theme::text_primary())
-                                                .line_clamp(2)
-                                                .child(entry.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .flex_shrink_0()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(168.0))
+                                                .rounded(px(theme::RADIUS_CARD))
+                                                .overflow_hidden()
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_medium())
+                                                .child(hero_preview)
                                                 .child(
-                                                    IconButton::new(
-                                                        "insp-open-dir",
-                                                        LucideIcon::FolderOpen,
-                                                        "Open wallpaper folder",
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.0))
+                                                        .right(px(8.0))
+                                                        .child(
+                                                            IconButton::new(
+                                                                "insp-close-btn",
+                                                                LucideIcon::X,
+                                                                "Close Inspector (I)",
+                                                            )
+                                                            .size(26.0, theme::ICON_XS)
+                                                            .rounded_full()
+                                                            .frosted()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.inspector_open = false;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .when(is_previewing, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(8.0))
+                                                            .left(px(8.0))
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(theme::pill_frosted_bg())
+                                                            .border_1()
+                                                            .border_color(theme::border_strong())
+                                                            .child(
+                                                                div()
+                                                                    .w(px(6.0))
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(theme::status_warn()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .font_medium()
+                                                                    .text_color(
+                                                                        theme::text_primary(),
+                                                                    )
+                                                                    .child("Live Preview"),
+                                                            ),
                                                     )
-                                                    .size(28.0, theme::ICON_SM)
-                                                    .rounded_full()
-                                                    .on_click(move |_, _, _| {
-                                                        let _ =
+                                                }),
+                                        )
+                                        // Title + Favorite button + clean subtitle
+                                        .child(
+                                            div()
+                                                .v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_start()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_base()
+                                                                .font_semibold()
+                                                                .text_color(theme::text_primary())
+                                                                .line_clamp(2)
+                                                                .child(entry.title.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h_flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    IconButton::new(
+                                                                        "insp-open-dir",
+                                                                        LucideIcon::FolderOpen,
+                                                                        "Open wallpaper folder",
+                                                                    )
+                                                                    .size(28.0, theme::ICON_SM)
+                                                                    .rounded_full()
+                                                                    .on_click(move |_, _, _| {
+                                                                        let _ =
                                                             std::process::Command::new("xdg-open")
                                                                 .arg(&root_dir_for_open)
                                                                 .spawn();
-                                                    }),
-                                                )
-                                                .when_some(workshop_id_for_copy, |row, wid| {
-                                                    row.child(
+                                                                    }),
+                                                                )
+                                                                .when_some(
+                                                                    workshop_id_for_copy,
+                                                                    |row, wid| {
+                                                                        row.child(
                                                         IconButton::new(
                                                             "insp-copy-wid",
                                                             LucideIcon::Copy,
@@ -476,9 +530,10 @@ pub fn render_inspector(
                                                             );
                                                         }),
                                                     )
-                                                })
-                                                .child({
-                                                    let btn = IconButton::new(
+                                                                    },
+                                                                )
+                                                                .child({
+                                                                    let btn = IconButton::new(
                                                         "insp-fav-btn",
                                                         LucideIcon::Heart,
                                                         if is_fav {
@@ -492,39 +547,51 @@ pub fn render_inspector(
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.toggle_favorite(fav_id.clone(), cx);
                                                     }));
-                                                    if is_fav {
-                                                        btn.accent(theme::favorite_heart())
-                                                    } else {
-                                                        btn
-                                                    }
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .child(subtitle),
-                                )
-                                .when(!entry.description.trim().is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(theme::FONT_CAPTION))
-                                            .text_color(theme::text_muted())
-                                            .line_clamp(2)
-                                            .child(entry.description.clone()),
-                                    )
-                                })
-                                .when(!entry.tags.is_empty(), |d| {
-                                    let tags_row = entry.tags.iter().take(6).fold(
-                                        div().h_flex().items_center().gap_1().flex_wrap().pt_0p5(),
-                                        |row, tag| {
-                                            let tag_c = tag.clone();
-                                            let is_active_tag = app
-                                                .library_selected_tags
-                                                .iter()
-                                                .any(|t| t.eq_ignore_ascii_case(&tag_c));
-                                            row.child(
+                                                                    if is_fav {
+                                                                        btn.accent(
+                                                                            theme::favorite_heart(),
+                                                                        )
+                                                                    } else {
+                                                                        btn
+                                                                    }
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_secondary())
+                                                        .child(subtitle),
+                                                )
+                                                .when(!description_summary.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .text_size(px(theme::FONT_CAPTION))
+                                                            .text_color(theme::text_muted())
+                                                            .line_clamp(2)
+                                                            .child(description_summary),
+                                                    )
+                                                })
+                                                .when(!entry.tags.is_empty(), |d| {
+                                                    let tags_row = entry.tags.iter().take(6).fold(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .flex_wrap()
+                                                            .pt_0p5(),
+                                                        |row, tag| {
+                                                            let tag_c = tag.clone();
+                                                            let is_active_tag = app
+                                                                .library_selected_tags
+                                                                .iter()
+                                                                .any(|t| {
+                                                                    t.eq_ignore_ascii_case(&tag_c)
+                                                                });
+                                                            row.child(
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "insp-tag-{tag}"
@@ -569,139 +636,158 @@ pub fn render_inspector(
                                                     }))
                                                     .child(tag.clone()),
                                             )
-                                        },
-                                    );
-                                    d.child(tags_row)
-                                }),
-                        )
-                        .when(is_previewing, |d| {
-                            d.child(primitives::notice_banner(
-                                NoticeTone::Preview,
-                                "Live preview active",
-                                vec![
-                                    VitrailButton::new("insp-banner-apply", "Apply")
-                                        .variant(ButtonVariant::Primary)
-                                        .size(ButtonSize::Sm)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.apply_catalog_item(
-                                                &entry_for_banner_apply,
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .into_any_element(),
-                                    VitrailButton::new("insp-banner-revert", "Revert")
-                                        .variant(ButtonVariant::Ghost)
-                                        .size(ButtonSize::Sm)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.revert_live_preview(window, cx);
-                                        }))
-                                        .into_any_element(),
-                                ],
-                                None,
-                                None,
-                            ))
-                        })
-                        // Primary CTA pill + Instant Live Preview circular eye button
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        VitrailButton::new("insp-apply-cta", apply_label)
-                                            .variant(
-                                                if !is_playable || (is_applied && !is_previewing) {
-                                                    ButtonVariant::Secondary
-                                                } else {
-                                                    ButtonVariant::Primary
-                                                },
-                                            )
-                                            .size(ButtonSize::Lg)
-                                            .icon(if !is_playable {
-                                                LucideIcon::Ban
-                                            } else if is_applied && !is_previewing {
-                                                LucideIcon::Check
-                                            } else {
-                                                LucideIcon::Sparkles
-                                            })
-                                            .disabled(!is_playable)
-                                            .full_width(true)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if is_playable {
-                                                    this.apply_catalog_item(
-                                                        &entry_for_apply,
-                                                        false,
-                                                        window,
-                                                        cx,
+                                                        },
                                                     );
-                                                }
-                                            })),
-                                    ),
-                                )
-                                .when(is_playable, |row| {
-                                    row.child(
-                                        IconButton::new(
-                                            "insp-preview-btn",
-                                            if is_previewing {
-                                                LucideIcon::EyeOff
-                                            } else {
-                                                LucideIcon::Eye
-                                            },
-                                            if is_previewing {
-                                                "Stop live preview (Esc)"
-                                            } else {
-                                                "Instant live preview"
-                                            },
+                                                    d.child(tags_row)
+                                                }),
                                         )
-                                        .size(36.0, theme::ICON_MD)
-                                        .rounded_full()
-                                        .active(is_previewing)
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                if is_previewing {
-                                                    this.revert_live_preview(window, cx);
-                                                } else {
-                                                    this.apply_catalog_item(
-                                                        &entry_for_preview,
-                                                        true,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        // Fit segmented control
-                        .when(is_playable, |d| {
-                            d.child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child("Fit"),
-                                    )
-                                    .child(fit_control),
-                            )
-                        })
-                        // Compact Scene / Web Audio row (Mute toggle + master volume slider)
-                        .when(
-                            matches!(
-                                entry.wallpaper_type,
-                                WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web
-                            ),
-                            |d| {
-                                let (scene_muted, scene_vol) = app.inspected_scene_audio();
-                                d.child(
+                                        .when(is_previewing, |d| {
+                                            d.child(primitives::notice_banner(
+                                                NoticeTone::Preview,
+                                                "Live preview active",
+                                                vec![
+                                                    VitrailButton::new(
+                                                        "insp-banner-apply",
+                                                        "Apply",
+                                                    )
+                                                    .variant(ButtonVariant::Primary)
+                                                    .size(ButtonSize::Sm)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.apply_catalog_item(
+                                                                &entry_for_banner_apply,
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .into_any_element(),
+                                                    VitrailButton::new(
+                                                        "insp-banner-revert",
+                                                        "Revert",
+                                                    )
+                                                    .variant(ButtonVariant::Ghost)
+                                                    .size(ButtonSize::Sm)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.revert_live_preview(window, cx);
+                                                    }))
+                                                    .into_any_element(),
+                                                ],
+                                                None,
+                                                None,
+                                            ))
+                                        })
+                                        // Primary CTA pill + Instant Live Preview circular eye button
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div().flex_1().min_w_0().child(
+                                                        VitrailButton::new(
+                                                            "insp-apply-cta",
+                                                            apply_label,
+                                                        )
+                                                        .variant(
+                                                            if !is_playable
+                                                                || (is_applied && !is_previewing)
+                                                            {
+                                                                ButtonVariant::Secondary
+                                                            } else {
+                                                                ButtonVariant::Primary
+                                                            },
+                                                        )
+                                                        .size(ButtonSize::Lg)
+                                                        .icon(if !is_playable {
+                                                            LucideIcon::Ban
+                                                        } else if is_applied && !is_previewing {
+                                                            LucideIcon::Check
+                                                        } else {
+                                                            LucideIcon::Sparkles
+                                                        })
+                                                        .disabled(!is_playable)
+                                                        .full_width(true)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if is_playable {
+                                                                    this.apply_catalog_item(
+                                                                        &entry_for_apply,
+                                                                        false,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                    ),
+                                                )
+                                                .when(is_playable, |row| {
+                                                    row.child(
+                                                        IconButton::new(
+                                                            "insp-preview-btn",
+                                                            if is_previewing {
+                                                                LucideIcon::EyeOff
+                                                            } else {
+                                                                LucideIcon::Eye
+                                                            },
+                                                            if is_previewing {
+                                                                "Stop live preview (Esc)"
+                                                            } else {
+                                                                "Instant live preview"
+                                                            },
+                                                        )
+                                                        .size(36.0, theme::ICON_MD)
+                                                        .rounded_full()
+                                                        .active(is_previewing)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if is_previewing {
+                                                                    this.revert_live_preview(
+                                                                        window, cx,
+                                                                    );
+                                                                } else {
+                                                                    this.apply_catalog_item(
+                                                                        &entry_for_preview,
+                                                                        true,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                }),
+                                        )
+                                        // Fit segmented control
+                                        .when(is_playable, |d| {
+                                            d.child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .pt_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child("Fit"),
+                                                    )
+                                                    .child(fit_control),
+                                            )
+                                        })
+                                        // Compact Scene / Web Audio row (Mute toggle + master volume slider)
+                                        .when(
+                                            matches!(
+                                                entry.wallpaper_type,
+                                                WorkshopWallpaperType::Scene
+                                                    | WorkshopWallpaperType::Web
+                                            ),
+                                            |d| {
+                                                let (scene_muted, scene_vol) =
+                                                    app.inspected_scene_audio();
+                                                d.child(
                                     div()
                                         .h_flex()
                                         .items_center()
@@ -760,87 +846,87 @@ pub fn render_inspector(
                                                 )),
                                         ),
                                 )
-                            },
-                        ),
-                )
-                // Properties header + independent vertical scroll area
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .border_t_1()
-                        .border_color(theme::border_subtle())
-                        .child(div().px_4().pt_3().pb_2().child(primitives::section_header(
-                            "PROPERTIES",
-                            Some(LucideIcon::SlidersHorizontal),
-                            (prop_count > 0).then_some(prop_count),
-                            (prop_count > 0).then(|| {
-                                VitrailButton::new("insp-reset-props", "Reset")
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ButtonSize::Sm)
-                                    .icon(LucideIcon::RotateCcw)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reset_inspected_properties(window, cx);
-                                    }))
-                                    .into_any_element()
-                            }),
-                        )))
-                        .when(
-                            matches!(
-                                entry.wallpaper_type,
-                                WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web
-                            ) && total_scene_props > 8,
-                            |d| {
-                                d.child(
-                                    div().px_4().pb_2().child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .h(px(28.0))
-                                            .px_2()
-                                            .rounded(px(theme::RADIUS_SM))
-                                            .bg(theme::bg_input())
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
-                                            .child(theme::lucide(
-                                                LucideIcon::Search,
-                                                theme::ICON_XS,
-                                                theme::text_muted(),
-                                            ))
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&app.property_filter_input)
-                                                        .small()
-                                                        .appearance(false),
-                                                ),
-                                            ),
-                                    ),
+                                            },
+                                        ),
                                 )
-                            },
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .overflow_hidden()
+                                // Properties section inside the full inspector scroll container
                                 .child(
                                     div()
-                                        .id("inspector-properties-scroll")
-                                        .size_full()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&app.inspector_scroll)
-                                        .px_4()
-                                        .pb_4()
-                                        .child(props_body),
-                                )
-                                .vertical_scrollbar(&app.inspector_scroll),
+                                        .v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .border_t_1()
+                                        .border_color(theme::border_subtle())
+                                        .child(div().px_4().pt_3().pb_2().child(
+                                            primitives::section_header(
+                                                "PROPERTIES",
+                                                Some(LucideIcon::SlidersHorizontal),
+                                                (prop_count > 0).then_some(prop_count),
+                                                (prop_count > 0).then(|| {
+                                                    VitrailButton::new("insp-reset-props", "Reset")
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .size(ButtonSize::Sm)
+                                                        .icon(LucideIcon::RotateCcw)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.reset_inspected_properties(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                }),
+                                            ),
+                                        ))
+                                        .when(
+                                            matches!(
+                                                entry.wallpaper_type,
+                                                WorkshopWallpaperType::Scene
+                                                    | WorkshopWallpaperType::Web
+                                            ) && total_scene_props > 8,
+                                            |d| {
+                                                d.child(
+                                                    div().px_4().pb_2().child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .h(px(28.0))
+                                                            .px_2()
+                                                            .rounded(px(theme::RADIUS_SM))
+                                                            .bg(theme::bg_input())
+                                                            .border_1()
+                                                            .border_color(theme::border_subtle())
+                                                            .child(theme::lucide(
+                                                                LucideIcon::Search,
+                                                                theme::ICON_XS,
+                                                                theme::text_muted(),
+                                                            ))
+                                                            .child(
+                                                                div().flex_1().min_w_0().child(
+                                                                    Input::new(
+                                                                        &app.property_filter_input,
+                                                                    )
+                                                                    .small()
+                                                                    .appearance(false),
+                                                                ),
+                                                            ),
+                                                    ),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .px_4()
+                                                .pb_4()
+                                                .child(props_body),
+                                        ),
+                                ),
                         ),
-                ),
+                )
+                .vertical_scrollbar(&app.inspector_scroll),
         )
         .into_any_element()
 }
@@ -937,214 +1023,232 @@ pub fn render_workshop_inspector(
                 .overflow_hidden()
                 .child(
                     div()
-                        .v_flex()
-                        .p_4()
-                        .gap_3p5()
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(px(168.0))
-                                .rounded(px(theme::RADIUS_CARD))
-                                .overflow_hidden()
-                                .bg(theme::bg_elevated())
-                                .border_1()
-                                .border_color(theme::border_medium())
-                                .child(hero)
-                                .child(
-                                    div().absolute().top(px(8.0)).right(px(8.0)).child(
-                                        IconButton::new(
-                                            "ws-insp-close",
-                                            LucideIcon::X,
-                                            "Close details",
-                                        )
-                                        .size(26.0, theme::ICON_XS)
-                                        .rounded_full()
-                                        .frosted()
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.workshop.selected_workshop_id = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                                ),
-                        )
+                        .id("workshop-inspector-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&app.inspector_scroll)
                         .child(
                             div()
                                 .v_flex()
-                                .gap_1()
+                                .w_full()
+                                .min_w_0()
+                                .p_4()
+                                .gap_3p5()
                                 .child(
                                     div()
-                                        .h_flex()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap_2()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(168.0))
+                                        .rounded(px(theme::RADIUS_CARD))
+                                        .overflow_hidden()
+                                        .bg(theme::bg_elevated())
+                                        .border_1()
+                                        .border_color(theme::border_medium())
+                                        .child(hero)
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_base()
-                                                .font_semibold()
-                                                .text_color(theme::text_primary())
-                                                .line_clamp(2)
-                                                .child(item.title.clone()),
-                                        )
-                                        .child(
-                                            IconButton::new(
-                                                "ws-insp-copy",
-                                                LucideIcon::Copy,
-                                                format!("Copy Workshop ID ({wid_copy})"),
-                                            )
-                                            .size(28.0, theme::ICON_SM)
-                                            .rounded_full()
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(wid_copy.clone()),
-                                                    );
-                                                },
+                                            div().absolute().top(px(8.0)).right(px(8.0)).child(
+                                                IconButton::new(
+                                                    "ws-insp-close",
+                                                    LucideIcon::X,
+                                                    "Close details",
+                                                )
+                                                .size(26.0, theme::ICON_XS)
+                                                .rounded_full()
+                                                .frosted()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.workshop.selected_workshop_id = None;
+                                                    cx.notify();
+                                                })),
                                             ),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .child(subtitle),
-                                ),
-                        )
-                        .child(if let Some(prog) = dl_progress {
-                            let pct = prog.percent.unwrap_or(0);
-                            let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                            div()
-                                .v_flex()
-                                .gap_1p5()
-                                .p_2p5()
-                                .rounded(px(theme::RADIUS_MD))
-                                .bg(theme::bg_elevated())
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .child(prog.status)
-                                        .child(format!("{pct}%")),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(4.0))
-                                        .rounded_full()
-                                        .bg(theme::bg_canvas())
-                                        .overflow_hidden()
+                                        .v_flex()
+                                        .gap_1()
                                         .child(
                                             div()
-                                                .h_full()
-                                                .w(relative(ratio))
-                                                .bg(theme::accent_cobalt()),
+                                                .h_flex()
+                                                .items_start()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_base()
+                                                        .font_semibold()
+                                                        .text_color(theme::text_primary())
+                                                        .line_clamp(2)
+                                                        .child(item.title.clone()),
+                                                )
+                                                .child(
+                                                    IconButton::new(
+                                                        "ws-insp-copy",
+                                                        LucideIcon::Copy,
+                                                        format!("Copy Workshop ID ({wid_copy})"),
+                                                    )
+                                                    .size(28.0, theme::ICON_SM)
+                                                    .rounded_full()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                wid_copy.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(subtitle),
                                         ),
                                 )
-                                .into_any_element()
-                        } else if let Some(entry) = installed_entry {
-                            VitrailButton::new("ws-insp-apply", "Apply Installed Wallpaper")
-                                .variant(ButtonVariant::Primary)
-                                .size(ButtonSize::Lg)
-                                .icon(LucideIcon::Sparkles)
-                                .full_width(true)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_catalog_item(&entry, false, window, cx);
-                                }))
-                                .into_any_element()
-                        } else {
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        VitrailButton::new("ws-insp-get-apply", "Get & Apply")
-                                            .variant(ButtonVariant::Primary)
-                                            .size(ButtonSize::Lg)
-                                            .icon(LucideIcon::Download)
-                                            .full_width(true)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.start_workshop_download(
-                                                    item_dl_apply.clone(),
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        "ws-insp-dl",
-                                        LucideIcon::Download,
-                                        "Download to library only",
-                                    )
-                                    .size(36.0, theme::ICON_MD)
-                                    .rounded_full()
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.start_workshop_download(
-                                                item_dl.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                                .into_any_element()
-                        })
-                        .when(!item.short_description.trim().is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .pt_1()
-                                    .border_t_1()
-                                    .border_color(theme::border_subtle())
-                                    .child(
+                                .child(if let Some(prog) = dl_progress {
+                                    let pct = prog.percent.unwrap_or(0);
+                                    let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                                    div()
+                                        .v_flex()
+                                        .gap_1p5()
+                                        .p_2p5()
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .bg(theme::bg_elevated())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .justify_between()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(prog.status)
+                                                .child(format!("{pct}%")),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme::bg_canvas())
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(ratio))
+                                                        .bg(theme::accent_cobalt()),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else if let Some(entry) = installed_entry {
+                                    VitrailButton::new("ws-insp-apply", "Apply Installed Wallpaper")
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ButtonSize::Lg)
+                                        .icon(LucideIcon::Sparkles)
+                                        .full_width(true)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_catalog_item(&entry, false, window, cx);
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                VitrailButton::new(
+                                                    "ws-insp-get-apply",
+                                                    "Get & Apply",
+                                                )
+                                                .variant(ButtonVariant::Primary)
+                                                .size(ButtonSize::Lg)
+                                                .icon(LucideIcon::Download)
+                                                .full_width(true)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.start_workshop_download(
+                                                            item_dl_apply.clone(),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                        )
+                                        .child(
+                                            IconButton::new(
+                                                "ws-insp-dl",
+                                                LucideIcon::Download,
+                                                "Download to library only",
+                                            )
+                                            .size(36.0, theme::ICON_MD)
+                                            .rounded_full()
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.start_workshop_download(
+                                                        item_dl.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .into_any_element()
+                                })
+                                .when(!item.short_description.trim().is_empty(), |d| {
+                                    d.child(
                                         div()
-                                            .text_size(px(theme::FONT_CAPTION))
-                                            .font_semibold()
-                                            .text_color(theme::text_muted())
-                                            .child("DESCRIPTION"),
+                                            .v_flex()
+                                            .gap_1()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(theme::border_subtle())
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme::FONT_CAPTION))
+                                                    .font_semibold()
+                                                    .text_color(theme::text_muted())
+                                                    .child("DESCRIPTION"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_size(px(theme::FONT_BODY_SM))
+                                                    .text_color(theme::text_secondary())
+                                                    .child(compact_description(
+                                                        &item.short_description,
+                                                        420,
+                                                    )),
+                                            ),
                                     )
-                                    .child(
+                                })
+                                .when(!item.tags.is_empty(), |d| {
+                                    d.child(
                                         div()
-                                            .text_size(px(theme::FONT_BODY_SM))
-                                            .text_color(theme::text_secondary())
-                                            .line_clamp(6)
-                                            .child(item.short_description.clone()),
-                                    ),
-                            )
-                        })
-                        .when(!item.tags.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .v_flex()
-                                    .gap_1p5()
-                                    .pt_1()
-                                    .border_t_1()
-                                    .border_color(theme::border_subtle())
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::FONT_CAPTION))
-                                            .font_semibold()
-                                            .text_color(theme::text_muted())
-                                            .child("TAGS"),
+                                            .v_flex()
+                                            .gap_1p5()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(theme::border_subtle())
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme::FONT_CAPTION))
+                                                    .font_semibold()
+                                                    .text_color(theme::text_muted())
+                                                    .child("TAGS"),
+                                            )
+                                            .child(tags_row),
                                     )
-                                    .child(tags_row),
-                            )
-                        }),
-                ),
+                                }),
+                        ),
+                )
+                .vertical_scrollbar(&app.inspector_scroll),
         )
         .into_any_element()
 }
