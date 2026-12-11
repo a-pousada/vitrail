@@ -1,4 +1,6 @@
-use crate::{OutputAssignment, PauseRules, PlaylistConfig, ScenePropertyValue};
+use crate::{
+    OutputAssignment, PauseRules, PlaylistConfig, QualityConfig, QualityPreset, ScenePropertyValue,
+};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,6 +44,7 @@ pub struct PropertyPreset {
 #[serde(default)]
 pub struct ActiveConfig {
     pub rules: PauseRules,
+    pub quality: QualityConfig,
     pub default_assignment: OutputAssignment,
     pub per_output: BTreeMap<String, OutputAssignment>,
     pub playlists: PlaylistConfig,
@@ -49,6 +52,17 @@ pub struct ActiveConfig {
 }
 
 impl ActiveConfig {
+    pub fn effective_quality_for(&self, assignment: &OutputAssignment) -> QualityConfig {
+        if let Some(preset) = assignment.quality_override
+            && preset != QualityPreset::Custom
+        {
+            let mut q = QualityConfig::from_preset(preset);
+            q.free_vram_on_fullscreen = self.quality.free_vram_on_fullscreen;
+            q.free_vram_delay_secs = self.quality.free_vram_delay_secs;
+            return q.sanitized();
+        }
+        self.quality.clone().sanitized()
+    }
     pub fn assignment_for(&self, name: &str, description: &str) -> OutputAssignment {
         if !description.is_empty()
             && let Some(a) = self.per_output.get(description)
@@ -73,6 +87,7 @@ impl ActiveConfig {
             path: path.to_path_buf(),
             source,
         })?;
+        parsed.quality = parsed.quality.sanitized();
         parsed.default_assignment = parsed.default_assignment.sanitized();
         for assignment in parsed.per_output.values_mut() {
             *assignment = assignment.clone().sanitized();
@@ -145,11 +160,20 @@ mod tests {
                 render_scale: 0.75,
                 fps_limit: 60,
                 span_region: None,
+                quality_override: Some(QualityPreset::Eco),
             },
         );
+        cfg.quality = QualityConfig::from_preset(QualityPreset::High);
         cfg.save_atomic(&path).expect("save");
         let loaded = ActiveConfig::load_or_default(&path).expect("reload");
         assert_eq!(cfg, loaded);
+        let eff = loaded.effective_quality_for(&loaded.per_output["DP-1"]);
+        assert_eq!(eff.preset, QualityPreset::Eco);
+        assert_eq!(eff.max_texture_dim, 1024);
+        assert_eq!(
+            eff.free_vram_on_fullscreen,
+            loaded.quality.free_vram_on_fullscreen
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

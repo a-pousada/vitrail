@@ -202,6 +202,220 @@ impl FromStr for VideoFitMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QualityPreset {
+    Eco,
+    #[default]
+    Balanced,
+    High,
+    Ultra,
+    Custom,
+}
+
+impl QualityPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Eco,
+        Self::Balanced,
+        Self::High,
+        Self::Ultra,
+        Self::Custom,
+    ];
+
+    pub const PRESETS_ONLY: [Self; 4] = [Self::Eco, Self::Balanced, Self::High, Self::Ultra];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Eco => "Eco",
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn short_summary(self) -> &'static str {
+        match self {
+            Self::Eco => "75% FBO, 1024px textures, 30 FPS cap, SDR, no bloom, 35% particles",
+            Self::Balanced => {
+                "Monitor-matched FBO, 2048px textures, 60 FPS cap, SDR 1/4 bloom, 75% particles"
+            }
+            Self::High => {
+                "Monitor-matched FBO, 4096px textures, Native FPS, HDR FP16 1/4 bloom, 100% particles"
+            }
+            Self::Ultra => {
+                "Full ortho FBO, 8192px textures, Native FPS, HDR FP16 1/2 bloom, 100% particles"
+            }
+            Self::Custom => {
+                "User-customized render scale, texture cap, FPS, HDR/bloom, and particles"
+            }
+        }
+    }
+}
+
+impl fmt::Display for QualityPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eco => f.write_str("eco"),
+            Self::Balanced => f.write_str("balanced"),
+            Self::High => f.write_str("high"),
+            Self::Ultra => f.write_str("ultra"),
+            Self::Custom => f.write_str("custom"),
+        }
+    }
+}
+
+impl FromStr for QualityPreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "eco" | "low" | "battery" => Ok(Self::Eco),
+            "balanced" | "medium" | "med" | "default" => Ok(Self::Balanced),
+            "high" => Ok(Self::High),
+            "ultra" | "native" | "max" => Ok(Self::Ultra),
+            "custom" => Ok(Self::Custom),
+            other => Err(format!(
+                "unknown quality preset '{other}' (expected: eco, balanced, high, ultra, custom)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QualityConfig {
+    pub preset: QualityPreset,
+    /// Cap/match offscreen scene FBO dimensions to monitor physical output size.
+    pub match_monitor_resolution: bool,
+    /// Scale factor applied to offscreen scene FBOs (0.5..=1.0).
+    pub fbo_scale: f32,
+    /// Scale factor applied to per-layer effect ping-pong FBOs (0.5..=1.0).
+    pub effect_scale: f32,
+    /// Maximum texture dimension uploaded to GPU (512..=8192).
+    pub max_texture_dim: u32,
+    /// Upload full `.tex` mipmap chains when available (false saves ~33% texture VRAM).
+    pub mipmaps: bool,
+    /// Global FPS cap when `OutputAssignment::fps_limit == 0` (0 = native monitor VSync).
+    pub fps_cap: u16,
+    /// Use `Rgba16Float` HDR offscreen FBOs when a scene enables bloom.
+    pub hdr_fp16: bool,
+    /// Separable bloom quality (`0` = Off, `1` = Quarter-res 1/4, `2` = Half-res 1/2).
+    pub bloom_tier: u8,
+    /// Particle system max count and emission rate multiplier (0.1..=1.0).
+    pub particle_density: f32,
+    /// Release GPU textures and FBOs after remaining Paused for `free_vram_delay_secs`.
+    pub free_vram_on_fullscreen: bool,
+    /// Delay in seconds before `free_vram_on_fullscreen` releases GPU resources (1..=300).
+    pub free_vram_delay_secs: u16,
+}
+
+impl Default for QualityConfig {
+    fn default() -> Self {
+        Self::from_preset(QualityPreset::Balanced)
+    }
+}
+
+impl QualityConfig {
+    pub fn from_preset(preset: QualityPreset) -> Self {
+        match preset {
+            QualityPreset::Eco => Self {
+                preset,
+                match_monitor_resolution: true,
+                fbo_scale: 0.75,
+                effect_scale: 0.50,
+                max_texture_dim: 1024,
+                mipmaps: false,
+                fps_cap: 30,
+                hdr_fp16: false,
+                bloom_tier: 0,
+                particle_density: 0.35,
+                free_vram_on_fullscreen: true,
+                free_vram_delay_secs: 5,
+            },
+            QualityPreset::Balanced | QualityPreset::Custom => Self {
+                preset,
+                match_monitor_resolution: true,
+                fbo_scale: 1.0,
+                effect_scale: 0.75,
+                max_texture_dim: 2048,
+                mipmaps: true,
+                fps_cap: 60,
+                hdr_fp16: false,
+                bloom_tier: 1,
+                particle_density: 0.75,
+                free_vram_on_fullscreen: true,
+                free_vram_delay_secs: 10,
+            },
+            QualityPreset::High => Self {
+                preset,
+                match_monitor_resolution: true,
+                fbo_scale: 1.0,
+                effect_scale: 1.0,
+                max_texture_dim: 4096,
+                mipmaps: true,
+                fps_cap: 0,
+                hdr_fp16: true,
+                bloom_tier: 1,
+                particle_density: 1.0,
+                free_vram_on_fullscreen: false,
+                free_vram_delay_secs: 15,
+            },
+            QualityPreset::Ultra => Self {
+                preset,
+                match_monitor_resolution: false,
+                fbo_scale: 1.0,
+                effect_scale: 1.0,
+                max_texture_dim: 8192,
+                mipmaps: true,
+                fps_cap: 0,
+                hdr_fp16: true,
+                bloom_tier: 2,
+                particle_density: 1.0,
+                free_vram_on_fullscreen: false,
+                free_vram_delay_secs: 15,
+            },
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        if self.preset != QualityPreset::Custom {
+            let base = Self::from_preset(self.preset);
+            self.match_monitor_resolution = base.match_monitor_resolution;
+            self.fbo_scale = base.fbo_scale;
+            self.effect_scale = base.effect_scale;
+            self.max_texture_dim = base.max_texture_dim;
+            self.mipmaps = base.mipmaps;
+            self.fps_cap = base.fps_cap;
+            self.hdr_fp16 = base.hdr_fp16;
+            self.bloom_tier = base.bloom_tier;
+            self.particle_density = base.particle_density;
+            self.free_vram_delay_secs = self.free_vram_delay_secs.clamp(1, 300);
+            return self;
+        }
+        self.fbo_scale = if self.fbo_scale.is_finite() {
+            self.fbo_scale.clamp(0.5, 1.0)
+        } else {
+            1.0
+        };
+        self.effect_scale = if self.effect_scale.is_finite() {
+            self.effect_scale.clamp(0.5, 1.0)
+        } else {
+            0.75
+        };
+        self.max_texture_dim = self.max_texture_dim.clamp(512, 8192);
+        self.fps_cap = self.fps_cap.min(360);
+        self.bloom_tier = self.bloom_tier.min(2);
+        self.particle_density = if self.particle_density.is_finite() {
+            self.particle_density.clamp(0.1, 1.0)
+        } else {
+            0.75
+        };
+        self.free_vram_delay_secs = self.free_vram_delay_secs.clamp(1, 300);
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "kebab-case")]
 pub enum ScenePropertyValue {
@@ -340,11 +554,14 @@ pub struct OutputAssignment {
     pub wallpaper: WallpaperSpec,
     /// Internal GPU render scale in 0.25..=1.0, upscaled to native logical size via wp_viewporter.
     pub render_scale: f32,
-    /// 0 = native VSync pacing via wl_surface.frame.
+    /// 0 = native VSync pacing via wl_surface.frame (or global quality fps_cap).
     pub fps_limit: u16,
     /// Optional normalized `[x0, y0, x1, y1]` slice for multi-monitor span mode.
     #[serde(default)]
     pub span_region: Option<[f32; 4]>,
+    /// Optional per-output quality preset override (`None` inherits global `ActiveConfig::quality`).
+    #[serde(default)]
+    pub quality_override: Option<QualityPreset>,
 }
 
 impl Default for OutputAssignment {
@@ -354,6 +571,7 @@ impl Default for OutputAssignment {
             render_scale: 1.0,
             fps_limit: 0,
             span_region: None,
+            quality_override: None,
         }
     }
 }
@@ -369,6 +587,9 @@ impl OutputAssignment {
                     0.0
                 };
             }
+        }
+        if self.quality_override == Some(QualityPreset::Custom) {
+            self.quality_override = None;
         }
         match &mut self.wallpaper {
             WallpaperSpec::Procedural {
@@ -461,6 +682,8 @@ pub struct DaemonStatus {
     pub system_suspending: bool,
     pub global_paused_override: Option<bool>,
     pub rules: PauseRules,
+    #[serde(default)]
+    pub quality: QualityConfig,
     pub outputs: Vec<OutputStatus>,
     #[serde(default)]
     pub playlists: PlaylistRuntimeStatus,
@@ -544,10 +767,12 @@ mod tests {
             render_scale: 1.5,
             fps_limit: 0,
             span_region: None,
+            quality_override: Some(QualityPreset::Custom),
         }
         .sanitized();
 
         assert!((assignment.render_scale - 1.0).abs() < 1e-5);
+        assert_eq!(assignment.quality_override, None);
         match assignment.wallpaper {
             WallpaperSpec::Web {
                 entry_html, volume, ..
@@ -587,6 +812,7 @@ mod tests {
             render_scale: 1.0,
             fps_limit: 0,
             span_region: None,
+            quality_override: None,
         }
         .sanitized();
         match clamped.wallpaper {
@@ -615,5 +841,50 @@ hyprland_background_parallax = true
         assert!(!parsed.pause_on_audio);
         assert!(!parsed.pause_on_battery);
         assert_eq!(parsed.idle_timeout_secs, 0);
+    }
+
+    #[test]
+    fn quality_preset_parse_and_sanitize() {
+        assert_eq!("low".parse::<QualityPreset>().unwrap(), QualityPreset::Eco);
+        assert_eq!(
+            "medium".parse::<QualityPreset>().unwrap(),
+            QualityPreset::Balanced
+        );
+        assert_eq!(
+            "native".parse::<QualityPreset>().unwrap(),
+            QualityPreset::Ultra
+        );
+
+        let custom = QualityConfig {
+            preset: QualityPreset::Custom,
+            fbo_scale: 2.0,
+            effect_scale: f32::NAN,
+            max_texture_dim: 128,
+            fps_cap: 999,
+            bloom_tier: 9,
+            particle_density: -1.0,
+            free_vram_delay_secs: 0,
+            ..QualityConfig::default()
+        }
+        .sanitized();
+        assert!((custom.fbo_scale - 1.0).abs() < 1e-5);
+        assert!((custom.effect_scale - 0.75).abs() < 1e-5);
+        assert_eq!(custom.max_texture_dim, 512);
+        assert_eq!(custom.fps_cap, 360);
+        assert_eq!(custom.bloom_tier, 2);
+        assert!((custom.particle_density - 0.1).abs() < 1e-5);
+        assert_eq!(custom.free_vram_delay_secs, 1);
+
+        let eco = QualityConfig {
+            preset: QualityPreset::Eco,
+            free_vram_on_fullscreen: false,
+            free_vram_delay_secs: 20,
+            ..QualityConfig::from_preset(QualityPreset::Ultra)
+        }
+        .sanitized();
+        assert_eq!(eco.max_texture_dim, 1024);
+        assert_eq!(eco.fps_cap, 30);
+        assert!(!eco.free_vram_on_fullscreen);
+        assert_eq!(eco.free_vram_delay_secs, 20);
     }
 }

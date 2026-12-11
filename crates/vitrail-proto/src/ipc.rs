@@ -1,4 +1,6 @@
-use crate::{DaemonStatus, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig};
+use crate::{
+    DaemonStatus, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig, QualityConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -32,6 +34,9 @@ pub enum Request {
     },
     SetRules {
         rules: PauseRules,
+    },
+    SetQuality {
+        quality: QualityConfig,
     },
     SetGlobalOverride {
         paused: Option<bool>,
@@ -135,6 +140,15 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let decoded: Request = read_frame(&mut cursor).expect("read");
         assert_eq!(req, decoded);
+
+        let q_req = Request::SetQuality {
+            quality: QualityConfig::from_preset(crate::QualityPreset::Eco),
+        };
+        let mut q_buf = Vec::new();
+        write_frame(&mut q_buf, &q_req).expect("write quality");
+        let mut q_cur = Cursor::new(q_buf);
+        let q_dec: Request = read_frame(&mut q_cur).expect("read quality");
+        assert_eq!(q_req, q_dec);
     }
 
     #[test]
