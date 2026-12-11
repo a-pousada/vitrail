@@ -1,5 +1,5 @@
 [Unit]
-Description=Vitrail Wayland/X11 Wallpaper Daemon
+Description=Vitrail Wayland/X11 Live Wallpaper Daemon
 Documentation=https://github.com/a-pousada/vitrail
 PartOf=graphical-session.target
 After=graphical-session.target

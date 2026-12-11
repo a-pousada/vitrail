@@ -22,6 +22,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
+            cx.set_app_identity(theme::APP_ID, theme::APP_NAME);
             gpui_kit::init(cx);
             theme::install_vitrail_theme(cx);
 
@@ -39,6 +40,12 @@ fn main() {
                     size(px(1360.0), px(860.0)),
                     cx,
                 ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(theme::APP_NAME.into()),
+                    ..TitlebarOptions::default()
+                }),
+                app_id: Some(theme::APP_ID.to_string()),
+                icon: theme::window_icon_rgba(),
                 ..WindowOptions::default()
             };
 

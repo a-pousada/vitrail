@@ -8927,6 +8927,7 @@ dependencies = [
  "anyhow",
  "directories",
  "gpui-kit",
+ "image",
  "smol",
  "tracing",
  "tracing-subscriber",

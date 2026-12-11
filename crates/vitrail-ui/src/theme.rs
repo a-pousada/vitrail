@@ -301,8 +301,25 @@ pub fn lucide(name: LucideIcon, size_px: f32, color: Hsla) -> Icon {
         .text_color(color)
 }
 
-/// Faceted stained-glass prism "V" ("Vitrail") brand mark SVG (optical small-size mono variant).
-pub const VITRAIL_LOGO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none"><path d="M 60 104 L 166 104 L 242 235.6 L 189 327.4 Z" fill="currentColor" fill-opacity="0.90"/><path d="M 346 104 L 452 104 L 323 327.4 L 270 235.6 Z" fill="currentColor" fill-opacity="0.64"/><path d="M 256 247.4 L 309 339.2 L 256 431.0 L 203 339.2 Z" fill="currentColor" fill-opacity="0.78"/><path d="M 256 73.5 L 311 128.5 L 256 223.8 L 201 128.5 Z" fill="currentColor"/></svg>"#;
+/// Canonical desktop / Wayland `app_id` & X11 `WM_CLASS` (matches `vitrail.desktop`).
+pub const APP_ID: &str = "vitrail";
+pub const APP_NAME: &str = "Vitrail";
+
+/// Faceted stained-glass prism "V" ("Vitrail") symbolic SVG from canonical `packaging/icons/`.
+pub const VITRAIL_LOGO_SVG: &[u8] = include_bytes!("../../../packaging/icons/vitrail-symbolic.svg");
+
+/// Embedded 128x128 RGBA app icon for X11 `_NET_WM_ICON` (Wayland resolves `Icon=vitrail` via `app_id`).
+pub fn window_icon_rgba() -> Option<Arc<image::RgbaImage>> {
+    static WINDOW_ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
+    WINDOW_ICON
+        .get_or_init(|| {
+            let bytes = include_bytes!("../../../packaging/icons/vitrail-128.png");
+            image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                .ok()
+                .map(|img| Arc::new(img.into_rgba8()))
+        })
+        .clone()
+}
 
 /// Full-color Cathedral Glass brand mark rasterized from `assets/brand/vitrail-mark.svg`.
 pub fn brand_logo_color(size_px: f32) -> impl IntoElement {

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vitrail
+GenericName=Live Wallpaper Engine
+Comment=Native Wayland and X11 live wallpaper engine
+Exec=vitrail
+Icon=vitrail
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=wallpaper;live;wayland;hyprland;steam;workshop;
+StartupNotify=true
+StartupWMClass=vitrail
