@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust-checks:
+    name: Rust (fmt, clippy, test, desktop, design rules)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            cmake \
+            desktop-file-utils \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libclang-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libgl-dev \
+            libpulse-dev \
+            libsqlite3-dev \
+            libswresample-dev \
+            libswscale-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Clippy
+        run: cargo clippy --workspace --exclude vitrail-web-helper --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace --exclude vitrail-web-helper
+
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/desktop/vitrail.desktop
+
+      - name: Enforce zero-emoji and zero-hardcoded-colors rules
+        run: |
+          if grep -rnIP '[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}\x{2B00}-\x{2BFF}\x{1F000}-\x{1F2FF}]' \
+            README.md CONTRIBUTING.md SECURITY.md docs/ specs/ crates/vitrail-ui/ packaging/; then
+            echo "Error: Unicode emojis are forbidden in this repository." >&2
+            exit 1
+          fi
+          if grep -rnE '\b(rgb|rgba|hsla)\s*\(' crates/vitrail-ui/src/ | grep -v 'theme.rs'; then
+            echo "Error: Hardcoded colors are forbidden outside crates/vitrail-ui/src/theme.rs." >&2
+            exit 1
+          fi
+
+  license-deny:
+    name: License & dependency audit (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+  nix-check:
+    name: Nix flake check & build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Configure Cachix (vitrail)
+        uses: cachix/cachix-action@v15
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME || 'vitrail' }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Run nix flake check
+        run: nix flake check --print-build-logs
+
+      - name: Verify headless vitrail-daemon package
+        run: nix build .#vitrail-daemon --no-link --print-build-logs

@@ -1,0 +1,418 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override for dry-run build (e.g. 0.1.0); defaults to Cargo.toml"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  NFPM_VERSION: "2.41.3"
+
+jobs:
+  resolve-version:
+    name: Resolve and verify version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse version
+        id: ver
+        run: |
+          CARGO_VER="$(sed -nE '0,/^version = "([^"]+)"/s//\1/p' Cargo.toml)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
+              echo "Error: Git tag v${TAG_VER} does not match Cargo.toml workspace version ${CARGO_VER}." >&2
+              echo "Run ./scripts/release.sh ${TAG_VER} --tag first." >&2
+              exit 1
+            fi
+            echo "version=${TAG_VER}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            VER="${{ inputs.version }}"
+            VER="${VER:-$CARGO_VER}"
+            echo "version=${VER}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-arch:
+    name: Build Arch Linux tarball (x86_64)
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel \
+            clang \
+            cmake \
+            desktop-file-utils \
+            ffmpeg \
+            fontconfig \
+            freetype2 \
+            git \
+            libpulse \
+            libx11 \
+            libxcb \
+            libxcursor \
+            libxi \
+            libxkbcommon \
+            libxkbcommon-x11 \
+            pkgconf \
+            rust \
+            sqlite \
+            tar \
+            vulkan-headers \
+            vulkan-icd-loader \
+            wayland \
+            zstd
+
+      - uses: actions/checkout@v4
+
+      - name: Build release binaries
+        run: |
+          cargo build --locked --release --bin vitrail --bin vitraild --bin vitrailctl
+
+      - name: Validate desktop entry and stage Arch tarball
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          desktop-file-validate packaging/desktop/vitrail.desktop
+
+          STAGE="vitrail-v${VERSION}-x86_64-archlinux"
+          rm -rf "$STAGE" dist
+          mkdir -p "$STAGE" dist
+
+          install -Dm755 target/release/vitrail "$STAGE/usr/bin/vitrail"
+          install -Dm755 target/release/vitraild "$STAGE/usr/bin/vitraild"
+          install -Dm755 target/release/vitrailctl "$STAGE/usr/bin/vitrailctl"
+          install -Dm644 packaging/systemd/vitraild.service \
+            "$STAGE/usr/lib/systemd/user/vitraild.service"
+          install -Dm644 packaging/desktop/vitrail.desktop \
+            "$STAGE/usr/share/applications/vitrail.desktop"
+          install -Dm644 packaging/icons/vitrail.svg \
+            "$STAGE/usr/share/icons/hicolor/scalable/apps/vitrail.svg"
+          install -Dm644 packaging/icons/vitrail-symbolic.svg \
+            "$STAGE/usr/share/icons/hicolor/symbolic/apps/vitrail-symbolic.svg"
+          install -Dm644 packaging/icons/vitrail-128.png \
+            "$STAGE/usr/share/icons/hicolor/128x128/apps/vitrail.png"
+          install -Dm644 packaging/icons/vitrail-256.png \
+            "$STAGE/usr/share/icons/hicolor/256x256/apps/vitrail.png"
+          install -Dm644 LICENSE "$STAGE/usr/share/licenses/vitrail/LICENSE"
+
+          tar --zstd -cf "dist/${STAGE}.tar.zst" "$STAGE"
+          ls -lh "dist/${STAGE}.tar.zst"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archlinux-x86_64
+          path: dist/vitrail-v*-x86_64-archlinux.tar.zst
+
+  build-deb:
+    name: Build .deb (${{ matrix.distro }})
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu24.04
+            image: ubuntu:24.04
+            avcodec: libavcodec60
+            avformat: libavformat60
+            avutil: libavutil58
+            swscale: libswscale7
+            swresample: libswresample4
+          - distro: debian13
+            image: debian:trixie-slim
+            avcodec: libavcodec61
+            avformat: libavformat61
+            avutil: libavutil59
+            swscale: libswscale8
+            swresample: libswresample5
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - name: Install native build dependencies and Rust
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            desktop-file-utils \
+            git \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libclang-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libgl-dev \
+            libpulse-dev \
+            libsqlite3-dev \
+            libswresample-dev \
+            libswscale-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          curl -sSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin nfpm
+
+      - uses: actions/checkout@v4
+
+      - name: Build release binaries
+        run: |
+          cargo build --locked --release --bin vitrail --bin vitraild --bin vitrailctl
+
+      - name: Package .deb via nFPM
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          RELEASE: "1"
+          NFPM_ARCH: amd64
+          BIN_DIR: target/release
+          DEB_AVCODEC_PKG: ${{ matrix.avcodec }}
+          DEB_AVFORMAT_PKG: ${{ matrix.avformat }}
+          DEB_AVUTIL_PKG: ${{ matrix.avutil }}
+          DEB_SWSCALE_PKG: ${{ matrix.swscale }}
+          DEB_SWRESAMPLE_PKG: ${{ matrix.swresample }}
+        run: |
+          desktop-file-validate packaging/desktop/vitrail.desktop
+          mkdir -p dist
+          OUT="dist/vitrail_${VERSION}_${{ matrix.distro }}_amd64.deb"
+          nfpm package --config packaging/nfpm.yaml --packager deb --target "$OUT"
+          dpkg-deb --info "$OUT"
+          dpkg-deb --contents "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.distro }}-amd64
+          path: dist/*.deb
+
+  build-rpm:
+    name: Build .rpm (Fedora 42)
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: fedora:42
+    steps:
+      - name: Install native build dependencies and Rust
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            ca-certificates \
+            clang \
+            clang-devel \
+            cmake \
+            curl \
+            desktop-file-utils \
+            ffmpeg-free-devel \
+            fontconfig-devel \
+            freetype-devel \
+            gcc \
+            gcc-c++ \
+            git \
+            libX11-devel \
+            libXcursor-devel \
+            libXi-devel \
+            libxcb-devel \
+            libxkbcommon-devel \
+            libxkbcommon-x11-devel \
+            mesa-libGL-devel \
+            pkgconf-pkg-config \
+            pulseaudio-libs-devel \
+            rpm \
+            sqlite-devel \
+            tar \
+            vulkan-headers \
+            vulkan-loader-devel \
+            wayland-devel
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          curl -sSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /usr/local/bin nfpm
+
+      - uses: actions/checkout@v4
+
+      - name: Build release binaries
+        run: |
+          cargo build --locked --release --bin vitrail --bin vitraild --bin vitrailctl
+
+      - name: Package .rpm via nFPM
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          RELEASE: "1.fc42"
+          NFPM_ARCH: x86_64
+          BIN_DIR: target/release
+          DEB_AVCODEC_PKG: unused
+          DEB_AVFORMAT_PKG: unused
+          DEB_AVUTIL_PKG: unused
+          DEB_SWSCALE_PKG: unused
+          DEB_SWRESAMPLE_PKG: unused
+        run: |
+          desktop-file-validate packaging/desktop/vitrail.desktop
+          mkdir -p dist
+          OUT="dist/vitrail-${VERSION}-1.fc42.x86_64.rpm"
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target "$OUT"
+          rpm -qip "$OUT"
+          rpm -qlp "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-fedora42-x86_64
+          path: dist/*.rpm
+
+  build-nix:
+    name: Build Nix flake and push to Cachix
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Configure Cachix (vitrail)
+        uses: cachix/cachix-action@v15
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME || 'vitrail' }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build vitrail and vitrail-daemon via Nix
+        run: |
+          nix build .#vitrail .#vitrail-daemon --print-build-logs
+
+  release:
+    name: Publish GitHub Release
+    needs: [resolve-version, build-arch, build-deb, build-rpm, build-nix]
+    if: needs.resolve-version.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      arch_sha256: ${{ steps.checksums.outputs.arch_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        id: checksums
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          ARCH_TARBALL="vitrail-v${VERSION}-x86_64-archlinux.tar.zst"
+          ARCH_SHA="$(awk -v f="$ARCH_TARBALL" '$2 == f { print $1 }' SHA256SUMS)"
+          if [ -z "$ARCH_SHA" ]; then
+            echo "Error: missing checksum for ${ARCH_TARBALL}" >&2
+            exit 1
+          fi
+          echo "arch_sha256=${ARCH_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+  publish-aur:
+    name: Publish vitrail-bin to AUR
+    needs: [resolve-version, release]
+    if: needs.resolve-version.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Check AUR_SSH_PRIVATE_KEY secret
+        id: aur-check
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "AUR_SSH_PRIVATE_KEY not configured; skipping AUR publish cleanly."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.aur-check.outputs.enabled == 'true'
+
+      - name: Push updated PKGBUILD and .SRCINFO to AUR (vitrail-bin)
+        if: steps.aur-check.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          ARCH_SHA256: ${{ needs.release.outputs.arch_sha256 }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME || 'Vitrail Release Bot' }}
+          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL || 'release-bot@users.noreply.github.com' }}
+        run: |
+          pacman -Sy --noconfirm --needed git openssh pacman-contrib base-devel
+
+          mkdir -p /root/.ssh
+          chmod 700 /root/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /root/.ssh/id_aur
+          chmod 600 /root/.ssh/id_aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> /root/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i /root/.ssh/id_aur -o IdentitiesOnly=yes"
+
+          useradd -m builder
+          git clone ssh://aur@aur.archlinux.org/vitrail-bin.git /tmp/aur-repo
+          cp packaging/aur/vitrail-bin/PKGBUILD /tmp/aur-repo/PKGBUILD
+          cp packaging/aur/vitrail-bin/vitrail.install /tmp/aur-repo/vitrail.install
+
+          sed -i -E "s/^pkgver=.*/pkgver=${VERSION}/" /tmp/aur-repo/PKGBUILD
+          sed -i -E "s/^pkgrel=.*/pkgrel=1/" /tmp/aur-repo/PKGBUILD
+          sed -i -E "s/^sha256sums=.*/sha256sums=('${ARCH_SHA256}')/" /tmp/aur-repo/PKGBUILD
+
+          chown -R builder:builder /tmp/aur-repo
+          su - builder -c "cd /tmp/aur-repo && makepkg --printsrcinfo > .SRCINFO"
+
+          cd /tmp/aur-repo
+          git config user.name "$AUR_GIT_NAME"
+          git config user.email "$AUR_GIT_EMAIL"
+          git add PKGBUILD vitrail.install .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR repository already up to date for v${VERSION}."
+          else
+            git commit -m "Update vitrail-bin to v${VERSION}"
+            git push origin master
+          fi

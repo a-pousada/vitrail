@@ -1,0 +1,58 @@
+# Maintainer: a-pousada <https://github.com/a-pousada/vitrail>
+pkgname=vitrail-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust live wallpaper engine for Wayland and Linux (pre-built Arch binary)"
+arch=('x86_64')
+url="https://github.com/a-pousada/vitrail"
+license=('AGPL-3.0-or-later')
+provides=('vitrail')
+conflicts=('vitrail')
+depends=(
+  'ffmpeg'
+  'fontconfig'
+  'freetype2'
+  'libpulse'
+  'libx11'
+  'libxcb'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'openssl'
+  'sqlite'
+  'vulkan-icd-loader'
+  'wayland'
+)
+optdepends=(
+  'hyprland: Native Hyprland IPC pause & cursor tracking'
+  'sway: Native Sway IPC pause & cursor tracking'
+  'niri: Native Niri IPC pause tracking'
+  'xdg-desktop-portal: Native desktop portal integration'
+)
+install=vitrail.install
+source=("vitrail-v${pkgver}-x86_64-archlinux.tar.zst::${url}/releases/download/v${pkgver}/vitrail-v${pkgver}-x86_64-archlinux.tar.zst")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/vitrail-v${pkgver}-x86_64-archlinux"
+
+  install -Dm755 "usr/bin/vitrail" "${pkgdir}/usr/bin/vitrail"
+  install -Dm755 "usr/bin/vitraild" "${pkgdir}/usr/bin/vitraild"
+  install -Dm755 "usr/bin/vitrailctl" "${pkgdir}/usr/bin/vitrailctl"
+
+  install -Dm644 "usr/lib/systemd/user/vitraild.service" \
+    "${pkgdir}/usr/lib/systemd/user/vitraild.service"
+  install -Dm644 "usr/share/applications/vitrail.desktop" \
+    "${pkgdir}/usr/share/applications/vitrail.desktop"
+  install -Dm644 "usr/share/icons/hicolor/scalable/apps/vitrail.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/vitrail.svg"
+  install -Dm644 "usr/share/icons/hicolor/symbolic/apps/vitrail-symbolic.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/symbolic/apps/vitrail-symbolic.svg"
+  install -Dm644 "usr/share/icons/hicolor/128x128/apps/vitrail.png" \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/vitrail.png"
+  install -Dm644 "usr/share/icons/hicolor/256x256/apps/vitrail.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/vitrail.png"
+  install -Dm644 "usr/share/licenses/vitrail/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

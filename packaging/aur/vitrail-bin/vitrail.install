@@ -1,0 +1,19 @@
+post_install() {
+  cat <<'EOF'
+==> Vitrail installed.
+==> To start the background wallpaper daemon automatically with your graphical session:
+      systemctl --user daemon-reload
+      systemctl --user enable --now vitraild.service
+==> Launch the desktop manager with:
+      vitrail
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Vitrail upgraded.
+==> Reload and restart the user daemon if it is running:
+      systemctl --user daemon-reload
+      systemctl --user try-restart vitraild.service
+EOF
+}

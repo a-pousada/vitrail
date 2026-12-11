@@ -1,0 +1,100 @@
+name: vitrail
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${VERSION}"
+release: "${RELEASE}"
+section: utils
+priority: optional
+maintainer: "a-pousada <https://github.com/a-pousada/vitrail>"
+description: |
+  Native Rust live wallpaper engine for Wayland and Linux.
+  Includes the headless background daemon (vitraild), GPUI desktop manager (vitrail),
+  CLI controller (vitrailctl), systemd user unit, desktop entry, and hicolor icons.
+vendor: Vitrail
+homepage: "https://github.com/a-pousada/vitrail"
+license: "AGPL-3.0-or-later"
+
+contents:
+  - src: "${BIN_DIR}/vitrail"
+    dst: /usr/bin/vitrail
+    file_info:
+      mode: 0755
+  - src: "${BIN_DIR}/vitraild"
+    dst: /usr/bin/vitraild
+    file_info:
+      mode: 0755
+  - src: "${BIN_DIR}/vitrailctl"
+    dst: /usr/bin/vitrailctl
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/vitraild.service
+    dst: /usr/lib/systemd/user/vitraild.service
+    file_info:
+      mode: 0644
+  - src: packaging/desktop/vitrail.desktop
+    dst: /usr/share/applications/vitrail.desktop
+    file_info:
+      mode: 0644
+  - src: packaging/icons/vitrail.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/vitrail.svg
+    file_info:
+      mode: 0644
+  - src: packaging/icons/vitrail-symbolic.svg
+    dst: /usr/share/icons/hicolor/symbolic/apps/vitrail-symbolic.svg
+    file_info:
+      mode: 0644
+  - src: packaging/icons/vitrail-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/vitrail.png
+    file_info:
+      mode: 0644
+  - src: packaging/icons/vitrail-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/vitrail.png
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/vitrail/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+
+overrides:
+  deb:
+    depends:
+      - "${DEB_AVCODEC_PKG}"
+      - "${DEB_AVFORMAT_PKG}"
+      - "${DEB_AVUTIL_PKG}"
+      - "${DEB_SWSCALE_PKG}"
+      - "${DEB_SWRESAMPLE_PKG}"
+      - libfontconfig1
+      - libfreetype6
+      - libpulse0
+      - libsqlite3-0
+      - libvulkan1
+      - libwayland-client0
+      - libx11-6
+      - libxcb1
+      - libxcursor1
+      - libxi6
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+  rpm:
+    depends:
+      - "(libavcodec-free or ffmpeg-libs)"
+      - "(libavformat-free or ffmpeg-libs)"
+      - "(libavutil-free or ffmpeg-libs)"
+      - "(libswscale-free or ffmpeg-libs)"
+      - "(libswresample-free or ffmpeg-libs)"
+      - fontconfig
+      - freetype
+      - libX11
+      - libXcursor
+      - libXi
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - pulseaudio-libs
+      - sqlite-libs
+      - vulkan-loader
+      - wayland-libs-client

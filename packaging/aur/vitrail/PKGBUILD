@@ -1,0 +1,85 @@
+# Maintainer: a-pousada <https://github.com/a-pousada/vitrail>
+pkgname=vitrail
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust live wallpaper engine for Wayland and Linux"
+arch=('x86_64' 'aarch64')
+url="https://github.com/a-pousada/vitrail"
+license=('AGPL-3.0-or-later')
+depends=(
+  'ffmpeg'
+  'fontconfig'
+  'freetype2'
+  'libpulse'
+  'libx11'
+  'libxcb'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'openssl'
+  'sqlite'
+  'vulkan-icd-loader'
+  'wayland'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'cmake'
+  'pkgconf'
+  'rust'
+  'vulkan-headers'
+)
+optdepends=(
+  'gtk4-layer-shell: Optional Web wallpaper helper (vitrail-web-helper)'
+  'webkitgtk-6.0: Optional Web wallpaper helper (vitrail-web-helper)'
+  'hyprland: Native Hyprland IPC pause & cursor tracking'
+  'sway: Native Sway IPC pause & cursor tracking'
+  'niri: Native Niri IPC pause tracking'
+  'xdg-desktop-portal: Native desktop portal integration'
+)
+install=vitrail.install
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin vitrail --bin vitraild --bin vitrailctl
+  if pkg-config --exists gtk4-layer-shell-0 webkitgtk-6.0; then
+    cargo build --frozen --release --bin vitrail-web-helper
+  fi
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -Dm755 "target/release/vitrail" "${pkgdir}/usr/bin/vitrail"
+  install -Dm755 "target/release/vitraild" "${pkgdir}/usr/bin/vitraild"
+  install -Dm755 "target/release/vitrailctl" "${pkgdir}/usr/bin/vitrailctl"
+  if [ -x "target/release/vitrail-web-helper" ]; then
+    install -Dm755 "target/release/vitrail-web-helper" "${pkgdir}/usr/bin/vitrail-web-helper"
+  fi
+
+  install -Dm644 "packaging/systemd/vitraild.service" \
+    "${pkgdir}/usr/lib/systemd/user/vitraild.service"
+  install -Dm644 "packaging/desktop/vitrail.desktop" \
+    "${pkgdir}/usr/share/applications/vitrail.desktop"
+  install -Dm644 "packaging/icons/vitrail.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/vitrail.svg"
+  install -Dm644 "packaging/icons/vitrail-symbolic.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/symbolic/apps/vitrail-symbolic.svg"
+  install -Dm644 "packaging/icons/vitrail-128.png" \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/vitrail.png"
+  install -Dm644 "packaging/icons/vitrail-256.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/vitrail.png"
+  install -Dm644 "LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
