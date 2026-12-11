@@ -1,11 +1,13 @@
 use crate::CompositorPolicySource;
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use vitrail_proto::{OutputPowerPolicy, PauseRules};
 
@@ -267,6 +269,7 @@ pub struct HyprlandPolicyState {
     endpoints: Option<HyprlandEndpoints>,
     version_label: String,
     pub snapshot: HyprlandSnapshot,
+    cursor_cache: Arc<Mutex<Option<(Instant, HyprCursorPos)>>>,
 }
 
 impl HyprlandPolicyState {
@@ -294,6 +297,7 @@ impl HyprlandPolicyState {
             endpoints,
             version_label,
             snapshot,
+            cursor_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -316,7 +320,18 @@ impl CompositorPolicySource for HyprlandPolicyState {
 
     fn query_cursor_normalized(&self, output_name: &str) -> Option<[f32; 2]> {
         let ep = self.endpoints.as_ref()?;
-        let cursor = query_cursor_pos(&ep.command_socket).ok()?;
+        let cursor = {
+            let mut guard = self.cursor_cache.lock();
+            if let Some((at, ref pos)) = *guard
+                && at.elapsed() < Duration::from_millis(14)
+            {
+                pos.clone()
+            } else {
+                let fresh = query_cursor_pos(&ep.command_socket).ok()?;
+                *guard = Some((Instant::now(), fresh.clone()));
+                fresh
+            }
+        };
         self.snapshot.normalize_cursor(output_name, cursor)
     }
 }

@@ -31,12 +31,13 @@ use vitrail_platform::x11::{X11AppState, X11Event};
 use vitrail_platform::{CompositorPolicySource, OutputMetrics, PlatformEvent};
 use vitrail_proto::{
     ActiveConfig, CursorTrackingMode, DaemonEvent, DaemonStatus, OutputAssignment,
-    OutputPowerPolicy, OutputStatus, OutputTarget, Request, Response, WallpaperSpec,
-    default_config_path, default_socket_path, read_frame, send_request, write_frame,
+    OutputPowerPolicy, OutputStatus, OutputTarget, PauseRules, QualityConfig, Request, Response,
+    WallpaperSpec, default_config_path, default_socket_path, read_frame, send_request, write_frame,
 };
 use vitrail_render::{
-    DemandAudioMonitor, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface, ProceduralWallpaper,
+    AudioMonitorLease, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface, ProceduralWallpaper,
     SceneWallpaper, SharedVideoPool, VideoWallpaper, WallpaperInstance,
+    configure_vulkan_loader_env, trim_allocator_memory,
 };
 use web_host::WebHelperController;
 
@@ -148,6 +149,8 @@ struct RenderOutput {
     backend: OutputRenderBackend,
     assignment: OutputAssignment,
     policy: OutputPowerPolicy,
+    paused_since: Option<Instant>,
+    vram_unloaded_while_paused: bool,
     frame_callback_pending: bool,
     throttle_timer_scheduled: bool,
     force_redraw: bool,
@@ -170,6 +173,7 @@ fn create_wgpu_wallpaper_instance(
     spec: &WallpaperSpec,
     video_pool: &SharedVideoPool,
     dmabuf_nv12: bool,
+    quality: &QualityConfig,
 ) -> Box<dyn WallpaperInstance> {
     match spec {
         WallpaperSpec::Procedural { .. } => Box::new(ProceduralWallpaper::from_spec(spec)),
@@ -183,7 +187,7 @@ fn create_wgpu_wallpaper_instance(
                 Box::new(ProceduralWallpaper::from_spec(&WallpaperSpec::default()))
             }
         },
-        WallpaperSpec::Scene { .. } => match SceneWallpaper::from_spec(spec, video_pool) {
+        WallpaperSpec::Scene { .. } => match SceneWallpaper::from_spec(spec, video_pool, quality) {
             Ok(s) => Box::new(s),
             Err(err) => {
                 warn!(%err, "failed to create SceneWallpaper; falling back to procedural");
@@ -196,12 +200,39 @@ fn create_wgpu_wallpaper_instance(
     }
 }
 
+fn query_demand_cursor_ctx(
+    rules: &PauseRules,
+    compositor: &ActiveCompositor,
+    display: &DisplayBackend,
+    output_name: &str,
+) -> Option<(CursorTrackingMode, [f32; 2])> {
+    if !rules.hyprland_background_parallax {
+        return None;
+    }
+    if compositor.is_hyprland() {
+        return compositor
+            .query_cursor_normalized(output_name)
+            .map(|p| (CursorTrackingMode::HyprlandDemandSocket, p));
+    }
+    if compositor.supports_socket_cursor() {
+        return compositor
+            .query_cursor_normalized(output_name)
+            .map(|p| (CursorTrackingMode::CompositorSocket, p));
+    }
+    if let DisplayBackend::X11(x11) = display {
+        return x11
+            .query_cursor_normalized(output_name)
+            .map(|p| (CursorTrackingMode::DirectX11, p));
+    }
+    None
+}
+
 struct DaemonState {
     // CRITICAL SAFETY ORDER: `render_outputs` and `gpu` MUST be declared before `display`
     // so `wgpu::Surface`s and `WebHelperController`s are dropped before Wayland/X11 connections.
     render_outputs: HashMap<OutputKey, RenderOutput>,
     gpu: Option<GpuContext>,
-    web_audio_monitor: DemandAudioMonitor,
+    web_audio_lease: AudioMonitorLease,
     video_pool: SharedVideoPool,
     display: DisplayBackend,
     compositor: ActiveCompositor,
@@ -228,6 +259,15 @@ impl DaemonState {
             self.gpu = Some(GpuContext::new(None)?);
         }
         Ok(self.gpu.as_ref().expect("gpu initialized"))
+    }
+
+    fn reclaim_unused_memory(&self) {
+        self.video_pool.prune_dead_caches();
+        if let Some(gpu) = &self.gpu {
+            gpu.prune_dead_caches();
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        trim_allocator_memory();
     }
 
     fn effective_policy(&self, output_name: &str) -> OutputPowerPolicy {
@@ -262,27 +302,12 @@ impl DaemonState {
     }
 
     fn query_demand_cursor(&self, output_name: &str) -> Option<(CursorTrackingMode, [f32; 2])> {
-        if !self.config.rules.hyprland_background_parallax {
-            return None;
-        }
-        if self.compositor.is_hyprland() {
-            return self
-                .compositor
-                .query_cursor_normalized(output_name)
-                .map(|p| (CursorTrackingMode::HyprlandDemandSocket, p));
-        }
-        if self.compositor.supports_socket_cursor() {
-            return self
-                .compositor
-                .query_cursor_normalized(output_name)
-                .map(|p| (CursorTrackingMode::CompositorSocket, p));
-        }
-        if let DisplayBackend::X11(x11) = &self.display {
-            return x11
-                .query_cursor_normalized(output_name)
-                .map(|p| (CursorTrackingMode::DirectX11, p));
-        }
-        None
+        query_demand_cursor_ctx(
+            &self.config.rules,
+            &self.compositor,
+            &self.display,
+            output_name,
+        )
     }
 
     fn build_status(&self) -> DaemonStatus {
@@ -318,15 +343,14 @@ impl DaemonState {
                     ),
                     OutputRenderBackend::Web { .. } => {
                         let phys = metrics.physical_size(ro.assignment.render_scale);
-                        let fps_est = if matches!(
+                        let eff_q = self.config.effective_quality_for(&ro.assignment);
+                        let fps_est = match Self::effective_fps_cap(
                             ro.policy,
-                            OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                            ro.assignment.fps_limit,
+                            eff_q.fps_cap,
                         ) {
-                            0.0
-                        } else if ro.assignment.fps_limit > 0 {
-                            ro.assignment.fps_limit as f32
-                        } else {
-                            (metrics.refresh_millihz as f32) / 1000.0
+                            Some(cap) => cap as f32,
+                            None => (metrics.refresh_millihz as f32) / 1000.0,
                         };
                         let path_name = if is_wayland {
                             "webkitgtk-layer-shell".to_string()
@@ -385,6 +409,7 @@ impl DaemonState {
             system_suspending: self.system_suspending,
             global_paused_override: self.global_paused_override,
             rules: self.config.rules.clone(),
+            quality: self.config.quality.clone(),
             outputs,
             playlists: self
                 .playlists
@@ -520,6 +545,7 @@ impl DaemonState {
         let assignment = self
             .config
             .assignment_for(&metrics.name, &metrics.description);
+        let eff_quality = self.config.effective_quality_for(&assignment);
         let policy = self.effective_policy(&metrics.name);
         let paused = matches!(
             policy,
@@ -528,8 +554,9 @@ impl DaemonState {
 
         // Branch A: On-demand WebKitGTK Web wallpaper helper.
         if matches!(assignment.wallpaper, WallpaperSpec::Web { .. }) {
-            let fps_hint = Self::effective_fps_cap(policy, assignment.fps_limit)
-                .unwrap_or_else(|| ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16);
+            let fps_hint =
+                Self::effective_fps_cap(policy, assignment.fps_limit, eff_quality.fps_cap)
+                    .unwrap_or_else(|| ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16);
 
             if let Some(ro) = self.render_outputs.get_mut(key)
                 && let OutputRenderBackend::Web { host } = &mut ro.backend
@@ -540,6 +567,12 @@ impl DaemonState {
                 host.set_fps_hint(fps_hint);
                 ro.assignment = assignment;
                 ro.policy = policy;
+                if paused {
+                    ro.paused_since.get_or_insert_with(Instant::now);
+                } else {
+                    ro.paused_since = None;
+                    ro.vram_unloaded_while_paused = false;
+                }
                 return;
             }
 
@@ -553,6 +586,9 @@ impl DaemonState {
                 && let OutputRenderBackend::Wgpu { instance, .. } = &mut old.backend
             {
                 instance.release_gpu_resources();
+            }
+            if was_wgpu {
+                self.reclaim_unused_memory();
             }
 
             match (&mut self.display, key) {
@@ -582,6 +618,8 @@ impl DaemonState {
                             backend: OutputRenderBackend::Web { host },
                             assignment,
                             policy,
+                            paused_since: paused.then(Instant::now),
+                            vram_unloaded_while_paused: false,
                             frame_callback_pending: false,
                             throttle_timer_scheduled: false,
                             force_redraw: false,
@@ -617,6 +655,7 @@ impl DaemonState {
             DisplayBackend::Wayland(wl) => wl.supports_dmabuf_nv12(),
             DisplayBackend::X11(_) => false,
         };
+        let mut switched_wgpu_instance = false;
         if let Some(ro) = self.render_outputs.get_mut(key) {
             if let OutputRenderBackend::Wgpu {
                 gpu_surface,
@@ -629,13 +668,22 @@ impl DaemonState {
                         &assignment.wallpaper,
                         &self.video_pool,
                         dmabuf_nv12,
+                        &eff_quality,
                     );
                     instance.update_media_state(&self.last_media);
+                    switched_wgpu_instance = true;
                 } else {
                     instance.apply_spec(&assignment.wallpaper);
+                    instance.apply_quality(&eff_quality);
                 }
                 ro.assignment = assignment.clone();
                 ro.policy = policy;
+                if paused {
+                    ro.paused_since.get_or_insert_with(Instant::now);
+                } else {
+                    ro.paused_since = None;
+                    ro.vram_unloaded_while_paused = false;
+                }
                 instance.set_paused(paused);
                 ro.force_redraw = true;
                 if let Some(gpu) = &self.gpu {
@@ -668,6 +716,7 @@ impl DaemonState {
                 &assignment.wallpaper,
                 &self.video_pool,
                 dmabuf_nv12,
+                &eff_quality,
             );
             instance.set_paused(paused);
             instance.update_media_state(&self.last_media);
@@ -677,6 +726,7 @@ impl DaemonState {
                 logical = ?metrics.logical_size,
                 physical = ?physical_size,
                 scale = metrics.scale_factor(),
+                quality = %eff_quality.preset,
                 "bound output surface to wgpu renderer"
             );
 
@@ -689,6 +739,8 @@ impl DaemonState {
                     },
                     assignment,
                     policy,
+                    paused_since: paused.then(Instant::now),
+                    vram_unloaded_while_paused: false,
                     frame_callback_pending: false,
                     throttle_timer_scheduled: false,
                     force_redraw: true,
@@ -700,26 +752,27 @@ impl DaemonState {
             );
         }
 
+        if switched_wgpu_instance {
+            self.reclaim_unused_memory();
+        }
         self.render_or_schedule_output(key);
     }
 
-    fn effective_fps_cap(policy: OutputPowerPolicy, assignment_cap: u16) -> Option<u16> {
+    fn effective_fps_cap(
+        policy: OutputPowerPolicy,
+        assignment_cap: u16,
+        quality_cap: u16,
+    ) -> Option<u16> {
+        let combined = match (assignment_cap > 0, quality_cap > 0) {
+            (true, true) => Some(assignment_cap.min(quality_cap)),
+            (true, false) => Some(assignment_cap),
+            (false, true) => Some(quality_cap),
+            (false, false) => None,
+        };
         match policy {
             OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended => Some(0),
-            OutputPowerPolicy::Throttled { fps } => {
-                if assignment_cap > 0 {
-                    Some(fps.min(assignment_cap))
-                } else {
-                    Some(fps)
-                }
-            }
-            OutputPowerPolicy::Active => {
-                if assignment_cap > 0 {
-                    Some(assignment_cap)
-                } else {
-                    None
-                }
-            }
+            OutputPowerPolicy::Throttled { fps } => Some(combined.map_or(fps, |c| fps.min(c))),
+            OutputPowerPolicy::Active => combined,
         }
     }
 
@@ -732,7 +785,6 @@ impl DaemonState {
         };
         let (direct_pointer_inside, direct_pointer_norm) = self.display.direct_pointer(key);
         let new_policy = self.effective_policy(&metrics.name);
-        let demand_cursor = self.query_demand_cursor(&metrics.name);
         let is_wayland = self.display.is_wayland();
 
         let Some(ro) = self.render_outputs.get_mut(key) else {
@@ -758,9 +810,15 @@ impl DaemonState {
 
         if paused {
             instance.set_paused(true);
+            ro.paused_since.get_or_insert_with(Instant::now);
             ro.estimated_fps = 0.0;
             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
             return;
+        }
+        ro.paused_since = None;
+        if ro.vram_unloaded_while_paused {
+            ro.vram_unloaded_while_paused = false;
+            ro.force_redraw = true;
         }
         instance.set_paused(false);
 
@@ -793,7 +851,9 @@ impl DaemonState {
         }
         ro.force_redraw = false;
 
-        if let Some(cap) = Self::effective_fps_cap(new_policy, ro.assignment.fps_limit)
+        let quality_fps_cap = self.config.effective_quality_for(&ro.assignment).fps_cap;
+        if let Some(cap) =
+            Self::effective_fps_cap(new_policy, ro.assignment.fps_limit, quality_fps_cap)
             && cap > 0
         {
             let min_interval = Duration::from_secs_f64(1.0 / (cap as f64));
@@ -830,7 +890,12 @@ impl DaemonState {
             };
             ro.last_pointer = direct_pointer_norm;
             direct_pointer_norm
-        } else if let Some((mode, p)) = demand_cursor {
+        } else if let Some((mode, p)) = query_demand_cursor_ctx(
+            &self.config.rules,
+            &self.compositor,
+            &self.display,
+            &metrics.name,
+        ) {
             ro.cursor_tracking_mode = mode;
             ro.last_pointer = p;
             p
@@ -955,9 +1020,9 @@ impl DaemonState {
             }
         }
 
-        self.web_audio_monitor.set_active(any_web_needs_audio);
+        self.web_audio_lease.set_active(any_web_needs_audio);
         if any_web_needs_audio {
-            let spectrum = self.web_audio_monitor.snapshot();
+            let spectrum = self.web_audio_lease.snapshot();
             for ro in self.render_outputs.values_mut() {
                 if let OutputRenderBackend::Web { host } = &mut ro.backend
                     && !matches!(
@@ -982,6 +1047,37 @@ impl DaemonState {
         }
     }
 
+    fn check_fullscreen_vram_unload(&mut self) {
+        let mut unloaded_any = false;
+        for ro in self.render_outputs.values_mut() {
+            if !matches!(
+                ro.policy,
+                OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+            ) || ro.vram_unloaded_while_paused
+            {
+                continue;
+            }
+            let eff_q = self.config.effective_quality_for(&ro.assignment);
+            if !eff_q.free_vram_on_fullscreen {
+                continue;
+            }
+            let delay = Duration::from_secs(eff_q.free_vram_delay_secs.max(1) as u64);
+            if ro
+                .paused_since
+                .is_some_and(|since| since.elapsed() >= delay)
+                && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
+            {
+                instance.release_gpu_resources();
+                ro.vram_unloaded_while_paused = true;
+                unloaded_any = true;
+            }
+        }
+        if unloaded_any {
+            info!("released paused wallpaper GPU resources to save VRAM (free_vram_on_fullscreen)");
+            self.reclaim_unused_memory();
+        }
+    }
+
     fn refresh_all_policies(&mut self) {
         let keys = self.display.output_keys();
         for key in keys {
@@ -997,14 +1093,21 @@ impl DaemonState {
             let should_kick = if let Some(ro) = self.render_outputs.get_mut(&key) {
                 let prev = ro.policy;
                 ro.policy = new_policy;
+                let eff_q = self.config.effective_quality_for(&ro.assignment);
                 match &mut ro.backend {
                     OutputRenderBackend::Wgpu { instance, .. } => {
                         if paused {
                             instance.set_paused(true);
+                            ro.paused_since.get_or_insert_with(Instant::now);
                             ro.estimated_fps = 0.0;
                             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
                             false
                         } else {
+                            ro.paused_since = None;
+                            if ro.vram_unloaded_while_paused {
+                                ro.vram_unloaded_while_paused = false;
+                                ro.force_redraw = true;
+                            }
                             instance.set_paused(false);
                             matches!(
                                 prev,
@@ -1015,12 +1118,20 @@ impl DaemonState {
                     OutputRenderBackend::Web { host } => {
                         host.set_paused(paused);
                         if paused {
+                            ro.paused_since.get_or_insert_with(Instant::now);
                             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
+                        } else {
+                            ro.paused_since = None;
+                            ro.vram_unloaded_while_paused = false;
                         }
-                        let fps_hint = Self::effective_fps_cap(new_policy, ro.assignment.fps_limit)
-                            .unwrap_or_else(|| {
-                                ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16
-                            });
+                        let fps_hint = Self::effective_fps_cap(
+                            new_policy,
+                            ro.assignment.fps_limit,
+                            eff_q.fps_cap,
+                        )
+                        .unwrap_or_else(|| {
+                            ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16
+                        });
                         host.set_fps_hint(fps_hint);
                         false
                     }
@@ -1072,7 +1183,7 @@ impl DaemonState {
             PlatformEvent::PrepareForSleep(gate) => {
                 info!("draining all GPU surfaces and stopping web helpers before system suspend");
                 self.system_suspending = true;
-                self.web_audio_monitor.set_active(false);
+                self.web_audio_lease.set_active(false);
                 for ro in self.render_outputs.values_mut() {
                     match &mut ro.backend {
                         OutputRenderBackend::Wgpu { instance, .. } => {
@@ -1190,6 +1301,7 @@ impl DaemonState {
                     warn!(%err, "failed to persist active.toml");
                 }
                 self.apply_config_to_outputs();
+                self.reclaim_unused_memory();
                 Response::Ack
             }
             Request::ClearOutput { target } => {
@@ -1263,6 +1375,7 @@ impl DaemonState {
                 if let Err(err) = self.config.save_atomic(&self.config_path) {
                     warn!(%err, "failed to persist active.toml");
                 }
+                self.reclaim_unused_memory();
                 self.broadcast_status();
                 Response::Ack
             }
@@ -1279,6 +1392,38 @@ impl DaemonState {
                     warn!(%err, "failed to persist active.toml");
                 }
                 self.refresh_all_policies();
+                Response::Ack
+            }
+            Request::SetQuality { quality } => {
+                let next_global = quality.sanitized();
+                // Pre-release GPU resources across ALL outputs whose texture cap, mipmaps, or
+                // FBO format changes BEFORE uploading new textures so VRAM never double-peaks.
+                let mut released_any = false;
+                for ro in self.render_outputs.values_mut() {
+                    let prev_q = self.config.effective_quality_for(&ro.assignment);
+                    let mut preview_cfg = self.config.clone();
+                    preview_cfg.quality = next_global.clone();
+                    let next_q = preview_cfg.effective_quality_for(&ro.assignment);
+                    let needs_gpu_reset = prev_q.max_texture_dim != next_q.max_texture_dim
+                        || prev_q.mipmaps != next_q.mipmaps
+                        || prev_q.hdr_fp16 != next_q.hdr_fp16
+                        || (prev_q.bloom_tier == 0) != (next_q.bloom_tier == 0);
+                    if needs_gpu_reset
+                        && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
+                    {
+                        instance.release_gpu_resources();
+                        released_any = true;
+                    }
+                }
+                self.config.quality = next_global;
+                if released_any {
+                    self.reclaim_unused_memory();
+                }
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.apply_config_to_outputs();
+                self.reclaim_unused_memory();
                 Response::Ack
             }
             Request::SetGlobalOverride { paused } => {
@@ -1379,7 +1524,7 @@ impl DaemonState {
 
     fn shutdown_cleanly(&mut self) {
         info!("shutting down vitraild cleanly");
-        self.web_audio_monitor.set_active(false);
+        self.web_audio_lease.set_active(false);
         for ro in self.render_outputs.values_mut() {
             match &mut ro.backend {
                 OutputRenderBackend::Wgpu { instance, .. } => {
@@ -1437,6 +1582,10 @@ fn bind_ipc_socket(socket_path: &Path) -> Result<UnixListener> {
 }
 
 fn main() -> Result<()> {
+    // Configure Vulkan ICD loader before spawning threads or initializing wgpu so
+    // software ICDs (lavapipe/dzn/gfxstream + libLLVM) stay unmapped when hardware GPU exists.
+    configure_vulkan_loader_env();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1570,7 +1719,7 @@ fn main() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("registering signal source: {e}"))?;
 
-    // Lightweight 1 Hz telemetry + battery status check + playlist scheduler tick.
+    // Lightweight 1 Hz timer: battery check + fullscreen VRAM unload + playlist tick + telemetry.
     loop_handle
         .insert_source(
             Timer::from_duration(Duration::from_secs(1)),
@@ -1580,6 +1729,7 @@ fn main() -> Result<()> {
                     state.on_battery = bat;
                     state.refresh_all_policies();
                 }
+                state.check_fullscreen_vram_unload();
                 let global_paused = state.session_locked
                     || state.system_suspending
                     || state.global_paused_override == Some(true);
@@ -1614,7 +1764,7 @@ fn main() -> Result<()> {
                     state.tick_web_helpers();
                     TimeoutAction::ToDuration(Duration::from_millis(33))
                 } else {
-                    state.web_audio_monitor.set_active(false);
+                    state.web_audio_lease.set_active(false);
                     TimeoutAction::ToDuration(Duration::from_millis(250))
                 }
             },
@@ -1623,11 +1773,13 @@ fn main() -> Result<()> {
 
     let initial_idle_secs = config.rules.idle_timeout_secs;
     let initial_on_battery = is_on_battery();
+    let video_pool = SharedVideoPool::new();
+    let web_audio_lease = video_pool.audio_monitor().lease();
     let mut state = DaemonState {
         render_outputs: HashMap::new(),
         gpu: None,
-        web_audio_monitor: DemandAudioMonitor::new(),
-        video_pool: SharedVideoPool::new(),
+        web_audio_lease,
+        video_pool,
         display,
         compositor,
         config_path,
