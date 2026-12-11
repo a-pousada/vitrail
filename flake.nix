@@ -109,6 +109,7 @@
                 pkgs.mold
                 pkgs.patchelf
                 pkgs.rustPlatform.bindgenHook
+                pkgs.vulkan-headers
                 pkgs.vulkan-tools
                 pkgs.wayland-utils
               ]

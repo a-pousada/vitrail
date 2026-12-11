@@ -8859,14 +8859,18 @@ name = "vitrail-render"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "blake3",
  "bytemuck",
+ "cc",
  "cosmic-text",
  "directories",
  "ffmpeg-the-third",
+ "libc",
  "libpulse-binding",
  "libpulse-simple-binding",
  "parking_lot",
+ "pkg-config",
  "pollster",
  "raw-window-handle",
  "rquickjs",
@@ -8877,6 +8881,7 @@ dependencies = [
  "vitrail-proto",
  "vitrail-shader",
  "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]

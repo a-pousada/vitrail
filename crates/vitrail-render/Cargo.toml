@@ -9,11 +9,13 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ash.workspace = true
 blake3.workspace = true
 bytemuck.workspace = true
 cosmic-text.workspace = true
 directories.workspace = true
 ffmpeg-the-third.workspace = true
+libc.workspace = true
 libpulse-binding.workspace = true
 libpulse-simple-binding.workspace = true
 parking_lot.workspace = true
@@ -27,3 +29,8 @@ vitrail-format.workspace = true
 vitrail-proto.workspace = true
 vitrail-shader.workspace = true
 wgpu.workspace = true
+wgpu-hal.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true

@@ -6,12 +6,14 @@ let
   inherit (pkgs) lib;
 
   wgslFilter = path: _type: builtins.match ".*\\.wgsl$" path != null;
+  cFilter = path: _type: builtins.match ".*\\.c$" path != null;
   brandAssetFilter = path: _type: builtins.match ".*assets/brand/.*\\.png$" path != null;
   src = lib.cleanSourceWith {
     src = ../.;
     filter =
       path: type:
       (wgslFilter path type)
+      || (cFilter path type)
       || (brandAssetFilter path type)
       || (craneLib.filterCargoSources path type);
   };
@@ -75,6 +77,7 @@ let
       mold
       patchelf
       makeWrapper
+      vulkan-headers
       rustPlatform.bindgenHook
     ];
 
