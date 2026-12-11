@@ -26,7 +26,11 @@ pub fn render_diagnostics_content(
         (
             theme::status_ok(),
             format!("Daemon PID {}", st.pid),
-            st.compositor.clone(),
+            format!(
+                "{} · Quality: {}",
+                st.compositor,
+                st.quality.preset.display_name()
+            ),
         )
     } else {
         (
@@ -47,11 +51,14 @@ pub fn render_diagnostics_content(
                 OutputPowerPolicy::Paused => (theme::text_muted(), "Paused".to_string()),
                 OutputPowerPolicy::Suspended => (theme::status_warn(), "Suspended".to_string()),
             };
-            let backend_label = match &out.video_backend {
+            let mut backend_label = match &out.video_backend {
                 Some(dec) => format!("Video ({dec})"),
                 None if !out.presentation_path.is_empty() => out.presentation_path.clone(),
                 None => "wgpu".to_string(),
             };
+            if let Some(q_override) = out.assignment.quality_override {
+                backend_label.push_str(&format!(" · {}", q_override.display_name()));
+            }
             let active_title = app.resolve_wallpaper_title(&out.assignment.wallpaper);
 
             outputs_col = outputs_col.child(

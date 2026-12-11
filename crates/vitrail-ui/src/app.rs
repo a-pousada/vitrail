@@ -32,8 +32,8 @@ use vitrail_format::properties::{
     ProjectPropertyDef, ProjectPropertyKind, default_property_map, parse_project_properties,
 };
 use vitrail_proto::{
-    DaemonStatus, OutputAssignment, OutputTarget, PauseRules, Request, ScenePropertyValue,
-    VideoFitMode, WallpaperSpec, default_socket_path,
+    DaemonStatus, OutputAssignment, OutputTarget, PauseRules, QualityConfig, Request,
+    ScenePropertyValue, VideoFitMode, WallpaperSpec, default_socket_path,
 };
 use vitrail_steam::WorkshopWallpaperType;
 
@@ -1522,6 +1522,10 @@ impl VitrailApp {
         send_command_async(self.socket_path.clone(), Request::SetRules { rules });
     }
 
+    pub(crate) fn push_quality(&self, quality: QualityConfig) {
+        send_command_async(self.socket_path.clone(), Request::SetQuality { quality });
+    }
+
     pub(crate) fn select_target(
         &mut self,
         target: OutputTarget,
@@ -2049,6 +2053,11 @@ impl Render for VitrailApp {
             .as_ref()
             .map(|s| s.rules.clone())
             .unwrap_or_default();
+        let quality = self
+            .status
+            .as_ref()
+            .map(|s| s.quality.clone())
+            .unwrap_or_default();
 
         let sidebar = render_sidebar(self, cx);
         let show_library_inspector = self.inspector_open
@@ -2061,7 +2070,7 @@ impl Render for VitrailApp {
                 self.render_library_zone(window, cx).into_any_element()
             }
             ActiveTab::Workshop => self.render_workshop_tab(window, cx).into_any_element(),
-            ActiveTab::Rules => render_rules_tab(self, rules, cx).into_any_element(),
+            ActiveTab::Rules => render_rules_tab(self, rules, quality, cx).into_any_element(),
             ActiveTab::Playlists => render_playlists_tab(self, cx).into_any_element(),
         };
 

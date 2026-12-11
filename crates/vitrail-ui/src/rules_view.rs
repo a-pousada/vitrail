@@ -8,7 +8,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use vitrail_proto::{PauseRules, ProceduralPreset, WallpaperSpec};
+use vitrail_proto::{PauseRules, ProceduralPreset, QualityConfig, QualityPreset, WallpaperSpec};
 
 struct ColorThemePreset {
     name: &'static str,
@@ -39,11 +39,12 @@ const COLOR_THEMES: [ColorThemePreset; 4] = [
     },
 ];
 
-/// Renders the `Rules` tab (Hyprland & Power Policy + Procedural Shader Studio)
+/// Renders the `Rules` tab (Wallpaper Quality + Hyprland & Power Policy + Procedural Shader Studio)
 /// aligned with Vitrail's obsidian dark-glass theme.
 pub fn render_rules_tab(
     app: &VitrailApp,
     rules: PauseRules,
+    quality: QualityConfig,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
     let (
@@ -82,6 +83,502 @@ pub fn render_rules_tab(
     let rules_fullscreen = rules.clone();
     let rules_maximize = rules.clone();
     let rules_parallax = rules.clone();
+
+    let app_for_quality_preset = cx.entity().clone();
+    let quality_for_preset = quality.clone();
+    let quality_preset_items = QualityPreset::ALL
+        .into_iter()
+        .map(|preset| SegmentedItem {
+            id: SharedString::from(format!("rules-quality-preset-{preset}")),
+            value: preset,
+            label: SharedString::from(preset.display_name()),
+            icon: None,
+        })
+        .collect();
+    let quality_preset_segmented = primitives::segmented_control(
+        quality_preset_items,
+        &quality.preset,
+        26.0,
+        move |preset, _, cx| {
+            let next = if preset == QualityPreset::Custom {
+                let mut q = quality_for_preset.clone();
+                q.preset = QualityPreset::Custom;
+                q
+            } else {
+                QualityConfig::from_preset(preset)
+            };
+            app_for_quality_preset.update(cx, |this, cx| {
+                this.push_quality(next.clone());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_fps_cap = cx.entity().clone();
+    let quality_for_fps_cap = quality.clone();
+    let current_fps_cap = match quality.fps_cap {
+        0 => 0u16,
+        1..=45 => 30u16,
+        46..=90 => 60u16,
+        _ => 120u16,
+    };
+    let fps_cap_items = [30u16, 60, 120, 0]
+        .into_iter()
+        .map(|fps| SegmentedItem {
+            id: SharedString::from(format!("rules-quality-fps-{fps}")),
+            value: fps,
+            label: SharedString::from(if fps == 0 {
+                "Native".to_string()
+            } else {
+                format!("{fps} FPS")
+            }),
+            icon: None,
+        })
+        .collect();
+    let fps_cap_segmented =
+        primitives::segmented_control(fps_cap_items, &current_fps_cap, 26.0, move |fps, _, cx| {
+            let mut next = quality_for_fps_cap.clone();
+            next.fps_cap = fps;
+            next.preset = QualityPreset::Custom;
+            app_for_fps_cap.update(cx, |this, cx| {
+                this.push_quality(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+
+    let app_for_max_tex = cx.entity().clone();
+    let quality_for_max_tex = quality.clone();
+    let current_max_tex = if quality.max_texture_dim <= 1024 {
+        1024u32
+    } else if quality.max_texture_dim <= 2048 {
+        2048u32
+    } else if quality.max_texture_dim <= 4096 {
+        4096u32
+    } else {
+        8192u32
+    };
+    let max_tex_items = [(1024u32, "1K"), (2048, "2K"), (4096, "4K"), (8192, "8K")]
+        .into_iter()
+        .map(|(dim, label)| SegmentedItem {
+            id: SharedString::from(format!("rules-quality-tex-{dim}")),
+            value: dim,
+            label: SharedString::from(label),
+            icon: None,
+        })
+        .collect();
+    let max_tex_segmented =
+        primitives::segmented_control(max_tex_items, &current_max_tex, 26.0, move |dim, _, cx| {
+            let mut next = quality_for_max_tex.clone();
+            next.max_texture_dim = dim;
+            next.preset = QualityPreset::Custom;
+            app_for_max_tex.update(cx, |this, cx| {
+                this.push_quality(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+
+    let app_for_fbo = cx.entity().clone();
+    let quality_for_fbo = quality.clone();
+    let current_fbo_bucket: u8 = if !quality.match_monitor_resolution {
+        3
+    } else if quality.fbo_scale <= 0.62 {
+        0
+    } else if quality.fbo_scale <= 0.88 {
+        1
+    } else {
+        2
+    };
+    let fbo_items = [(0u8, "50%"), (1, "75%"), (2, "100%"), (3, "Ortho 4K")]
+        .into_iter()
+        .map(|(bucket, label)| SegmentedItem {
+            id: SharedString::from(format!("rules-quality-fbo-{bucket}")),
+            value: bucket,
+            label: SharedString::from(label),
+            icon: None,
+        })
+        .collect();
+    let fbo_segmented = primitives::segmented_control(
+        fbo_items,
+        &current_fbo_bucket,
+        26.0,
+        move |bucket, _, cx| {
+            let mut next = quality_for_fbo.clone();
+            match bucket {
+                0 => {
+                    next.match_monitor_resolution = true;
+                    next.fbo_scale = 0.50;
+                }
+                1 => {
+                    next.match_monitor_resolution = true;
+                    next.fbo_scale = 0.75;
+                }
+                2 => {
+                    next.match_monitor_resolution = true;
+                    next.fbo_scale = 1.0;
+                }
+                _ => {
+                    next.match_monitor_resolution = false;
+                    next.fbo_scale = 1.0;
+                }
+            }
+            next.preset = QualityPreset::Custom;
+            app_for_fbo.update(cx, |this, cx| {
+                this.push_quality(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_bloom = cx.entity().clone();
+    let quality_for_bloom = quality.clone();
+    let current_bloom_bucket: u8 = if quality.bloom_tier == 0 {
+        0
+    } else if !quality.hdr_fp16 {
+        1
+    } else if quality.bloom_tier >= 2 {
+        3
+    } else {
+        2
+    };
+    let bloom_items = [(0u8, "Off"), (1, "SDR 1/4"), (2, "HDR 1/4"), (3, "HDR 1/2")]
+        .into_iter()
+        .map(|(bucket, label)| SegmentedItem {
+            id: SharedString::from(format!("rules-quality-bloom-{bucket}")),
+            value: bucket,
+            label: SharedString::from(label),
+            icon: None,
+        })
+        .collect();
+    let bloom_segmented = primitives::segmented_control(
+        bloom_items,
+        &current_bloom_bucket,
+        26.0,
+        move |bucket, _, cx| {
+            let mut next = quality_for_bloom.clone();
+            match bucket {
+                0 => {
+                    next.hdr_fp16 = false;
+                    next.bloom_tier = 0;
+                }
+                1 => {
+                    next.hdr_fp16 = false;
+                    next.bloom_tier = 1;
+                }
+                2 => {
+                    next.hdr_fp16 = true;
+                    next.bloom_tier = 1;
+                }
+                _ => {
+                    next.hdr_fp16 = true;
+                    next.bloom_tier = 2;
+                }
+            }
+            next.preset = QualityPreset::Custom;
+            app_for_bloom.update(cx, |this, cx| {
+                this.push_quality(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_particles = cx.entity().clone();
+    let quality_for_particles = quality.clone();
+    let current_particle_bucket: u32 = if quality.particle_density <= 0.55 {
+        35
+    } else if quality.particle_density <= 0.88 {
+        75
+    } else {
+        100
+    };
+    let particle_items = [35u32, 75, 100]
+        .into_iter()
+        .map(|pct| SegmentedItem {
+            id: SharedString::from(format!("rules-quality-particles-{pct}")),
+            value: pct,
+            label: SharedString::from(format!("{pct}%")),
+            icon: None,
+        })
+        .collect();
+    let particle_segmented = primitives::segmented_control(
+        particle_items,
+        &current_particle_bucket,
+        26.0,
+        move |pct, _, cx| {
+            let mut next = quality_for_particles.clone();
+            next.particle_density = pct as f32 / 100.0;
+            next.preset = QualityPreset::Custom;
+            app_for_particles.update(cx, |this, cx| {
+                this.push_quality(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_override = cx.entity().clone();
+    let current_override = app.editing_assignment.quality_override;
+    let override_items = [
+        (None, "Global"),
+        (Some(QualityPreset::Eco), "Eco"),
+        (Some(QualityPreset::Balanced), "Balanced"),
+        (Some(QualityPreset::High), "High"),
+        (Some(QualityPreset::Ultra), "Ultra"),
+    ]
+    .into_iter()
+    .map(|(val, label)| SegmentedItem {
+        id: SharedString::from(match val {
+            None => "rules-quality-override-global".to_string(),
+            Some(p) => format!("rules-quality-override-{p}"),
+        }),
+        value: val,
+        label: SharedString::from(label),
+        icon: None,
+    })
+    .collect();
+    let override_segmented = primitives::segmented_control(
+        override_items,
+        &current_override,
+        26.0,
+        move |val, _, cx| {
+            app_for_override.update(cx, |this, cx| {
+                this.editing_assignment.quality_override = val;
+                this.push_assignment();
+                cx.notify();
+            });
+        },
+    );
+
+    let quality_for_mipmaps = quality.clone();
+    let quality_for_vram = quality.clone();
+
+    let quality_card =
+        div()
+            .v_flex()
+            .gap_4()
+            .p_5()
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(theme::bg_rail())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(primitives::section_header(
+                "WALLPAPER QUALITY",
+                Some(LucideIcon::SlidersHorizontal),
+                None,
+                None,
+            ))
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Global Profile"),
+                            )
+                            .child(quality_preset_segmented),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(quality.preset.short_summary()),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Target FPS Cap"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Global pacing ceiling when output FPS limit is unset."),
+                            ),
+                    )
+                    .child(fps_cap_segmented),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Max Texture Cap"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Downscale oversized scene textures before GPU upload."),
+                            ),
+                    )
+                    .child(max_tex_segmented),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Scene FBO Resolution"),
+                            )
+                            .child(
+                                div().text_xs().text_color(theme::text_muted()).child(
+                                    "Match monitor physical size or keep native scene ortho.",
+                                ),
+                            ),
+                    )
+                    .child(fbo_segmented),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Bloom & HDR"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("SDR Rgba8Unorm vs FP16 HDR and bloom resolution."),
+                            ),
+                    )
+                    .child(bloom_segmented),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Particle Density"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Scale active particle budgets and emission rates."),
+                            ),
+                    )
+                    .child(particle_segmented),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(rule_switch_row(
+                        "rule-quality-mipmaps",
+                        "Texture Mipmaps",
+                        "Disable mipmap chains to save roughly 33% texture VRAM.",
+                        quality.mipmaps,
+                        cx.listener(move |this, checked, _, cx| {
+                            let mut next = quality_for_mipmaps.clone();
+                            next.mipmaps = *checked;
+                            next.preset = QualityPreset::Custom;
+                            this.push_quality(next.sanitized());
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(rule_switch_row(
+                "rule-quality-free-vram",
+                "Unload VRAM When Fullscreen",
+                "Release GPU textures and FBOs after remaining paused behind fullscreen windows.",
+                quality.free_vram_on_fullscreen,
+                cx.listener(move |this, checked, _, cx| {
+                    let mut next = quality_for_vram.clone();
+                    next.free_vram_on_fullscreen = *checked;
+                    this.push_quality(next.sanitized());
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Selected Target Override"),
+                            )
+                            .child(div().text_xs().text_color(theme::text_muted()).child(
+                                "Override global quality for the currently selected monitor.",
+                            )),
+                    )
+                    .child(override_segmented),
+            );
 
     let app_for_throttle = cx.entity().clone();
     let rules_for_throttle = rules.clone();
@@ -491,9 +988,10 @@ pub fn render_rules_tab(
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("Control power-saving pause policies, render scaling, and native WGSL presets."),
+                                        .child("Control wallpaper quality profiles, power-saving pause policies, render scaling, and native WGSL presets."),
                                 ),
                         )
+                        .child(quality_card)
                         .child(policy_card)
                         .child(procedural_card),
                 ),
