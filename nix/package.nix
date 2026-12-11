@@ -5,9 +5,14 @@
 let
   inherit (pkgs) lib;
 
+  cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+  version = cargoToml.workspace.package.version;
+
   wgslFilter = path: _type: builtins.match ".*\\.wgsl$" path != null;
   cFilter = path: _type: builtins.match ".*\\.c$" path != null;
   brandAssetFilter = path: _type: builtins.match ".*assets/brand/.*\\.png$" path != null;
+  packagingFilter =
+    path: _type: builtins.match ".*packaging/(desktop|icons|systemd)/.*" path != null;
   src = lib.cleanSourceWith {
     src = ../.;
     filter =
@@ -15,6 +20,7 @@ let
       (wgslFilter path type)
       || (cFilter path type)
       || (brandAssetFilter path type)
+      || (packagingFilter path type)
       || (craneLib.filterCargoSources path type);
   };
 
@@ -65,10 +71,9 @@ let
   );
 
   commonArgs = {
-    inherit src;
+    inherit src version;
     strictDeps = true;
     pname = "vitrail";
-    version = "0.1.0";
 
     nativeBuildInputs = with pkgs; [
       pkg-config
@@ -77,6 +82,7 @@ let
       mold
       patchelf
       makeWrapper
+      desktop-file-utils
       vulkan-headers
       rustPlatform.bindgenHook
     ];
@@ -99,15 +105,22 @@ let
       doCheck = false;
 
       postInstall = ''
-        install -Dm644 /dev/stdin "$out/share/applications/vitrail.desktop" <<'EOF'
-        [Desktop Entry]
-        Type=Application
-        Name=Vitrail
-        Comment=Native Wayland Live Wallpaper Engine
-        Exec=vitrail
-        Terminal=false
-        Categories=Utility;DesktopSettings;
-        EOF
+        install -Dm644 packaging/desktop/vitrail.desktop "$out/share/applications/vitrail.desktop"
+        desktop-file-validate "$out/share/applications/vitrail.desktop"
+
+        install -Dm644 packaging/icons/vitrail.svg \
+          "$out/share/icons/hicolor/scalable/apps/vitrail.svg"
+        install -Dm644 packaging/icons/vitrail-symbolic.svg \
+          "$out/share/icons/hicolor/symbolic/apps/vitrail-symbolic.svg"
+        install -Dm644 packaging/icons/vitrail-128.png \
+          "$out/share/icons/hicolor/128x128/apps/vitrail.png"
+        install -Dm644 packaging/icons/vitrail-256.png \
+          "$out/share/icons/hicolor/256x256/apps/vitrail.png"
+
+        install -Dm644 packaging/systemd/vitraild.service \
+          "$out/share/systemd/user/vitraild.service"
+        substituteInPlace "$out/share/systemd/user/vitraild.service" \
+          --replace-fail "ExecStart=/usr/bin/vitraild" "ExecStart=$out/bin/vitraild"
       '';
 
       # Patch ELF DT_RUNPATH directly for dlopen()-loaded Wayland/Vulkan/XKB libs
@@ -134,9 +147,44 @@ let
 
       meta = with lib; {
         description = "Native Rust live wallpaper engine for Wayland/Linux";
+        homepage = "https://github.com/a-pousada/vitrail";
         license = licenses.agpl3Plus;
         platforms = platforms.linux;
         mainProgram = "vitrail";
+      };
+    }
+  );
+
+  vitrail-daemon = craneLib.buildPackage (
+    commonArgs
+    // {
+      inherit cargoArtifacts;
+      pname = "vitrail-daemon";
+      doCheck = false;
+      cargoExtraArgs = "--package vitrail-daemon --package vitrail-cli";
+
+      postInstall = ''
+        install -Dm644 packaging/systemd/vitraild.service \
+          "$out/share/systemd/user/vitraild.service"
+        substituteInPlace "$out/share/systemd/user/vitraild.service" \
+          --replace-fail "ExecStart=/usr/bin/vitraild" "ExecStart=$out/bin/vitraild"
+      '';
+
+      postFixup = ''
+        rpath="${lib.makeLibraryPath runtimeLibs}:/run/opengl-driver/lib"
+        for bin in "$out/bin/vitraild" "$out/bin/vitrailctl"; do
+          if [ -f "$bin" ]; then
+            patchelf --add-rpath "$rpath" "$bin"
+          fi
+        done
+      '';
+
+      meta = with lib; {
+        description = "Headless Vitrail Wayland/X11 live wallpaper daemon and CLI";
+        homepage = "https://github.com/a-pousada/vitrail";
+        license = licenses.agpl3Plus;
+        platforms = platforms.linux;
+        mainProgram = "vitraild";
       };
     }
   );
@@ -144,6 +192,7 @@ in
 {
   inherit
     vitrail
+    vitrail-daemon
     cargoArtifacts
     runtimeLibs
     webHelperLibs
@@ -173,15 +222,13 @@ in
     );
 
     vitrail-fmt = craneLib.cargoFmt {
-      inherit src;
+      inherit src version;
       pname = "vitrail";
-      version = "0.1.0";
     };
 
     vitrail-deny = craneLib.cargoDeny {
-      inherit src;
+      inherit src version;
       pname = "vitrail";
-      version = "0.1.0";
     };
   };
 }

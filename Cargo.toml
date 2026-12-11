@@ -18,6 +18,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
+description = "Clean-room, GPU-native live wallpaper engine for Wayland and Linux"
+repository = "https://github.com/a-pousada/vitrail"
+keywords = ["wallpaper", "wayland", "hyprland", "wgpu", "vulkan"]
+categories = ["multimedia::video", "rendering", "gui"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

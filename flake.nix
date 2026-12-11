@@ -1,6 +1,13 @@
 {
   description = "Vitrail — Native Rust live wallpaper engine for Wayland/Linux (AGPL-3.0)";
 
+  nixConfig = {
+    extra-substituters = [ "https://vitrail.cachix.org" ];
+    extra-trusted-public-keys = [
+      "vitrail.cachix.org-1:uRUKhVSpnBR0igdbR9MSzrBqFE2+qwwfbMNAOfLSIFo="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     crane.url = "github:ipetkov/crane";
@@ -66,6 +73,7 @@
         {
           default = built.vitrail;
           vitrail = built.vitrail;
+          vitrail-daemon = built.vitrail-daemon;
           deps = built.cargoArtifacts;
         }
       );
@@ -108,6 +116,7 @@
                 pkgs.clang
                 pkgs.mold
                 pkgs.patchelf
+                pkgs.desktop-file-utils
                 pkgs.rustPlatform.bindgenHook
                 pkgs.vulkan-headers
                 pkgs.vulkan-tools

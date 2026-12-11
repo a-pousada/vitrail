@@ -523,9 +523,15 @@ pub struct SceneGeneral {
     pub nearz: f32,
     #[serde(default = "default_farz")]
     pub farz: f32,
-    #[serde(deserialize_with = "deserialize_vec3_or_default_ambient", default = "default_ambient")]
+    #[serde(
+        deserialize_with = "deserialize_vec3_or_default_ambient",
+        default = "default_ambient"
+    )]
     pub ambientcolor: [f32; 3],
-    #[serde(deserialize_with = "deserialize_vec3_or_default_skylight", default = "default_skylight")]
+    #[serde(
+        deserialize_with = "deserialize_vec3_or_default_skylight",
+        default = "default_skylight"
+    )]
     pub skylightcolor: [f32; 3],
     #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
     pub fogcolor: [f32; 3],
@@ -650,7 +656,10 @@ pub struct SceneCameraKeyframe {
     pub eye: [f32; 3],
     #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
     pub center: [f32; 3],
-    #[serde(deserialize_with = "deserialize_vec3_or_default_up", default = "default_up")]
+    #[serde(
+        deserialize_with = "deserialize_vec3_or_default_up",
+        default = "default_up"
+    )]
     pub up: [f32; 3],
 }
 
@@ -681,7 +690,10 @@ pub struct SceneCamera {
     pub eye: [f32; 3],
     #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
     pub center: [f32; 3],
-    #[serde(deserialize_with = "deserialize_vec3_or_default_up", default = "default_up")]
+    #[serde(
+        deserialize_with = "deserialize_vec3_or_default_up",
+        default = "default_up"
+    )]
     pub up: [f32; 3],
     #[serde(default = "default_fov")]
     pub fov: f32,
@@ -727,7 +739,10 @@ pub struct SceneLight {
     pub origin: [f32; 3],
     #[serde(deserialize_with = "deserialize_vec3_or_default_zero", default)]
     pub angles: [f32; 3],
-    #[serde(deserialize_with = "deserialize_vec3_or_default_one", default = "default_white")]
+    #[serde(
+        deserialize_with = "deserialize_vec3_or_default_one",
+        default = "default_white"
+    )]
     pub color: [f32; 3],
     #[serde(default = "default_fbo_scale")]
     pub intensity: f32,
