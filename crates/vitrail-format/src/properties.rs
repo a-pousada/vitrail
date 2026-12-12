@@ -148,11 +148,13 @@ pub fn parse_project_properties_str(raw: &str) -> Result<Vec<ProjectPropertyDef>
                 } else {
                     1.0
                 };
+                let (lo, hi) = if max >= min { (min, max) } else { (max, min) };
+                let hi = if hi > lo { hi } else { lo + 1.0 };
                 ProjectPropertyKind::Slider {
-                    min,
-                    max: if max > min { max } else { min + 1.0 },
+                    min: lo,
+                    max: hi,
                     step,
-                    default: default.clamp(min, if max > min { max } else { min + 1.0 }),
+                    default: default.clamp(lo, hi),
                 }
             }
             "bool" | "checkbox" => {
@@ -254,5 +256,28 @@ mod tests {
         assert_eq!(defs[0].key, "schemecolor");
         assert_eq!(defs[1].key, "speed");
         assert_eq!(defs[2].key, "rain_toggle");
+    }
+
+    #[test]
+    fn normalizes_inverted_slider_min_max_without_clamping_default_to_bound() {
+        let json = r#"{
+            "general": {
+                "properties": {
+                    "eyemaxdistance": { "order": 1, "text": "Eye Max Distance", "type": "slider", "min": 100, "max": -100, "value": 10 }
+                }
+            }
+        }"#;
+        let defs = parse_project_properties_str(json).unwrap();
+        assert_eq!(defs.len(), 1);
+        match &defs[0].kind {
+            ProjectPropertyKind::Slider {
+                min, max, default, ..
+            } => {
+                assert_eq!(*min, -100.0);
+                assert_eq!(*max, 100.0);
+                assert_eq!(*default, 10.0);
+            }
+            other => panic!("expected Slider, got {other:?}"),
+        }
     }
 }

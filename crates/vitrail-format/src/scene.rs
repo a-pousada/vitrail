@@ -976,6 +976,8 @@ pub struct MaterialPass {
     #[serde(default)]
     pub constantshadervalues: BTreeMap<String, Value>,
     #[serde(default)]
+    pub usershadervalues: BTreeMap<String, String>,
+    #[serde(default)]
     pub textures: Vec<Option<String>>,
 }
 
