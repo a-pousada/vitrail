@@ -1138,19 +1138,79 @@ fn decode_vertices(vertex_format: u32, vb_bytes: &[u8]) -> Result<Vec<MdlVertex>
         0x0180_000f if len.is_multiple_of(80) => {
             Ok(decode_skinned_vertices(vb_bytes, 80, 40, 56, 72))
         }
+        // MDLV0023 skinned mesh with 4-float position (pos.xyz + blend-shape/morph index in .w)
+        0x0181_000e if len.is_multiple_of(84) => {
+            Ok(decode_skinned_vertices(vb_bytes, 84, 44, 60, 76))
+        }
+        0x0181_0008 if len.is_multiple_of(56) => {
+            Ok(decode_skinned_vertices(vb_bytes, 56, 16, 32, 48))
+        }
         0x0180_0009 if len.is_multiple_of(52) => {
             Ok(decode_skinned_vertices(vb_bytes, 52, 12, 28, 44))
         }
+        0x0001_000e if len.is_multiple_of(52) => Ok(decode_static_vertices(vb_bytes, 52, 44)),
         0x0000_000f if len.is_multiple_of(48) => Ok(decode_static_vertices(vb_bytes, 48, 40)),
+        0x0001_0008 if len.is_multiple_of(24) => Ok(decode_static_vertices(vb_bytes, 24, 16)),
         0x0000_0009 if len.is_multiple_of(20) => Ok(decode_static_vertices(vb_bytes, 20, 12)),
-        0x0180_000f | 0x0180_0009 | 0x0000_000f | 0x0000_0009 => {
-            Err(MdlError::UnsupportedVertexFormat(vertex_format, len))
+        0x0180_000f | 0x0181_000e | 0x0181_0008 | 0x0180_0009 | 0x0001_000e | 0x0000_000f
+        | 0x0001_0008 | 0x0000_0009 => Err(MdlError::UnsupportedVertexFormat(vertex_format, len)),
+        fmt => {
+            // Derive layout from attribute flags when a known bitmask combination is present.
+            let pos_bytes = if (fmt & 0x0001_0000) != 0 {
+                16
+            } else if (fmt & 0x0000_0001) != 0 {
+                12
+            } else {
+                0
+            };
+            if pos_bytes > 0 {
+                let mut off = pos_bytes;
+                if (fmt & 0x0000_0002) != 0 {
+                    off += 12; // normal
+                }
+                if (fmt & 0x0000_0004) != 0 {
+                    off += 16; // tangent
+                }
+                let has_skin = (fmt & 0x0180_0000) == 0x0180_0000;
+                let (bi_off, bw_off) = if has_skin {
+                    let bi = off;
+                    off += 16;
+                    let bw = off;
+                    off += 16;
+                    (bi, bw)
+                } else {
+                    (0, 0)
+                };
+                let uv_off = off;
+                if (fmt & 0x0000_0008) != 0 {
+                    off += 8; // texcoord
+                }
+                if off > pos_bytes && len.is_multiple_of(off) {
+                    return if has_skin {
+                        Ok(decode_skinned_vertices(
+                            vb_bytes, off, bi_off, bw_off, uv_off,
+                        ))
+                    } else {
+                        Ok(decode_static_vertices(vb_bytes, off, uv_off))
+                    };
+                }
+            }
+
+            let is_skinned = (fmt & 0x0180_0000) != 0;
+            if is_skinned && len.is_multiple_of(84) {
+                Ok(decode_skinned_vertices(vb_bytes, 84, 44, 60, 76))
+            } else if is_skinned && len.is_multiple_of(80) {
+                Ok(decode_skinned_vertices(vb_bytes, 80, 40, 56, 72))
+            } else if is_skinned && len.is_multiple_of(52) {
+                Ok(decode_skinned_vertices(vb_bytes, 52, 12, 28, 44))
+            } else if !is_skinned && len.is_multiple_of(48) {
+                Ok(decode_static_vertices(vb_bytes, 48, 40))
+            } else if !is_skinned && len.is_multiple_of(20) {
+                Ok(decode_static_vertices(vb_bytes, 20, 12))
+            } else {
+                Err(MdlError::UnsupportedVertexFormat(vertex_format, len))
+            }
         }
-        _ if len.is_multiple_of(80) => Ok(decode_skinned_vertices(vb_bytes, 80, 40, 56, 72)),
-        _ if len.is_multiple_of(52) => Ok(decode_skinned_vertices(vb_bytes, 52, 12, 28, 44)),
-        _ if len.is_multiple_of(48) => Ok(decode_static_vertices(vb_bytes, 48, 40)),
-        _ if len.is_multiple_of(20) => Ok(decode_static_vertices(vb_bytes, 20, 12)),
-        _ => Err(MdlError::UnsupportedVertexFormat(vertex_format, len)),
     }
 }
 
@@ -1581,5 +1641,50 @@ mod tests {
         assert_eq!(mdl.animations[0].id, 10);
         assert_eq!(mdl.animations[1].id, 11);
         assert_eq!(mdl.animations[1].mode, MdlAnimMode::Single);
+    }
+
+    #[test]
+    fn parses_skinned_mdlv23_with_vec4_pos_format_0x0181000e() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"MDLV0023\0");
+        raw.extend_from_slice(&0x0180_0009u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(b"materials/puppet84.json\0");
+        for _ in 0..7 {
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        raw.extend_from_slice(&0x0181_000eu32.to_le_bytes());
+        // 4 vertices * 84 = 336 bytes (note: 336 is ALSO a multiple of 48!)
+        raw.extend_from_slice(&(4u32 * 84).to_le_bytes());
+        for i in 0..4u32 {
+            let mut v = [0u8; 84];
+            let x = 10.0 * (i as f32 + 1.0);
+            let y = 20.0 * (i as f32 + 1.0);
+            v[0..4].copy_from_slice(&x.to_le_bytes());
+            v[4..8].copy_from_slice(&y.to_le_bytes());
+            v[12..16].copy_from_slice(&(i as f32).to_le_bytes()); // morph/blend-shape idx
+            v[44..48].copy_from_slice(&(49 + i).to_le_bytes()); // bone_indices[0]
+            v[60..64].copy_from_slice(&0.75f32.to_le_bytes()); // bone_weights[0]
+            v[64..68].copy_from_slice(&0.25f32.to_le_bytes()); // bone_weights[1]
+            v[76..80].copy_from_slice(&0.625f32.to_le_bytes()); // u
+            v[80..84].copy_from_slice(&0.125f32.to_le_bytes()); // v
+            raw.extend_from_slice(&v);
+        }
+        raw.extend_from_slice(&6u32.to_le_bytes());
+        for idx in [0u16, 1, 2] {
+            raw.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse 84-byte 0x0181000e MDL");
+        assert_eq!(mdl.vertex_format, 0x0181_000e);
+        assert_eq!(mdl.vertices.len(), 4);
+        assert!((mdl.vertices[0].pos[0] - 10.0).abs() < 1e-5);
+        assert!((mdl.vertices[3].pos[1] - 80.0).abs() < 1e-5);
+        assert_eq!(mdl.vertices[0].bone_indices[0], 49);
+        assert_eq!(mdl.vertices[3].bone_indices[0], 52);
+        assert!((mdl.vertices[0].bone_weights[0] - 0.75).abs() < 1e-5);
+        assert!((mdl.vertices[0].uv[0] - 0.625).abs() < 1e-5);
+        assert!((mdl.vertices[0].uv[1] - 0.125).abs() < 1e-5);
     }
 }
