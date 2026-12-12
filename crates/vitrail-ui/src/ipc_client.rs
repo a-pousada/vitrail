@@ -9,7 +9,7 @@ use vitrail_proto::{
 
 #[derive(Debug, Clone)]
 pub enum DaemonFeedMessage {
-    Connected(DaemonStatus),
+    Connected(Box<DaemonStatus>),
     Disconnected(String),
 }
 
@@ -66,7 +66,9 @@ pub fn start_event_stream(
                             match read_frame::<_, Response>(&mut stream) {
                                 Ok(Response::Event(DaemonEvent::StatusUpdated(status))) => {
                                     if tx
-                                        .send_blocking(DaemonFeedMessage::Connected(status))
+                                        .send_blocking(DaemonFeedMessage::Connected(Box::new(
+                                            status,
+                                        )))
                                         .is_err()
                                     {
                                         return;
@@ -74,7 +76,9 @@ pub fn start_event_stream(
                                 }
                                 Ok(Response::Status(status)) => {
                                     if tx
-                                        .send_blocking(DaemonFeedMessage::Connected(status))
+                                        .send_blocking(DaemonFeedMessage::Connected(Box::new(
+                                            status,
+                                        )))
                                         .is_err()
                                     {
                                         return;

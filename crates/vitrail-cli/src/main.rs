@@ -3,13 +3,15 @@ mod playlist_cmd;
 mod steam_cmd;
 
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use vitrail_catalog::{Catalog, CatalogFilter, CatalogSort, default_catalog_paths};
 use vitrail_proto::{
-    OutputAssignment, OutputTarget, ProceduralPreset, QualityConfig, QualityPreset, Request,
-    Response, VideoFitMode, WallpaperSpec, default_socket_path, parse_hex_rgb, send_request,
+    MatugenMode, MatugenScheme, MatugenSource, OutputAssignment, OutputTarget, ProceduralPreset,
+    QualityConfig, QualityPreset, Request, Response, VideoFitMode, WallpaperSpec,
+    default_socket_path, parse_hex_rgb, send_request,
 };
 use vitrail_steam::WorkshopWallpaperType;
 
@@ -209,6 +211,40 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, configure, or trigger Matugen palette sync and wallpaper-change hooks.
+    Matugen {
+        /// Optional action: status, run, enable, disable, set.
+        action: Option<MatugenAction>,
+        /// Palette mode: dark, light, smart.
+        #[arg(long)]
+        mode: Option<MatugenMode>,
+        /// Material You scheme: scheme-tonal-spot, scheme-vibrant, scheme-expressive, etc.
+        #[arg(long)]
+        scheme: Option<MatugenScheme>,
+        /// Contrast value in -1.0..=1.0 (0.0 = standard).
+        #[arg(long, allow_hyphen_values = true)]
+        contrast: Option<f32>,
+        /// Input source strategy: auto, preview, color.
+        #[arg(long)]
+        source: Option<MatugenSource>,
+        /// Output monitor to track (e.g. DP-3), or "auto" to follow any changed output.
+        #[arg(long)]
+        output: Option<String>,
+        /// Explicit path to the matugen executable, or "auto" to restore PATH lookup.
+        #[arg(long)]
+        binary: Option<String>,
+        /// Optional custom matugen config file (-c), or "none" to clear.
+        #[arg(long)]
+        config: Option<String>,
+        /// Automatic source color index (0..=4) for headless Matugen v4 execution.
+        #[arg(long)]
+        source_color_index: Option<u8>,
+        /// Optional shell hook command run via `sh -c` on wallpaper change, or "none" to clear.
+        #[arg(long)]
+        on_change: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Force-pause all outputs.
     Pause,
     /// Resume automatic compositor-driven scheduling.
@@ -217,6 +253,15 @@ enum Command {
     Reload,
     /// Ask vitraild to shut down cleanly.
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum MatugenAction {
+    Status,
+    Run,
+    Enable,
+    Disable,
+    Set,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1101,6 +1146,194 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Matugen {
+            action,
+            mode,
+            scheme,
+            contrast,
+            source,
+            output,
+            binary,
+            config,
+            source_color_index,
+            on_change,
+            json,
+        } => {
+            let status = match send_request(&socket, &Request::GetStatus)? {
+                Response::Status(s) => s,
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            };
+
+            let any_flag = mode.is_some()
+                || scheme.is_some()
+                || contrast.is_some()
+                || source.is_some()
+                || output.is_some()
+                || binary.is_some()
+                || config.is_some()
+                || source_color_index.is_some()
+                || on_change.is_some();
+
+            let eff_action = match action {
+                Some(a) => a,
+                None if any_flag => MatugenAction::Set,
+                None => MatugenAction::Status,
+            };
+
+            match eff_action {
+                MatugenAction::Status => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "config": status.matugen,
+                                "runtime": status.matugen_status,
+                            }))?
+                        );
+                    } else {
+                        print_matugen_summary(&status.matugen, &status.matugen_status);
+                    }
+                }
+                MatugenAction::Run => {
+                    let before_runs = status.matugen_status.run_count;
+                    let req_output = output
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                        .map(str::to_string);
+                    match send_request(
+                        &socket,
+                        &Request::TriggerMatugen {
+                            output: req_output,
+                            force: true,
+                        },
+                    )? {
+                        Response::Ack => {}
+                        Response::Error { message } => bail!("{message}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+
+                    // Wait briefly for the async worker to complete so CLI prints real exit status / stderr.
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    let mut final_status = status;
+                    while Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(60));
+                        if let Ok(Response::Status(s)) = send_request(&socket, &Request::GetStatus)
+                        {
+                            let finished = s.matugen_status.run_count > before_runs
+                                && !s.matugen_status.running;
+                            final_status = s;
+                            if finished {
+                                break;
+                            }
+                        }
+                    }
+
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "config": final_status.matugen,
+                                "runtime": final_status.matugen_status,
+                            }))?
+                        );
+                    } else {
+                        print_matugen_summary(&final_status.matugen, &final_status.matugen_status);
+                    }
+                    if final_status.matugen_status.last_ok == Some(false) {
+                        let msg = final_status
+                            .matugen_status
+                            .last_error
+                            .unwrap_or_else(|| "matugen execution failed".to_string());
+                        bail!("{msg}");
+                    }
+                }
+                MatugenAction::Enable | MatugenAction::Disable | MatugenAction::Set => {
+                    let mut next = status.matugen;
+                    if eff_action == MatugenAction::Enable {
+                        next.enabled = true;
+                    } else if eff_action == MatugenAction::Disable {
+                        next.enabled = false;
+                    }
+                    if let Some(v) = mode {
+                        next.mode = v;
+                    }
+                    if let Some(v) = scheme {
+                        next.scheme = v;
+                    }
+                    if let Some(v) = contrast {
+                        next.contrast = v;
+                    }
+                    if let Some(v) = source {
+                        next.source = v;
+                    }
+                    if let Some(v) = output {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("auto")
+                            || trimmed.eq_ignore_ascii_case("none")
+                        {
+                            next.source_output = None;
+                        } else {
+                            next.source_output = Some(trimmed.to_string());
+                        }
+                    }
+                    if let Some(v) = binary {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("auto")
+                            || trimmed.eq_ignore_ascii_case("none")
+                        {
+                            next.binary = None;
+                        } else {
+                            next.binary = Some(PathBuf::from(trimmed));
+                        }
+                    }
+                    if let Some(v) = config {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                            next.config_path = None;
+                        } else {
+                            next.config_path = Some(PathBuf::from(trimmed));
+                        }
+                    }
+                    if let Some(v) = source_color_index {
+                        next.source_color_index = v;
+                    }
+                    if let Some(v) = on_change {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                            next.on_change_command = None;
+                        } else {
+                            next.on_change_command = Some(trimmed.to_string());
+                        }
+                    }
+                    let next = next.sanitized();
+
+                    match send_request(
+                        &socket,
+                        &Request::SetMatugen {
+                            matugen: next.clone(),
+                        },
+                    )? {
+                        Response::Ack => {
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&next)?);
+                            } else {
+                                let fresh = match send_request(&socket, &Request::GetStatus) {
+                                    Ok(Response::Status(s)) => s.matugen_status,
+                                    _ => status.matugen_status,
+                                };
+                                print_matugen_summary(&next, &fresh);
+                            }
+                        }
+                        Response::Error { message } => bail!("{message}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+            }
+        }
         Command::Pause => {
             match send_request(&socket, &Request::SetGlobalOverride { paused: Some(true) })? {
                 Response::Ack => println!("Paused all outputs"),
@@ -1128,6 +1361,54 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_matugen_summary(
+    cfg: &vitrail_proto::MatugenConfig,
+    rt: &vitrail_proto::MatugenRuntimeStatus,
+) {
+    let output = cfg.source_output.as_deref().unwrap_or("auto");
+    let bin_label = rt.resolved_binary.as_deref().unwrap_or(if rt.binary_found {
+        "found"
+    } else {
+        "not-found"
+    });
+    let last_state = if rt.running {
+        "running"
+    } else {
+        match rt.last_ok {
+            Some(true) => "ok",
+            Some(false) => "error",
+            None => "idle",
+        }
+    };
+    println!(
+        "matugen: enabled={} mode={} scheme={} contrast={:.2} source={} output={} color_index={} binary={} runs={} state={}",
+        cfg.enabled,
+        cfg.mode,
+        cfg.scheme,
+        cfg.contrast,
+        cfg.source,
+        output,
+        cfg.source_color_index,
+        bin_label,
+        rt.run_count,
+        last_state,
+    );
+    if let Some(cmd) = &cfg.on_change_command {
+        println!("  on_change_command: {cmd}");
+    }
+    if let Some(src) = &rt.last_source {
+        println!(
+            "  last: output={} wallpaper={} source={}",
+            rt.last_output.as_deref().unwrap_or("-"),
+            rt.last_wallpaper_id.as_deref().unwrap_or("-"),
+            src
+        );
+    }
+    if let Some(err) = &rt.last_error {
+        println!("  last_error: {err}");
+    }
 }
 
 fn is_web_project_dir(dir: &std::path::Path) -> bool {

@@ -2077,6 +2077,96 @@ impl WallpaperInstance for VideoWallpaper {
     }
 }
 
+/// Decodes the first video frame of `path` on the calling thread and scales it down to fit
+/// within `max_dim x max_dim` as tightly-packed RGB24 bytes. Intended for off-render-thread
+/// color extraction (e.g. Matugen) when a standalone video wallpaper has no `preview.*` image.
+pub fn extract_video_first_frame_rgb(path: &Path, max_dim: u32) -> Result<(u32, u32, Vec<u8>)> {
+    ensure_ffmpeg_initialized();
+    let mut ictx = ffmpeg::format::input(path)
+        .with_context(|| format!("opening video for frame extraction: {}", path.display()))?;
+    let stream = ictx
+        .streams()
+        .best(Type::Video)
+        .context("no video stream found in file")?;
+    let stream_idx = stream.index();
+    let dec_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        .context("building decoder context for video frame extraction")?;
+    let mut decoder = dec_ctx
+        .decoder()
+        .video()
+        .context("opening video decoder for frame extraction")?;
+
+    let mut decoded = ffmpeg::util::frame::Video::empty();
+    let mut got_frame = false;
+
+    for (pkt_idx, pkt_res) in ictx.packets().enumerate() {
+        if pkt_idx > 128 {
+            break;
+        }
+        let Ok((pkt_stream, packet)) = pkt_res else {
+            continue;
+        };
+        if pkt_stream.index() != stream_idx {
+            continue;
+        }
+        if decoder.send_packet(&packet).is_err() {
+            continue;
+        }
+        if decoder.receive_frame(&mut decoded).is_ok() {
+            got_frame = true;
+            break;
+        }
+    }
+    if !got_frame {
+        let _ = decoder.send_eof();
+        if decoder.receive_frame(&mut decoded).is_ok() {
+            got_frame = true;
+        }
+    }
+    if !got_frame {
+        anyhow::bail!("failed to decode any video frame from {}", path.display());
+    }
+
+    let src_w = decoded.width().max(1);
+    let src_h = decoded.height().max(1);
+    let max_d = max_dim.max(16);
+    let (dst_w, dst_h) = if src_w <= max_d && src_h <= max_d {
+        (src_w, src_h)
+    } else if src_w >= src_h {
+        let h = ((src_h as u64 * max_d as u64) / src_w as u64).max(1) as u32;
+        (max_d, h)
+    } else {
+        let w = ((src_w as u64 * max_d as u64) / src_h as u64).max(1) as u32;
+        (w, max_d)
+    };
+
+    let mut scaler = scaling::Context::get(
+        decoded.format(),
+        src_w,
+        src_h,
+        Pixel::RGB24,
+        dst_w,
+        dst_h,
+        scaling::Flags::BILINEAR,
+    )
+    .context("creating RGB24 scaler for video frame extraction")?;
+
+    let mut rgb_frame = ffmpeg::util::frame::Video::empty();
+    scaler
+        .run(&decoded, &mut rgb_frame)
+        .context("scaling extracted video frame to RGB24")?;
+
+    let stride = rgb_frame.stride(0);
+    let row_bytes = (dst_w as usize) * 3;
+    let src_data = rgb_frame.data(0);
+    let mut out = Vec::with_capacity(row_bytes * dst_h as usize);
+    for y in 0..dst_h as usize {
+        let start = y * stride;
+        out.extend_from_slice(&src_data[start..start + row_bytes]);
+    }
+    Ok((dst_w, dst_h, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

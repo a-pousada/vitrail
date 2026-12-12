@@ -20,7 +20,7 @@ pub use procedural::ProceduralWallpaper;
 pub use scene::SceneWallpaper;
 pub use scene_audio::SharedSceneAudioPool;
 pub use surface::OutputGpuSurface;
-pub use video::{SharedVideoPool, VideoWallpaper};
+pub use video::{SharedVideoPool, VideoWallpaper, extract_video_first_frame_rgb};
 
 use anyhow::Result;
 use std::time::Duration;

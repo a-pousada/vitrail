@@ -8789,6 +8789,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "clap",
+ "image",
  "raw-window-handle",
  "serde",
  "serde_json",

@@ -1,5 +1,6 @@
 pub mod config;
 pub mod ipc;
+pub mod matugen;
 pub mod playlist;
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ pub use ipc::{
     DaemonEvent, MAX_FRAME_BYTES, Request, Response, default_socket_path, read_frame, send_request,
     write_frame,
 };
+pub use matugen::{MatugenConfig, MatugenMode, MatugenRuntimeStatus, MatugenScheme, MatugenSource};
 pub use playlist::{
     DEFAULT_PLAYLIST_INTERVAL_SECS, MIN_PLAYLIST_INTERVAL_SECS, OutputPlaylist,
     OutputPlaylistStatus, PlaylistConfig, PlaylistFilterRule, PlaylistItem, PlaylistOrder,
@@ -684,6 +686,10 @@ pub struct DaemonStatus {
     pub rules: PauseRules,
     #[serde(default)]
     pub quality: QualityConfig,
+    #[serde(default)]
+    pub matugen: MatugenConfig,
+    #[serde(default)]
+    pub matugen_status: MatugenRuntimeStatus,
     pub outputs: Vec<OutputStatus>,
     #[serde(default)]
     pub playlists: PlaylistRuntimeStatus,

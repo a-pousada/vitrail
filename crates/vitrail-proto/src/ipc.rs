@@ -1,5 +1,6 @@
 use crate::{
-    DaemonStatus, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig, QualityConfig,
+    DaemonStatus, MatugenConfig, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig,
+    QualityConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -37,6 +38,15 @@ pub enum Request {
     },
     SetQuality {
         quality: QualityConfig,
+    },
+    SetMatugen {
+        matugen: MatugenConfig,
+    },
+    TriggerMatugen {
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
     SetGlobalOverride {
         paused: Option<bool>,

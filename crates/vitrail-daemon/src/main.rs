@@ -1,6 +1,8 @@
+mod matugen;
 mod playlist_scheduler;
 mod web_host;
 
+use matugen::{MatugenJob, MatugenWorker, initial_runtime_status};
 use playlist_scheduler::PlaylistScheduler;
 
 use anyhow::{Context, Result};
@@ -30,9 +32,10 @@ use vitrail_platform::wayland::{WaylandAppState, WaylandEvent};
 use vitrail_platform::x11::{X11AppState, X11Event};
 use vitrail_platform::{CompositorPolicySource, OutputMetrics, PlatformEvent};
 use vitrail_proto::{
-    ActiveConfig, CursorTrackingMode, DaemonEvent, DaemonStatus, OutputAssignment,
-    OutputPowerPolicy, OutputStatus, OutputTarget, PauseRules, QualityConfig, Request, Response,
-    WallpaperSpec, default_config_path, default_socket_path, read_frame, send_request, write_frame,
+    ActiveConfig, CursorTrackingMode, DaemonEvent, DaemonStatus, MatugenRuntimeStatus,
+    OutputAssignment, OutputPowerPolicy, OutputStatus, OutputTarget, PauseRules, QualityConfig,
+    Request, Response, WallpaperSpec, default_config_path, default_socket_path, read_frame,
+    send_request, write_frame,
 };
 use vitrail_render::{
     AudioMonitorLease, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface, ProceduralWallpaper,
@@ -249,6 +252,9 @@ struct DaemonState {
     global_paused_override: Option<bool>,
     subscribers: Vec<UnixStream>,
     playlists: PlaylistScheduler,
+    matugen: MatugenWorker,
+    matugen_status: MatugenRuntimeStatus,
+    last_changed_output: Option<String>,
     running: bool,
     loop_handle: LoopHandle<'static, Self>,
 }
@@ -412,6 +418,8 @@ impl DaemonState {
             global_paused_override: self.global_paused_override,
             rules: self.config.rules.clone(),
             quality: self.config.quality.clone(),
+            matugen: self.config.matugen.clone(),
+            matugen_status: self.matugen_status.clone(),
             outputs,
             playlists: self
                 .playlists
@@ -1305,6 +1313,7 @@ impl DaemonState {
                 }
                 self.apply_config_to_outputs();
                 self.reclaim_unused_memory();
+                self.notify_matugen_change(&target);
                 Response::Ack
             }
             Request::ClearOutput { target } => {
@@ -1429,6 +1438,25 @@ impl DaemonState {
                 self.reclaim_unused_memory();
                 Response::Ack
             }
+            Request::SetMatugen { matugen } => {
+                let next = matugen.sanitized();
+                let should_sync = next.enabled || next.on_change_command.is_some();
+                self.config.matugen = next.clone();
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                if should_sync {
+                    self.trigger_matugen_current(None, false);
+                } else {
+                    self.matugen.refresh_binary(next);
+                }
+                self.broadcast_status();
+                Response::Ack
+            }
+            Request::TriggerMatugen { output, force } => {
+                self.trigger_matugen_current(output.as_deref(), force);
+                Response::Ack
+            }
             Request::SetGlobalOverride { paused } => {
                 self.global_paused_override = paused;
                 self.refresh_all_policies();
@@ -1492,6 +1520,13 @@ impl DaemonState {
                         .sync_with_config(&self.config.playlists, Instant::now());
                     self.apply_playlist_updates(updates);
                     self.apply_config_to_outputs();
+                    if self.config.matugen.enabled
+                        || self.config.matugen.on_change_command.is_some()
+                    {
+                        self.trigger_matugen_current(None, false);
+                    } else {
+                        self.matugen.refresh_binary(self.config.matugen.clone());
+                    }
                     Response::Ack
                 }
                 Err(err) => Response::Error {
@@ -1511,8 +1546,18 @@ impl DaemonState {
         if updates.is_empty() {
             return;
         }
+        let mut matugen_pick: Option<(String, WallpaperSpec)> = None;
+        let pinned_output = self.config.matugen.source_output.clone();
+
         for (output_name, assignment) in updates {
             let sanitized = assignment.sanitized();
+            if let Some(pinned) = &pinned_output {
+                if &output_name == pinned {
+                    matugen_pick = Some((output_name.clone(), sanitized.wallpaper.clone()));
+                }
+            } else if matugen_pick.is_none() {
+                matugen_pick = Some((output_name.clone(), sanitized.wallpaper.clone()));
+            }
             self.config
                 .per_output
                 .insert(output_name.clone(), sanitized);
@@ -1523,10 +1568,112 @@ impl DaemonState {
             }
         }
         self.apply_config_to_outputs();
+
+        if let Some((out_name, spec)) = matugen_pick {
+            self.last_changed_output = Some(out_name.clone());
+            self.submit_matugen_if_active(out_name, spec, false);
+        }
+    }
+
+    fn resolve_matugen_output_spec(
+        &self,
+        requested_output: Option<&str>,
+    ) -> (String, WallpaperSpec) {
+        let mut connected: Vec<(String, String)> = self
+            .display
+            .output_keys()
+            .into_iter()
+            .filter_map(|k| {
+                self.display
+                    .output_metrics(&k)
+                    .map(|m| (m.name, m.description))
+            })
+            .collect();
+        connected.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let target_name = requested_output
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.config.matugen.source_output.clone())
+            .or_else(|| self.last_changed_output.clone())
+            .or_else(|| connected.first().map(|(n, _)| n.clone()));
+
+        if let Some(name) = target_name {
+            let desc = connected
+                .iter()
+                .find(|(n, d)| n == &name || d == &name)
+                .map(|(_, d)| d.as_str())
+                .unwrap_or("");
+            let assignment = self.config.assignment_for(&name, desc);
+            return (name, assignment.wallpaper);
+        }
+
+        (
+            "default".to_string(),
+            self.config.default_assignment.wallpaper.clone(),
+        )
+    }
+
+    fn notify_matugen_change(&mut self, target: &OutputTarget) {
+        if let OutputTarget::Output(name) = target {
+            self.last_changed_output = Some(name.clone());
+        }
+        if !self.config.matugen.enabled && self.config.matugen.on_change_command.is_none() {
+            return;
+        }
+        if let Some(pinned) = self.config.matugen.source_output.clone() {
+            let matches_pinned = match target {
+                OutputTarget::All => true,
+                OutputTarget::Output(name) => {
+                    name == &pinned
+                        || self
+                            .display
+                            .output_keys()
+                            .into_iter()
+                            .filter_map(|k| self.display.output_metrics(&k))
+                            .any(|m| {
+                                (m.name == pinned || m.description == pinned)
+                                    && (m.name == *name || m.description == *name)
+                            })
+                }
+            };
+            if !matches_pinned {
+                return;
+            }
+            let (out_name, spec) = self.resolve_matugen_output_spec(Some(&pinned));
+            self.submit_matugen_if_active(out_name, spec, false);
+        } else {
+            let requested = match target {
+                OutputTarget::All => None,
+                OutputTarget::Output(name) => Some(name.as_str()),
+            };
+            let (out_name, spec) = self.resolve_matugen_output_spec(requested);
+            self.submit_matugen_if_active(out_name, spec, false);
+        }
+    }
+
+    fn trigger_matugen_current(&mut self, requested_output: Option<&str>, force: bool) {
+        let (out_name, spec) = self.resolve_matugen_output_spec(requested_output);
+        self.submit_matugen_if_active(out_name, spec, force);
+    }
+
+    fn submit_matugen_if_active(&self, output: String, spec: WallpaperSpec, force: bool) {
+        if !force && !self.config.matugen.enabled && self.config.matugen.on_change_command.is_none()
+        {
+            return;
+        }
+        self.matugen.submit(MatugenJob {
+            output,
+            spec,
+            config: self.config.matugen.clone(),
+            force,
+        });
     }
 
     fn shutdown_cleanly(&mut self) {
         info!("shutting down vitraild cleanly");
+        self.matugen.shutdown();
         self.web_audio_lease.set_active(false);
         for ro in self.render_outputs.values_mut() {
             match &mut ro.backend {
@@ -1775,6 +1922,19 @@ fn main() -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("registering web helper feeder timer: {e}"))?;
 
+    let (matugen_status_tx, matugen_status_rx) = calloop::channel::channel();
+    let initial_matugen_status = initial_runtime_status(&config.matugen);
+    let matugen_worker = MatugenWorker::spawn(config.matugen.clone(), matugen_status_tx);
+
+    loop_handle
+        .insert_source(matugen_status_rx, |event, _, state: &mut DaemonState| {
+            if let calloop::channel::Event::Msg(next_status) = event {
+                state.matugen_status = next_status;
+                state.broadcast_status();
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("registering matugen status channel: {e}"))?;
+
     let initial_idle_secs = config.rules.idle_timeout_secs;
     let initial_on_battery = is_on_battery();
     let video_pool = SharedVideoPool::new();
@@ -1799,6 +1959,9 @@ fn main() -> Result<()> {
         global_paused_override: None,
         subscribers: Vec::new(),
         playlists: PlaylistScheduler::new(),
+        matugen: matugen_worker,
+        matugen_status: initial_matugen_status,
+        last_changed_output: None,
         running: true,
         loop_handle: loop_handle.clone(),
     };

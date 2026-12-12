@@ -1,5 +1,7 @@
 use crate::app::VitrailApp;
-use crate::components::primitives::{self, SegmentedItem};
+use crate::components::primitives::{
+    self, ButtonSize, ButtonVariant, NoticeTone, SegmentedItem, VitrailButton,
+};
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -8,7 +10,10 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use vitrail_proto::{PauseRules, ProceduralPreset, QualityConfig, QualityPreset, WallpaperSpec};
+use vitrail_proto::{
+    MatugenConfig, MatugenMode, MatugenRuntimeStatus, MatugenScheme, MatugenSource, PauseRules,
+    ProceduralPreset, QualityConfig, QualityPreset, WallpaperSpec,
+};
 
 struct ColorThemePreset {
     name: &'static str,
@@ -39,12 +44,14 @@ const COLOR_THEMES: [ColorThemePreset; 4] = [
     },
 ];
 
-/// Renders the `Rules` tab (Wallpaper Quality + Hyprland & Power Policy + Procedural Shader Studio)
-/// aligned with Vitrail's obsidian dark-glass theme.
+/// Renders the `Rules` tab (Wallpaper Quality + Hyprland & Power Policy + Matugen Theme Sync +
+/// Procedural Shader Studio) aligned with Vitrail's obsidian dark-glass theme.
 pub fn render_rules_tab(
     app: &VitrailApp,
     rules: PauseRules,
     quality: QualityConfig,
+    matugen: MatugenConfig,
+    matugen_status: MatugenRuntimeStatus,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
     let (
@@ -867,6 +874,8 @@ pub fn render_rules_tab(
                 .child(scale_segmented),
         );
 
+    let matugen_card = build_matugen_card(app, matugen, matugen_status, cx);
+
     let procedural_card = div()
         .v_flex()
         .gap_4()
@@ -993,10 +1002,439 @@ pub fn render_rules_tab(
                         )
                         .child(quality_card)
                         .child(policy_card)
+                        .child(matugen_card)
                         .child(procedural_card),
                 ),
         )
         .vertical_scrollbar(&app.rules_scroll)
+}
+
+fn build_matugen_card(
+    app: &VitrailApp,
+    matugen: MatugenConfig,
+    matugen_status: MatugenRuntimeStatus,
+    cx: &mut Context<VitrailApp>,
+) -> impl IntoElement + use<> {
+    let app_for_mode = cx.entity().clone();
+    let matugen_for_mode = matugen.clone();
+    let mode_items = MatugenMode::ALL
+        .into_iter()
+        .map(|mode| SegmentedItem {
+            id: SharedString::from(format!("rules-matugen-mode-{mode}")),
+            value: mode,
+            label: SharedString::from(mode.display_name()),
+            icon: None,
+        })
+        .collect();
+    let mode_segmented =
+        primitives::segmented_control(mode_items, &matugen.mode, 26.0, move |mode, _, cx| {
+            let mut next = matugen_for_mode.clone();
+            next.mode = mode;
+            app_for_mode.update(cx, |this, cx| {
+                this.push_matugen(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+
+    let app_for_source = cx.entity().clone();
+    let matugen_for_source = matugen.clone();
+    let source_items = MatugenSource::ALL
+        .into_iter()
+        .map(|src| SegmentedItem {
+            id: SharedString::from(format!("rules-matugen-src-{src}")),
+            value: src,
+            label: SharedString::from(src.display_name()),
+            icon: None,
+        })
+        .collect();
+    let source_segmented =
+        primitives::segmented_control(source_items, &matugen.source, 26.0, move |src, _, cx| {
+            let mut next = matugen_for_source.clone();
+            next.source = src;
+            app_for_source.update(cx, |this, cx| {
+                this.push_matugen(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+
+    let app_for_contrast = cx.entity().clone();
+    let matugen_for_contrast = matugen.clone();
+    let current_contrast_centis: i16 = if matugen.contrast <= -0.25 {
+        -50
+    } else if matugen.contrast < 0.25 {
+        0
+    } else if matugen.contrast < 0.75 {
+        50
+    } else {
+        100
+    };
+    let contrast_items = [(-50i16, "-0.5"), (0, "0.0"), (50, "+0.5"), (100, "+1.0")]
+        .into_iter()
+        .map(|(val, label)| SegmentedItem {
+            id: SharedString::from(format!("rules-matugen-contrast-{val}")),
+            value: val,
+            label: SharedString::from(label),
+            icon: None,
+        })
+        .collect();
+    let contrast_segmented = primitives::segmented_control(
+        contrast_items,
+        &current_contrast_centis,
+        26.0,
+        move |val, _, cx| {
+            let mut next = matugen_for_contrast.clone();
+            next.contrast = (val as f32) / 100.0;
+            app_for_contrast.update(cx, |this, cx| {
+                this.push_matugen(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_monitor = cx.entity().clone();
+    let matugen_for_monitor = matugen.clone();
+    let mut monitor_choices: Vec<Option<String>> = vec![None];
+    if let Some(status) = &app.status {
+        for out in &status.outputs {
+            if !monitor_choices
+                .iter()
+                .any(|m| m.as_deref() == Some(&out.name))
+            {
+                monitor_choices.push(Some(out.name.clone()));
+            }
+        }
+    }
+    if let Some(pinned) = &matugen.source_output
+        && !monitor_choices
+            .iter()
+            .any(|m| m.as_deref() == Some(pinned.as_str()))
+    {
+        monitor_choices.push(Some(pinned.clone()));
+    }
+    let monitor_items = monitor_choices
+        .into_iter()
+        .map(|choice| {
+            let id_suffix = choice.clone().unwrap_or_else(|| "auto".to_string());
+            let label = choice.clone().unwrap_or_else(|| "Auto".to_string());
+            SegmentedItem {
+                id: SharedString::from(format!("rules-matugen-output-{id_suffix}")),
+                value: choice,
+                label: SharedString::from(label),
+                icon: None,
+            }
+        })
+        .collect();
+    let monitor_segmented = primitives::segmented_control(
+        monitor_items,
+        &matugen.source_output,
+        26.0,
+        move |choice, _, cx| {
+            let mut next = matugen_for_monitor.clone();
+            next.source_output = choice.clone();
+            app_for_monitor.update(cx, |this, cx| {
+                this.push_matugen(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let scheme_pills =
+        MatugenScheme::ALL
+            .into_iter()
+            .fold(div().h_flex().gap_1p5().flex_wrap(), |row, scheme| {
+                let is_active = matugen.scheme == scheme;
+                let matugen_clone = matugen.clone();
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("rules-matugen-scheme-{scheme}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            theme::tint_bg(theme::accent_cobalt())
+                        } else {
+                            theme::bg_elevated()
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            theme::accent_cobalt()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .text_size(px(theme::FONT_CAPTION))
+                        .font_medium()
+                        .text_color(if is_active {
+                            theme::text_primary()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next = matugen_clone.clone();
+                            next.scheme = scheme;
+                            this.push_matugen(next.sanitized());
+                            cx.notify();
+                        }))
+                        .child(scheme.display_name()),
+                )
+            });
+
+    let (status_color, status_label) = if matugen_status.running {
+        (theme::status_warn(), "Running")
+    } else if !matugen_status.binary_found {
+        (theme::status_warn(), "Binary Missing")
+    } else if matugen_status.last_ok == Some(false) {
+        (theme::status_err(), "Last Run Failed")
+    } else if matugen.enabled {
+        (theme::status_ok(), "Active")
+    } else {
+        (theme::text_muted(), "Disabled")
+    };
+
+    let status_badge = primitives::status_indicator(status_color, status_label).into_any_element();
+
+    let matugen_for_toggle = matugen.clone();
+    let app_for_apply = cx.entity().clone();
+    let apply_disabled = !matugen_status.binary_found || matugen_status.running;
+    let apply_tooltip = if !matugen_status.binary_found {
+        "Install matugen or configure a custom binary path in active.toml"
+    } else if matugen_status.running {
+        "Matugen is currently running"
+    } else {
+        "Run Matugen immediately using the selected monitor's current wallpaper"
+    };
+
+    let last_summary = if let Some(wp) = &matugen_status.last_wallpaper_id {
+        let out_name = matugen_status.last_output.as_deref().unwrap_or("default");
+        format!(
+            "Last sync: {wp} ({out_name}) — {} run(s)",
+            matugen_status.run_count
+        )
+    } else if let Some(bin) = &matugen_status.resolved_binary {
+        format!("Resolved binary: {bin}")
+    } else {
+        "Waiting for first wallpaper sync.".to_string()
+    };
+
+    div()
+        .v_flex()
+        .gap_4()
+        .p_5()
+        .rounded(px(theme::RADIUS_CARD))
+        .bg(theme::bg_rail())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .child(primitives::section_header(
+            "MATUGEN & THEME SYNC",
+            Some(LucideIcon::Palette),
+            None,
+            Some(status_badge),
+        ))
+        .when(!matugen_status.binary_found, |d| {
+            d.child(primitives::notice_banner(
+                NoticeTone::Warning,
+                "matugen was not found in PATH or Nix profiles. Install matugen or set matugen.binary in active.toml.",
+                Vec::new(),
+                None,
+                None,
+            ))
+        })
+        .when_some(
+            matugen_status
+                .last_error
+                .as_ref()
+                .filter(|_| matugen_status.last_ok == Some(false))
+                .cloned(),
+            |d, err_msg| {
+                d.child(primitives::notice_banner(
+                    NoticeTone::Error,
+                    err_msg,
+                    Vec::new(),
+                    None,
+                    None,
+                ))
+            },
+        )
+        .child(rule_switch_row(
+            "rule-matugen-enabled",
+            "Auto-Sync on Wallpaper Change",
+            "Invoke external matugen asynchronously (200 ms debounce, zero false triggers on resume/VRAM reload).",
+            matugen.enabled,
+            cx.listener(move |this, checked, _, cx| {
+                let mut next = matugen_for_toggle.clone();
+                next.enabled = *checked;
+                this.push_matugen(next.sanitized());
+                cx.notify();
+            }),
+        ))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Color Mode"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Palette polarity passed via matugen -m."),
+                        ),
+                )
+                .child(mode_segmented),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Color Scheme"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Material You scheme passed via matugen -t."),
+                        ),
+                )
+                .child(scheme_pills),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Contrast"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Passed via --contrast when non-zero."),
+                        ),
+                )
+                .child(contrast_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Source Strategy"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Auto uses preview or GIF/video frame 0, falling back to color hex."),
+                        ),
+                )
+                .child(source_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Source Monitor"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Pin one display or track the most recently updated monitor."),
+                        ),
+                )
+                .child(monitor_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(last_summary),
+                )
+                .child(
+                    VitrailButton::new("rules-matugen-apply-now", "Apply Now")
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Sm)
+                        .icon(LucideIcon::Sparkles)
+                        .disabled(apply_disabled)
+                        .tooltip(apply_tooltip)
+                        .on_click(move |_, _, cx| {
+                            app_for_apply.update(cx, |this, cx| {
+                                this.trigger_matugen(None);
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
 }
 
 fn rule_switch_row(
