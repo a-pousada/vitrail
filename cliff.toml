@@ -1,0 +1,53 @@
+# git-cliff configuration for Vitrail release notes.
+# Generates clean, zero-emoji changelogs from both merged PRs and direct commits.
+
+[changelog]
+header = ""
+body = """
+{%- if version %}
+## What's Changed in {{ version }}
+{%- else %}
+## Unreleased
+{%- endif %}
+
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim | upper_first }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | split(pat="\n") | first | upper_first | trim }} ([`{{ commit.id | truncate(length=7, end="") }}`](https://github.com/a-pousada/vitrail/commit/{{ commit.id }})) — {{ commit.author.name }}
+{%- endfor %}
+{% endfor %}
+{%- if previous.version and version %}
+
+**Full Changelog:** https://github.com/a-pousada/vitrail/compare/{{ previous.version }}...{{ version }}
+{%- elif version %}
+
+**Full Changelog:** https://github.com/a-pousada/vitrail/commits/{{ version }}
+{%- endif %}
+"""
+trim = true
+footer = ""
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+split_commits = false
+commit_preprocessors = [
+  { pattern = '\(#([0-9]+)\)', replace = "([#$1](https://github.com/a-pousada/vitrail/pull/$1))" },
+]
+commit_parsers = [
+  { message = "^chore\\(release\\): prepare v", skip = true },
+  { message = "^Merge (pull request|branch) ", skip = true },
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^perf", group = "<!-- 1 -->Performance" },
+  { message = "^fix", group = "<!-- 2 -->Bug Fixes" },
+  { message = "^refactor", group = "<!-- 3 -->Refactoring" },
+  { message = "^(build|ci)", group = "<!-- 4 -->Build & Packaging" },
+  { message = "^docs", group = "<!-- 5 -->Documentation" },
+  { message = "^(chore|test|style)", group = "<!-- 6 -->Maintenance" },
+  { message = ".*", group = "<!-- 7 -->Other Changes" },
+]
+protect_breaking_commits = false
+filter_commits = false
+tag_pattern = "v[0-9].*"
+topo_order = false
+sort_commits = "newest"
