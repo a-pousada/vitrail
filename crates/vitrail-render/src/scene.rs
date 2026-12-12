@@ -2165,27 +2165,36 @@ fn write_uniform_value(buf: &mut [u8], field: &UniformField, vals: &[f32]) {
             }
         }
         UniformGlslType::Vec2 => {
-            let v = [
-                vals.first().copied().unwrap_or(0.0),
-                vals.get(1).copied().unwrap_or(0.0),
-            ];
+            let v = match vals {
+                [x] => [*x, *x],
+                _ => [
+                    vals.first().copied().unwrap_or(0.0),
+                    vals.get(1).copied().unwrap_or(0.0),
+                ],
+            };
             write_f32_slice(buf, field.offset, &v);
         }
         UniformGlslType::Vec3 => {
-            let v = [
-                vals.first().copied().unwrap_or(0.0),
-                vals.get(1).copied().unwrap_or(0.0),
-                vals.get(2).copied().unwrap_or(0.0),
-            ];
+            let v = match vals {
+                [x] => [*x, *x, *x],
+                _ => [
+                    vals.first().copied().unwrap_or(0.0),
+                    vals.get(1).copied().unwrap_or(0.0),
+                    vals.get(2).copied().unwrap_or(0.0),
+                ],
+            };
             write_f32_slice(buf, field.offset, &v);
         }
         UniformGlslType::Vec4 => {
-            let v = [
-                vals.first().copied().unwrap_or(0.0),
-                vals.get(1).copied().unwrap_or(0.0),
-                vals.get(2).copied().unwrap_or(0.0),
-                vals.get(3).copied().unwrap_or(1.0),
-            ];
+            let v = match vals {
+                [x] => [*x, *x, *x, *x],
+                _ => [
+                    vals.first().copied().unwrap_or(0.0),
+                    vals.get(1).copied().unwrap_or(0.0),
+                    vals.get(2).copied().unwrap_or(0.0),
+                    vals.get(3).copied().unwrap_or(1.0),
+                ],
+            };
             write_f32_slice(buf, field.offset, &v);
         }
         UniformGlslType::Mat2 => {
@@ -7831,5 +7840,33 @@ mod tests {
                 "round-trip failed for ({px}, {py}): got ({back_x}, {back_y})"
             );
         }
+    }
+
+    #[test]
+    fn write_uniform_value_splats_scalar_slider_into_vec_uniforms() {
+        let field = |ty| UniformField {
+            name: "g_Scale".into(),
+            ty,
+            array_len: None,
+            offset: 0,
+            size: 16,
+            material_key: Some("repeat".into()),
+            default_value: None,
+        };
+
+        let mut buf = [0u8; 16];
+        write_uniform_value(&mut buf, &field(UniformGlslType::Vec2), &[2.5]);
+        assert_eq!(f32::from_ne_bytes(buf[0..4].try_into().unwrap()), 2.5);
+        assert_eq!(f32::from_ne_bytes(buf[4..8].try_into().unwrap()), 2.5);
+
+        let mut buf3 = [0u8; 16];
+        write_uniform_value(&mut buf3, &field(UniformGlslType::Vec3), &[1.5]);
+        assert_eq!(f32::from_ne_bytes(buf3[0..4].try_into().unwrap()), 1.5);
+        assert_eq!(f32::from_ne_bytes(buf3[4..8].try_into().unwrap()), 1.5);
+        assert_eq!(f32::from_ne_bytes(buf3[8..12].try_into().unwrap()), 1.5);
+
+        let mut buf4 = [0u8; 16];
+        write_uniform_value(&mut buf4, &field(UniformGlslType::Vec4), &[0.2, 0.4, 0.6]);
+        assert_eq!(f32::from_ne_bytes(buf4[12..16].try_into().unwrap()), 1.0);
     }
 }

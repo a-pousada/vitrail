@@ -143,6 +143,11 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
+    fn read_u8(&mut self) -> Result<u8, MdlError> {
+        let b = self.read_bytes(1)?;
+        Ok(b[0])
+    }
+
     fn read_u16(&mut self) -> Result<u16, MdlError> {
         let b = self.read_bytes(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
@@ -317,18 +322,27 @@ impl MdlMesh {
         let mut animations = Vec::new();
         if let Some(mdla_pos) = cur.find_magic_from(mdat_end, b"MDLA00") {
             cur.pos = mdla_pos;
-            let _sec_magic = cur.read_cstr()?;
-            let _end_off = cur.read_u32()?;
+            let sec_magic = cur.read_cstr()?;
+            let mdla_version = sec_magic
+                .strip_prefix("MDLA")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(6);
+            let raw_end_off = cur.read_u32()? as usize;
+            let mdla_end = if raw_end_off >= cur.pos && raw_end_off <= data.len() {
+                raw_end_off
+            } else {
+                data.len()
+            };
             let num_anims = cur.read_u32()? as usize;
-            if num_anims > cur.remaining() / 26 {
+            let mdla_rem = mdla_end.saturating_sub(cur.pos);
+            if num_anims > mdla_rem / 26 {
                 return Err(MdlError::InvalidSection(format!(
-                    "animation count {num_anims} exceeds remaining bytes {}",
-                    cur.remaining()
+                    "animation count {num_anims} exceeds remaining bytes {mdla_rem}"
                 )));
             }
             animations.reserve(num_anims);
-            for anim_idx in 0..num_anims {
-                if cur.remaining() < 16 {
+            for _anim_idx in 0..num_anims {
+                if mdla_end.saturating_sub(cur.pos) < 16 {
                     break;
                 }
                 let id = cur.read_u32()?;
@@ -344,16 +358,21 @@ impl MdlMesh {
                 let frame_count = cur.read_u32()?;
                 let _unk2 = cur.read_u32()?;
                 let num_tracks = cur.read_u32()? as usize;
-                if num_tracks > cur.remaining() / 8 {
+                let track_rem = mdla_end.saturating_sub(cur.pos);
+                if num_tracks > track_rem / 8 {
                     return Err(MdlError::InvalidSection(format!(
-                        "animation track count {num_tracks} exceeds remaining bytes {}",
-                        cur.remaining()
+                        "animation track count {num_tracks} exceeds remaining bytes {track_rem}"
                     )));
                 }
                 let mut tracks = Vec::with_capacity(num_tracks);
                 for _ in 0..num_tracks {
                     let flags = cur.read_u32()?;
                     let track_bytes = cur.read_u32()? as usize;
+                    if track_bytes > mdla_end.saturating_sub(cur.pos) {
+                        return Err(MdlError::InvalidSection(format!(
+                            "animation track byte length {track_bytes} exceeds MDLA section bounds"
+                        )));
+                    }
                     let raw = cur.read_bytes(track_bytes)?;
                     let kf_count = track_bytes / 36;
                     let mut frames = Vec::with_capacity(kf_count);
@@ -388,9 +407,48 @@ impl MdlMesh {
                     tracks,
                 });
 
-                // Skip trailing animation event/footer block (35 bytes when event_count == 0).
-                if anim_idx + 1 < num_anims && cur.remaining() >= 35 {
-                    let _ = cur.read_bytes(35)?;
+                // Consume version-specific animation footer / extra curve blocks within MDLA bounds.
+                let footer_rem = mdla_end.saturating_sub(cur.pos);
+                if mdla_version <= 1 {
+                    if footer_rem >= 4 {
+                        let _ = cur.read_bytes(4)?;
+                    }
+                } else if mdla_version <= 3 {
+                    if footer_rem >= 9 {
+                        let _ = cur.read_bytes(9)?;
+                    }
+                } else if footer_rem >= 6 {
+                    let _event_count = cur.read_u32()?;
+                    let _flag = cur.read_u8()?;
+                    let extra_blocks = cur.read_u8()? as usize;
+                    for _ in 0..extra_blocks {
+                        if mdla_end.saturating_sub(cur.pos) < 12 {
+                            return Err(MdlError::InvalidSection(
+                                "truncated MDLA extra curve block header".into(),
+                            ));
+                        }
+                        let _u0 = cur.read_u32()?;
+                        let _f0 = cur.read_f32()?;
+                        let sub_count = cur.read_u32()? as usize;
+                        let sub_rem = mdla_end.saturating_sub(cur.pos);
+                        if sub_count > sub_rem / 4 {
+                            return Err(MdlError::InvalidSection(format!(
+                                "MDLA extra curve sub-track count {sub_count} exceeds remaining bytes {sub_rem}"
+                            )));
+                        }
+                        for _ in 0..sub_count {
+                            let byte_len = cur.read_u32()? as usize;
+                            if byte_len > mdla_end.saturating_sub(cur.pos) {
+                                return Err(MdlError::InvalidSection(format!(
+                                    "MDLA extra curve payload {byte_len} exceeds MDLA section bounds"
+                                )));
+                            }
+                            let _ = cur.read_bytes(byte_len)?;
+                        }
+                    }
+                    if mdla_end.saturating_sub(cur.pos) >= 29 {
+                        let _ = cur.read_bytes(29)?;
+                    }
                 }
             }
         }
@@ -1436,5 +1494,92 @@ mod tests {
         for v in &mesh.vertices {
             assert!((v.normal[2] - 1.0).abs() < 1e-5);
         }
+    }
+
+    fn append_single_track_anim(buf: &mut Vec<u8>, id: u32, name: &str, mode: &str, frames: u32) {
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unk
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(mode.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&30.0f32.to_le_bytes()); // fps
+        buf.extend_from_slice(&frames.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unk2
+        buf.extend_from_slice(&1u32.to_le_bytes()); // num_tracks
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&36u32.to_le_bytes()); // 1 keyframe
+        for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn parses_multi_anim_mdla0006_with_extra_curve_block() {
+        let mut raw = build_synthetic_two_bone_mdl("loop");
+        let mdla_pos = raw.windows(6).position(|w| w == b"MDLA00").unwrap();
+        raw.truncate(mdla_pos);
+
+        raw.extend_from_slice(b"MDLA0006\0");
+        let end_off_pos = raw.len();
+        raw.extend_from_slice(&0u32.to_le_bytes()); // patched below
+        raw.extend_from_slice(&2u32.to_le_bytes()); // num_anims = 2
+
+        // Anim 0 with an extra curve block (matches Workshop 3429616795)
+        append_single_track_anim(&mut raw, 264, "Animation 1", "loop", 252);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // event_count
+        raw.push(0); // flag
+        raw.push(1); // extra_blocks = 1
+        raw.extend_from_slice(&1u32.to_le_bytes()); // u0
+        raw.extend_from_slice(&6.797f32.to_le_bytes()); // f0
+        raw.extend_from_slice(&1u32.to_le_bytes()); // sub_count = 1
+        raw.extend_from_slice(&16u32.to_le_bytes()); // byte_len = 16 (4 floats)
+        for v in [0.0f32, 0.25, 0.75, 1.0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&[0u8; 29]); // tail
+
+        // Anim 1 with no extra curve block
+        append_single_track_anim(&mut raw, 280, "Animation 2", "loop", 120);
+        raw.extend_from_slice(&[0u8; 35]);
+
+        let end_off = raw.len() as u32;
+        raw[end_off_pos..end_off_pos + 4].copy_from_slice(&end_off.to_le_bytes());
+
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse multi-anim MDLA0006 with extra curve");
+        assert_eq!(mdl.animations.len(), 2);
+        assert_eq!(mdl.animations[0].id, 264);
+        assert_eq!(mdl.animations[0].name, "Animation 1");
+        assert_eq!(mdl.animations[0].frame_count, 252);
+        assert_eq!(mdl.animations[1].id, 280);
+        assert_eq!(mdl.animations[1].name, "Animation 2");
+        assert_eq!(mdl.animations[1].frame_count, 120);
+    }
+
+    #[test]
+    fn parses_multi_anim_mdla0003_with_9_byte_footer() {
+        let mut raw = build_synthetic_two_bone_mdl("loop");
+        let mdla_pos = raw.windows(6).position(|w| w == b"MDLA00").unwrap();
+        raw.truncate(mdla_pos);
+
+        raw.extend_from_slice(b"MDLA0003\0");
+        let end_off_pos = raw.len();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+
+        append_single_track_anim(&mut raw, 10, "Idle", "loop", 60);
+        raw.extend_from_slice(&[0u8; 9]);
+
+        append_single_track_anim(&mut raw, 11, "Blink", "single", 30);
+        raw.extend_from_slice(&[0u8; 9]);
+
+        let end_off = raw.len() as u32;
+        raw[end_off_pos..end_off_pos + 4].copy_from_slice(&end_off.to_le_bytes());
+
+        let mdl = MdlMesh::from_bytes(&raw).expect("parse multi-anim MDLA0003");
+        assert_eq!(mdl.animations.len(), 2);
+        assert_eq!(mdl.animations[0].id, 10);
+        assert_eq!(mdl.animations[1].id, 11);
+        assert_eq!(mdl.animations[1].mode, MdlAnimMode::Single);
     }
 }
