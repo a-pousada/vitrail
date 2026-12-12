@@ -226,14 +226,16 @@ impl TextRasterizer {
         let out_w = if target_size[0] > 1.0 {
             target_size[0].ceil() as u32
         } else {
-            (measured_w + padding * 2.0).ceil().max(1.0) as u32
+            // Add a 2px safety epsilon so subpixel width rounding never triggers an extra wrap
+            // when re-shaping inside `content_w` below.
+            (measured_w.ceil() + padding * 2.0 + 2.0).max(1.0) as u32
         }
         .clamp(1, 4096);
 
         let out_h = if target_size[1] > 1.0 {
             target_size[1].ceil() as u32
         } else {
-            (measured_h + padding * 2.0).ceil().max(1.0) as u32
+            (measured_h.ceil() + padding * 2.0).max(1.0) as u32
         }
         .clamp(1, 4096);
 
@@ -258,17 +260,20 @@ impl TextRasterizer {
             };
         }
 
-        // Re-set buffer width to match output box when auto-sized without explicit wrap width
-        if wrap_width.is_none() {
-            buffer.set_size(Some((out_w as f32 - padding * 2.0).max(1.0)), None);
+        // Re-shape the buffer to the actual interior box width so horizontal alignment
+        // (`Left`/`Center`/`Right`) aligns within the output texture instead of a much wider
+        // `max_width` wrap box (which would shift centered text right and clip it).
+        let content_w = (out_w as f32 - padding * 2.0).max(1.0);
+        if wrap_width.is_none_or(|w| (w - content_w).abs() > 0.5) {
+            buffer.set_size(Some(content_w), None);
             buffer.shape_until_scroll(&mut self.font_system, false);
         }
 
         let content_h = (out_h as f32 - padding * 2.0).max(0.0);
         let y_offset = match style.vertical_align {
             TextVAlign::Top => padding,
-            TextVAlign::Center => padding + ((content_h - measured_h) * 0.5).max(0.0),
-            TextVAlign::Bottom => padding + (content_h - measured_h).max(0.0),
+            TextVAlign::Center => padding + (content_h - measured_h) * 0.5,
+            TextVAlign::Bottom => padding + (content_h - measured_h),
         };
         let x_offset = padding;
 
@@ -421,5 +426,63 @@ mod tests {
             [0.0, 0.0],
         );
         assert!(large.height > small.height);
+    }
+
+    #[test]
+    fn centered_short_text_with_large_max_width_is_centered_not_clipped() {
+        let mut rast = TextRasterizer::new();
+        let style = TextLayerStyle {
+            pointsize: 32.0,
+            horizontal_align: TextHAlign::Center,
+            vertical_align: TextVAlign::Top,
+            padding: 35.0,
+            max_width: Some(1723.6572),
+            ..Default::default()
+        };
+        let out = rast.rasterize("Home", &style, [0.0, 0.0]);
+        assert!(out.width < 1000, "short text should auto-size tightly");
+        let mut min_x = out.width;
+        let mut max_x = 0u32;
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let a = out.rgba[((y * out.width + x) * 4 + 3) as usize];
+                if a > 32 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(min_x < max_x, "expected visible glyphs");
+        let center_x = (min_x + max_x) as f32 * 0.5;
+        let expected_center = out.width as f32 * 0.5;
+        assert!(
+            (center_x - expected_center).abs() < 24.0,
+            "glyph center {center_x} drifted far from texture center {expected_center}"
+        );
+    }
+
+    #[test]
+    fn multiline_wrapped_text_grows_height_without_bottom_clipping() {
+        let mut rast = TextRasterizer::new();
+        let single_style = TextLayerStyle {
+            pointsize: 32.0,
+            horizontal_align: TextHAlign::Center,
+            vertical_align: TextVAlign::Top,
+            padding: 35.0,
+            max_width: Some(900.0),
+            ..Default::default()
+        };
+        let single = rast.rasterize("Home", &single_style, [0.0, 0.0]);
+        let multi = rast.rasterize(
+            "Love Me Back (Fayahh Beat) - Slowed + Reverb",
+            &single_style,
+            [0.0, 0.0],
+        );
+        assert!(
+            multi.height >= single.height * 2 - 70,
+            "wrapped multi-line text ({}) should grow taller than single-line ({})",
+            multi.height,
+            single.height
+        );
     }
 }

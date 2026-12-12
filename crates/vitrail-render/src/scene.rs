@@ -256,7 +256,6 @@ struct PreparedTextLayer {
     tex_key: String,
     text_prop: SceneValue<String>,
     style: TextLayerStyle,
-    auto_size: bool,
     last_text: String,
     current_rgba: RasterizedText,
     dirty: bool,
@@ -280,10 +279,6 @@ struct PreparedTextTemplate {
     opaque_background: SceneValue<bool>,
     background_color: SceneValue<String>,
     drop_shadow: Option<vitrail_format::scene::TextDropShadowDef>,
-    size_prop: SceneValue<String>,
-    alignment: Option<String>,
-    base_origin: [f32; 3],
-    base_scale: [f32; 3],
 }
 
 #[derive(Clone)]
@@ -363,6 +358,9 @@ struct PreparedLayer {
     capture_composite_rts: Vec<String>,
     origin: [f32; 3],
     size: [f32; 2],
+    /// Normalized local-space offset from `origin` to the quad center in multiples of
+    /// `(width, height)`: e.g. `left => +0.5`, `right => -0.5`, `bottom => +0.5`, `top => -0.5`.
+    pivot_norm: [f32; 2],
     scale: [f32; 3],
     angles_z_rad: f32,
     parallax_depth: [f32; 2],
@@ -961,28 +959,47 @@ fn resolve_scheme_color(properties: &BTreeMap<String, ScenePropertyValue>) -> Op
     }
 }
 
-fn alignment_pivot_offset(alignment: Option<&str>, size: [f32; 2], scale: [f32; 3]) -> [f32; 2] {
+fn alignment_to_pivot_norm(alignment: Option<&str>) -> [f32; 2] {
     let a = alignment
         .map(str::trim)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let hw = (size[0] * scale[0].abs()) * 0.5;
-    let hh = (size[1] * scale[1].abs()) * 0.5;
-    let dx = if a.contains("left") {
-        hw
+    let px = if a.contains("left") {
+        0.5
     } else if a.contains("right") {
-        -hw
+        -0.5
     } else {
         0.0
     };
-    let dy = if a.contains("top") {
-        -hh
+    let py = if a.contains("top") {
+        -0.5
     } else if a.contains("bottom") {
-        hh
+        0.5
     } else {
         0.0
     };
-    [dx, dy]
+    [px, py]
+}
+
+fn text_align_to_pivot_norm(
+    horizontal_align: TextHAlign,
+    vertical_align: TextVAlign,
+    alignment: Option<&str>,
+) -> [f32; 2] {
+    if alignment.is_some_and(|s| !s.trim().is_empty()) {
+        return alignment_to_pivot_norm(alignment);
+    }
+    let px = match horizontal_align {
+        TextHAlign::Left => 0.5,
+        TextHAlign::Center => 0.0,
+        TextHAlign::Right => -0.5,
+    };
+    let py = match vertical_align {
+        TextVAlign::Top => -0.5,
+        TextVAlign::Center => 0.0,
+        TextVAlign::Bottom => 0.5,
+    };
+    [px, py]
 }
 
 fn shader_cache_dir() -> Option<PathBuf> {
@@ -3330,6 +3347,11 @@ fn load_or_build_scene_assets(
                 } else {
                     size
                 },
+                pivot_norm: if is_fullscreen_post {
+                    [0.0, 0.0]
+                } else {
+                    alignment_to_pivot_norm(obj.alignment.as_deref())
+                },
                 scale: if is_fullscreen_post {
                     [1.0, 1.0, 1.0]
                 } else {
@@ -3481,6 +3503,8 @@ fn load_or_build_scene_assets(
 
             let tex_key = format!("__vitrail_text_{idx}__");
             let layer_idx = layer_templates.len();
+            let horizontal_align = TextHAlign::from_str_opt(obj.horizontalalign.as_deref());
+            let vertical_align = TextVAlign::from_str_opt(obj.verticalalign.as_deref());
             layer_templates.push(PreparedLayer {
                 obj_idx: idx,
                 name: obj.name.clone().unwrap_or_else(|| format!("text-{idx}")),
@@ -3492,6 +3516,11 @@ fn load_or_build_scene_assets(
                 capture_composite_rts: Vec::new(),
                 origin,
                 size: [1.0, 1.0],
+                pivot_norm: text_align_to_pivot_norm(
+                    horizontal_align,
+                    vertical_align,
+                    obj.alignment.as_deref(),
+                ),
                 scale,
                 angles_z_rad: angles[2],
                 parallax_depth,
@@ -3513,8 +3542,8 @@ fn load_or_build_scene_assets(
                 text_prop: text_prop.clone(),
                 font: obj.font.clone(),
                 pointsize: obj.pointsize.clone(),
-                horizontal_align: TextHAlign::from_str_opt(obj.horizontalalign.as_deref()),
-                vertical_align: TextVAlign::from_str_opt(obj.verticalalign.as_deref()),
+                horizontal_align,
+                vertical_align,
                 padding: obj.padding.clone(),
                 limit_width: obj.limitwidth.clone(),
                 max_width: obj.maxwidth.clone(),
@@ -3523,10 +3552,6 @@ fn load_or_build_scene_assets(
                 opaque_background: obj.opaquebackground.clone(),
                 background_color: obj.backgroundcolor.clone(),
                 drop_shadow: obj.parsed_dropshadow(),
-                size_prop: obj.size.clone(),
-                alignment: obj.alignment.clone(),
-                base_origin: origin,
-                base_scale: scale,
             });
             continue;
         }
@@ -3784,21 +3809,12 @@ impl SceneWallpaper {
                     background_color: bg_color,
                     drop_shadow,
                 };
-                let raw_size = parse_vec2(&tpl.size_prop.resolve_string("0 0", props), [0.0, 0.0]);
-                let auto_size = raw_size[0] <= 1.0 || raw_size[1] <= 1.0;
-                let current_rgba = rast.rasterize(&initial_text, &style, raw_size);
-                let layer_size = if auto_size {
-                    [current_rgba.width as f32, current_rgba.height as f32]
-                } else {
-                    raw_size
-                };
-                let pivot_off =
-                    alignment_pivot_offset(tpl.alignment.as_deref(), layer_size, tpl.base_scale);
-                let mut text_origin = tpl.base_origin;
-                text_origin[0] += pivot_off[0];
-                text_origin[1] += pivot_off[1];
+                // Wallpaper Engine always auto-sizes text layer quads to the rasterized glyph
+                // bounds + padding (the `size` saved in `scene.json` is only the stale author-time
+                // placeholder box, e.g. 2x2 for empty placeholders or 1-line height before wrap).
+                let current_rgba = rast.rasterize(&initial_text, &style, [0.0, 0.0]);
+                let layer_size = [current_rgba.width as f32, current_rgba.height as f32];
                 if let Some(layer) = layers.get_mut(tpl.layer_idx) {
-                    layer.origin = text_origin;
                     layer.size = layer_size;
                 }
                 text_layers.push(PreparedTextLayer {
@@ -3807,7 +3823,6 @@ impl SceneWallpaper {
                     tex_key: tpl.tex_key.clone(),
                     text_prop: tpl.text_prop.clone(),
                     style,
-                    auto_size,
                     last_text: initial_text,
                     current_rgba,
                     dirty: false,
@@ -4165,15 +4180,8 @@ impl SceneWallpaper {
             if next_text == tl.last_text {
                 continue;
             }
-            let target_size = if tl.auto_size {
-                [0.0, 0.0]
-            } else {
-                self.layers[tl.layer_idx].size
-            };
-            let next_rgba = rast.rasterize(&next_text, &tl.style, target_size);
-            if tl.auto_size {
-                self.layers[tl.layer_idx].size = [next_rgba.width as f32, next_rgba.height as f32];
-            }
+            let next_rgba = rast.rasterize(&next_text, &tl.style, [0.0, 0.0]);
+            self.layers[tl.layer_idx].size = [next_rgba.width as f32, next_rgba.height as f32];
             tl.last_text = next_text;
             tl.current_rgba = next_rgba;
             tl.dirty = true;
@@ -5120,12 +5128,9 @@ impl SceneWallpaper {
             if tl.current_rgba.rgba.is_empty()
                 && let Some(rast) = &mut self.text_rasterizer
             {
-                let target_size = if tl.auto_size {
-                    [0.0, 0.0]
-                } else {
-                    self.layers[tl.layer_idx].size
-                };
-                tl.current_rgba = rast.rasterize(&tl.last_text, &tl.style, target_size);
+                tl.current_rgba = rast.rasterize(&tl.last_text, &tl.style, [0.0, 0.0]);
+                self.layers[tl.layer_idx].size =
+                    [tl.current_rgba.width as f32, tl.current_rgba.height as f32];
             }
             let tex = upload_rgba8_texture(
                 gpu,
@@ -5588,13 +5593,19 @@ impl SceneWallpaper {
     }
 }
 
-fn resolve_root_parallax_depth(
+/// Walks the parent chain to the root ancestor and returns `(root_origin_xy, root_parallax_depth)`.
+/// Child layers inherit their root ancestor's parallax displacement so parent-child groups
+/// (e.g. a rotating pendulum container with attached text and sprite layers) move rigidly together.
+fn resolve_root_parallax(
     hierarchy: &[ObjectHierarchyNode],
+    script_engine: Option<&SceneScriptEngine>,
+    elapsed_secs: f32,
     obj_idx: usize,
-    fallback: [f32; 2],
-) -> [f32; 2] {
+    fallback_origin: [f32; 2],
+    fallback_depth: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
     let Some(mut cur) = hierarchy.get(obj_idx) else {
-        return fallback;
+        return (fallback_origin, fallback_depth);
     };
     let mut cur_idx = obj_idx;
     let mut depth = 0;
@@ -5609,11 +5620,49 @@ fn resolve_root_parallax_depth(
         cur_idx = pidx;
         depth += 1;
     }
-    cur.parallax_depth
+    let root_origin = if cur.origin_prop.script.is_none()
+        && cur
+            .origin_prop
+            .animation
+            .as_ref()
+            .is_some_and(SceneTimelineAnimation::is_active)
+    {
+        cur.origin_prop
+            .resolve_vec3_animated(cur.origin, elapsed_secs)
+    } else {
+        script_engine
+            .and_then(|e| e.last_output().layers.get(cur_idx))
+            .map(|s| s.origin)
+            .unwrap_or(cur.origin)
+    };
+    ([root_origin[0], root_origin[1]], cur.parallax_depth)
 }
 
-fn compute_parallax_travel(ortho_dim: f32, cover_hidden: f32, parallax_amount: f32) -> f32 {
-    ortho_dim * cover_hidden.max(0.12) * parallax_amount.max(0.0)
+/// Wallpaper Engine 2D camera parallax offset for a root object at `root_origin`:
+/// camera position shifts from the orthographic center toward the smoothed cursor by
+/// `parallax_mouse`, and the layer displaces by `(root_origin - cam_pos) * amount * depth`.
+fn compute_camera_parallax_offset(
+    root_origin: [f32; 2],
+    ortho_size: [f32; 2],
+    pointer_smoothed: [f32; 2],
+    parallax_amount: f32,
+    parallax_mouse: f32,
+    parallax_depth: [f32; 2],
+) -> [f32; 2] {
+    let amount = parallax_amount.max(0.0);
+    if amount <= 1e-6 {
+        return [0.0, 0.0];
+    }
+    let cx = ortho_size[0] * 0.5;
+    let cy = ortho_size[1] * 0.5;
+    let cursor_x = pointer_smoothed[0] * ortho_size[0];
+    let cursor_y = (1.0 - pointer_smoothed[1]) * ortho_size[1];
+    let cam_x = cx + (cursor_x - cx) * parallax_mouse;
+    let cam_y = cy + (cursor_y - cy) * parallax_mouse;
+    [
+        (root_origin[0] - cam_x) * amount * parallax_depth[0],
+        (root_origin[1] - cam_y) * amount * parallax_depth[1],
+    ]
 }
 
 fn resolve_particle_overrides(
@@ -6168,15 +6217,6 @@ impl WallpaperInstance for SceneWallpaper {
         let surf_h = surf_size[1] as f32;
         let surf_aspect = surf_w / surf_h;
         let scene_aspect = ortho_w / ortho_h.max(1.0);
-        let (cover_hidden_x, cover_hidden_y) = if self.fit == VideoFitMode::Cover {
-            if surf_aspect > scene_aspect {
-                (0.0, (1.0 - scene_aspect / surf_aspect).clamp(0.0, 0.95))
-            } else {
-                ((1.0 - surf_aspect / scene_aspect).clamp(0.0, 0.95), 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
         let scene_pointer_uv = screen_uv_to_scene_uv(
             self.pointer_target,
             surf_aspect,
@@ -6187,8 +6227,6 @@ impl WallpaperInstance for SceneWallpaper {
         );
         let pointer_world_x = scene_pointer_uv[0] * ortho_w;
         let pointer_world_y = (1.0 - scene_pointer_uv[1]) * ortho_h;
-        let travel_x = compute_parallax_travel(ortho_w, cover_hidden_x, parallax_amount);
-        let travel_y = compute_parallax_travel(ortho_h, cover_hidden_y, parallax_amount);
 
         let clear_color = wgpu::Color {
             r: clear_rgb[0] as f64,
@@ -6241,26 +6279,25 @@ impl WallpaperInstance for SceneWallpaper {
                         continue;
                     };
 
-                    let part_pdepth = resolve_root_parallax_depth(
+                    let (part_root_origin, part_pdepth) = resolve_root_parallax(
                         &assets.hierarchy,
+                        script_engine,
+                        elapsed_secs,
                         part.obj_idx,
+                        [part.origin[0], part.origin[1]],
                         part.parallax_depth,
                     );
-                    let px_off = if parallax_on {
-                        -(self.pointer_smoothed[0] - 0.5)
-                            * travel_x
-                            * parallax_mouse
-                            * part_pdepth[0]
+                    let [px_off, py_off] = if parallax_on {
+                        compute_camera_parallax_offset(
+                            part_root_origin,
+                            [ortho_w, ortho_h],
+                            self.pointer_smoothed,
+                            parallax_amount,
+                            parallax_mouse,
+                            part_pdepth,
+                        )
                     } else {
-                        0.0
-                    };
-                    let py_off = if parallax_on {
-                        (self.pointer_smoothed[1] - 0.5)
-                            * travel_y
-                            * parallax_mouse
-                            * part_pdepth[1]
-                    } else {
-                        0.0
+                        [0.0, 0.0]
                     };
 
                     // Refraction-mode particles (e.g. `rain_screen_4k` with `REFRACT: 1`) carry
@@ -6349,35 +6386,25 @@ impl WallpaperInstance for SceneWallpaper {
                         continue;
                     };
 
-                    let layer_pdepth = if layer.is_fullscreen_post {
-                        [0.0, 0.0]
-                    } else {
-                        resolve_root_parallax_depth(
+                    let [px_off, py_off] = if parallax_on && !layer.is_fullscreen_post {
+                        let (root_origin, layer_pdepth) = resolve_root_parallax(
                             &assets.hierarchy,
+                            script_engine,
+                            elapsed_secs,
                             layer.obj_idx,
+                            [origin[0], origin[1]],
                             layer.parallax_depth,
+                        );
+                        compute_camera_parallax_offset(
+                            root_origin,
+                            [ortho_w, ortho_h],
+                            self.pointer_smoothed,
+                            parallax_amount,
+                            parallax_mouse,
+                            layer_pdepth,
                         )
-                    };
-                    let px_off = if parallax_on {
-                        -(self.pointer_smoothed[0] - 0.5)
-                            * travel_x
-                            * parallax_mouse
-                            * layer_pdepth[0]
                     } else {
-                        0.0
-                    };
-                    let py_off = if parallax_on {
-                        (self.pointer_smoothed[1] - 0.5)
-                            * travel_y
-                            * parallax_mouse
-                            * layer_pdepth[1]
-                    } else {
-                        0.0
-                    };
-                    let (layer_cx, layer_cy) = if layer.is_fullscreen_post {
-                        (ortho_w * 0.5, ortho_h * 0.5)
-                    } else {
-                        (origin[0] + px_off + shake_x, origin[1] + py_off + shake_y)
+                        [0.0, 0.0]
                     };
                     let raw_w = layer.size[0] * scale[0];
                     let raw_h = layer.size[1] * scale[1];
@@ -6390,6 +6417,24 @@ impl WallpaperInstance for SceneWallpaper {
                         raw_h.signum()
                     } else {
                         raw_h
+                    };
+                    let (pivot_dx, pivot_dy) = if !layer.is_fullscreen_post
+                        && (layer.pivot_norm[0] != 0.0 || layer.pivot_norm[1] != 0.0)
+                    {
+                        let ldx = layer.pivot_norm[0] * layer_w;
+                        let ldy = layer.pivot_norm[1] * layer_h;
+                        let (s, c) = angles_z_rad.sin_cos();
+                        (ldx * c - ldy * s, ldx * s + ldy * c)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let (layer_cx, layer_cy) = if layer.is_fullscreen_post {
+                        (ortho_w * 0.5, ortho_h * 0.5)
+                    } else {
+                        (
+                            origin[0] + pivot_dx + px_off + shake_x,
+                            origin[1] + pivot_dy + py_off + shake_y,
+                        )
                     };
                     let compose_src_rt = layer
                         .compose_source_rt
@@ -7313,11 +7358,11 @@ mod tests {
     }
 
     #[test]
-    fn parented_layers_inherit_root_parallax_and_travel_scales_by_amount() {
-        let mk_node = |parent_idx, parallax_depth| ObjectHierarchyNode {
+    fn parented_layers_inherit_root_parallax_and_camera_offset_matches_we() {
+        let mk_node = |parent_idx, origin, parallax_depth| ObjectHierarchyNode {
             parent_idx,
             attachment: None,
-            origin: [0.0; 3],
+            origin,
             scale: [1.0; 3],
             angles: [0.0; 3],
             parallax_depth,
@@ -7328,27 +7373,70 @@ mod tests {
             alpha_prop: vitrail_format::SceneValue::default(),
         };
         let hierarchy = vec![
-            mk_node(None, [0.0, 0.0]),
-            mk_node(Some(0), [1.0, 1.0]),
-            mk_node(Some(1), [0.5, 0.5]),
-            mk_node(None, [0.75, 0.25]),
+            mk_node(None, [1920.0, -1080.0, 0.0], [0.3, -0.7]),
+            mk_node(Some(0), [-55.0, 2013.28, 0.0], [1.0, 1.0]),
+            mk_node(Some(1), [54.12, 2000.0, 0.0], [0.0, 0.0]),
+            mk_node(None, [1920.0, 1080.0, 0.0], [0.75, 0.25]),
         ];
         assert_eq!(
-            resolve_root_parallax_depth(&hierarchy, 1, [1.0, 1.0]),
-            [0.0, 0.0]
+            resolve_root_parallax(&hierarchy, None, 0.0, 1, [0.0, 0.0], [1.0, 1.0]),
+            ([1920.0, -1080.0], [0.3, -0.7])
         );
         assert_eq!(
-            resolve_root_parallax_depth(&hierarchy, 2, [0.5, 0.5]),
-            [0.0, 0.0]
+            resolve_root_parallax(&hierarchy, None, 0.0, 2, [0.0, 0.0], [0.5, 0.5]),
+            ([1920.0, -1080.0], [0.3, -0.7])
         );
         assert_eq!(
-            resolve_root_parallax_depth(&hierarchy, 3, [1.0, 1.0]),
-            [0.75, 0.25]
+            resolve_root_parallax(&hierarchy, None, 0.0, 3, [0.0, 0.0], [1.0, 1.0]),
+            ([1920.0, 1080.0], [0.75, 0.25])
         );
-        // Wide scene (cover_hidden=0.25) with 1% parallax_amount must scale down proportionally.
-        let travel_small = compute_parallax_travel(5160.0, 0.25, 0.01);
-        assert!((travel_small - 12.9).abs() < 0.1);
-        assert_eq!(compute_parallax_travel(5160.0, 0.25, 0.0), 0.0);
+
+        // Confused Frieren `Calendar` (`origin = (1920, -1080)`, `pdepth = (0.3, -0.7)`,
+        // `amount = 0.2`, `mouse_influence = 0.5`) lifts by +302.4px at center cursor.
+        let off_center = compute_camera_parallax_offset(
+            [1920.0, -1080.0],
+            [3840.0, 2160.0],
+            [0.5, 0.5],
+            0.2,
+            0.5,
+            [0.3, -0.7],
+        );
+        assert!(off_center[0].abs() < 1e-3);
+        assert!((off_center[1] - 302.4).abs() < 0.1);
+
+        // Zero parallax amount produces zero shift.
+        assert_eq!(
+            compute_camera_parallax_offset(
+                [1920.0, -1080.0],
+                [3840.0, 2160.0],
+                [0.2, 0.3],
+                0.0,
+                0.5,
+                [0.3, -0.7],
+            ),
+            [0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn text_alignment_defines_quad_pivot_norm() {
+        assert_eq!(
+            text_align_to_pivot_norm(TextHAlign::Right, TextVAlign::Center, None),
+            [-0.5, 0.0]
+        );
+        assert_eq!(
+            text_align_to_pivot_norm(TextHAlign::Left, TextVAlign::Center, None),
+            [0.5, 0.0]
+        );
+        assert_eq!(
+            text_align_to_pivot_norm(TextHAlign::Center, TextVAlign::Top, None),
+            [0.0, -0.5]
+        );
+        assert_eq!(
+            text_align_to_pivot_norm(TextHAlign::Center, TextVAlign::Bottom, None),
+            [0.0, 0.5]
+        );
+        assert_eq!(alignment_to_pivot_norm(Some("bottom")), [0.0, 0.5]);
     }
 
     #[test]
