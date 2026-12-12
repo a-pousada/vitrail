@@ -14,17 +14,26 @@
 //! Any unsupported GPU, non-NV12 pixel format, odd dimensions, or GLES fallback seamlessly
 //! uses the existing CPU-transfer pipeline.
 
-use anyhow::{Context, Result, bail};
+#[cfg(vitrail_vk_video_zerocopy)]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(vitrail_vk_video_zerocopy)]
 use ash::vk;
 #[cfg(vitrail_vk_video_zerocopy)]
 use ash::vk::Handle;
+#[cfg(vitrail_vk_video_zerocopy)]
+use parking_lot::RawMutex;
+#[cfg(vitrail_vk_video_zerocopy)]
 use parking_lot::lock_api::RawMutex as RawMutexTrait;
-use parking_lot::{Condvar, Mutex, RawMutex};
+use parking_lot::{Condvar, Mutex};
+#[cfg(vitrail_vk_video_zerocopy)]
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::warn;
+#[cfg(vitrail_vk_video_zerocopy)]
+use tracing::{debug, info};
 
 #[cfg(vitrail_vk_video_zerocopy)]
 use ffmpeg_the_third::ffi;

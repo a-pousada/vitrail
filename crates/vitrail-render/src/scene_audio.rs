@@ -135,11 +135,15 @@ impl StereoF32Resampler {
 
         let prev_len = out.len();
         out.resize(prev_len + (max_out as usize) * MIX_CHANNELS, 0.0);
-        let out_ptr = unsafe { out.as_mut_ptr().add(prev_len) as *mut u8 };
-        let in_ptrs = av.extended_data as *const *const u8;
+        let mut out_ptr = unsafe { out.as_mut_ptr().add(prev_len) as *mut u8 };
+        let out_ptrs = (&mut out_ptr) as *mut *mut u8;
+        let in_ptrs = av.extended_data.cast::<*const u8>();
 
+        // FFmpeg <= 7.1 takes (*mut *mut u8, *mut *const u8), while FFmpeg 8+ takes
+        // (*const *mut u8, *const *const u8); `as _` bridges both ABIs cleanly.
+        #[allow(clippy::unnecessary_cast)]
         let converted =
-            unsafe { ffi::swr_convert(self.swr, &out_ptr, max_out, in_ptrs, in_samples) };
+            unsafe { ffi::swr_convert(self.swr, out_ptrs as _, max_out, in_ptrs as _, in_samples) };
         if converted <= 0 {
             out.truncate(prev_len);
             return false;
