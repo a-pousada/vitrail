@@ -52,9 +52,9 @@ done
 
 if command -v cargo >/dev/null 2>&1; then
   echo "==> Syncing Cargo.lock workspace version"
-  cargo metadata --format-version=1 --no-deps >/dev/null
+  cargo update --workspace
 else
-  echo "Warning: cargo not in PATH; run 'nix develop -c cargo metadata --format-version=1 --no-deps >/dev/null' to sync Cargo.lock" >&2
+  echo "Warning: cargo not in PATH; run 'nix develop -c cargo update --workspace' to sync Cargo.lock" >&2
 fi
 
 echo "==> Diff summary:"
