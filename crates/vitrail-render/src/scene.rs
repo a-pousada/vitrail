@@ -150,7 +150,7 @@ impl BlendKind {
         // Wallpaper Engine `colorBlendMode` overrides the base material `"translucent"` mode
         // (from `common_blending.h`: 6/10 = Lighten/Max, 7/8 = Screen/Dodge, 9/31/32 = Add, 2 = Multiply).
         match color_blend_mode {
-            9 | 31 | 32 => return Self::Additive,
+            9 | 22 | 31 | 32 => return Self::Additive,
             6 | 10 => return Self::Lighten,
             7 | 8 => return Self::Screen,
             1 | 2 | 3 | 5 => return Self::Multiply,
@@ -303,6 +303,7 @@ struct PreparedParticleTemplate {
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
     blend: BlendKind,
+    is_refract: bool,
     doc: ParticleDocument,
     seed: u64,
 }
@@ -393,6 +394,7 @@ struct PreparedParticleLayer {
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
     blend: BlendKind,
+    is_refract: bool,
     system: ParticleSystemInstance,
 }
 
@@ -2038,6 +2040,66 @@ fn ortho_quad_mvp(
     ]
 }
 
+/// Exact inverse of `ortho_quad_mvp` applied to a fullscreen `scene_fbo` unit quad `[-0.5, 0.5]^2`
+/// so that seeding `ping_a` for a rotated or negatively-scaled `composelayer` (`copybackground`)
+/// places every background pixel at the exact `(u, v)` coordinate where the layer will composite
+/// it back onto `scene_fbo`.
+fn compose_bg_seed_mvp(
+    ortho_w: f32,
+    ortho_h: f32,
+    cx: f32,
+    cy: f32,
+    quad_w: f32,
+    quad_h: f32,
+    angle_z: f32,
+) -> [[f32; 4]; 4] {
+    let safe_w = if quad_w.abs() < 1e-3 {
+        if quad_w < 0.0 { -1.0 } else { 1.0 }
+    } else {
+        quad_w
+    };
+    let safe_h = if quad_h.abs() < 1e-3 {
+        if quad_h < 0.0 { -1.0 } else { 1.0 }
+    } else {
+        quad_h
+    };
+    let inv_w = 2.0 / safe_w;
+    let inv_h = 2.0 / safe_h;
+    let cos_a = angle_z.cos();
+    let sin_a = angle_z.sin();
+    let ox = 0.5 * ortho_w - cx;
+    let oy = 0.5 * ortho_h - cy;
+    let c0x = ortho_w * cos_a * inv_w;
+    let c0y = -ortho_w * sin_a * inv_h;
+    let c1x = ortho_h * sin_a * inv_w;
+    let c1y = ortho_h * cos_a * inv_h;
+    let tx = (ox * cos_a + oy * sin_a) * inv_w;
+    let ty = (-ox * sin_a + oy * cos_a) * inv_h;
+    [
+        [c0x, c0y, 0.0, 0.0],
+        [c1x, c1y, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [tx, ty, 0.0, 1.0],
+    ]
+}
+
+fn is_builtin_image_shader(shader: &str) -> bool {
+    matches!(
+        shader.trim().to_ascii_lowercase().as_str(),
+        "" | "genericimage"
+            | "genericimage2"
+            | "genericimage4"
+            | "generic"
+            | "generic2"
+            | "generic4"
+            | "solid"
+            | "flat"
+            | "composelayer"
+            | "text"
+            | "genericparticle"
+    )
+}
+
 fn write_f32_slice(buf: &mut [u8], offset: usize, vals: &[f32]) {
     let bytes = bytemuck::cast_slice::<f32, u8>(vals);
     if offset + bytes.len() <= buf.len() {
@@ -2921,6 +2983,128 @@ fn load_or_build_scene_assets(
                 .unwrap_or(default_size);
 
             let mut prepared_effects = Vec::new();
+            // Compile custom base material shaders (e.g. spritesheet cel shaders like
+            // `angelblink_18` or vertex/fragment wind shaders like `angelwind_*`) as the
+            // layer's initial offscreen pass so the raw texture atlas is never drawn unsliced.
+            if !is_fullscreen_post
+                && !is_compose_layer
+                && !is_solid
+                && !is_builtin_image_shader(&base_pass.shader)
+                && let Some((vert_src, frag_src)) = vfs.read_shader_sources(&base_pass.shader)
+            {
+                let mut combos = base_pass.combos.clone();
+                let mut constants = base_pass.constantshadervalues.clone();
+                for (mat_key, user_key) in &base_pass.usershadervalues {
+                    constants
+                        .entry(mat_key.clone())
+                        .or_insert_with(|| serde_json::json!({ "user": user_key }));
+                }
+                let textures = base_pass.textures.clone();
+                for (slot, combo_name) in
+                    vitrail_shader::preprocess::extract_texture_combos(&vert_src)
+                        .into_iter()
+                        .chain(vitrail_shader::preprocess::extract_texture_combos(
+                            &frag_src,
+                        ))
+                {
+                    let is_bound = textures
+                        .get(slot)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if is_bound {
+                        combos.entry(combo_name).or_insert(1);
+                    }
+                }
+                let shader_key = (base_pass.shader.clone(), combos.clone());
+                let compiled_prog = if let Some(cached) = shader_cache.get(&shader_key) {
+                    Ok(Arc::clone(cached))
+                } else {
+                    compile_we_shader_pair(
+                        &vert_src,
+                        &frag_src,
+                        &combos,
+                        &include_loader,
+                        cache_dir.as_deref(),
+                    )
+                    .map(|p| {
+                        let arc = Arc::new(p);
+                        shader_cache.insert(shader_key, Arc::clone(&arc));
+                        arc
+                    })
+                };
+                match compiled_prog {
+                    Ok(program) => {
+                        if program.reflection.uses_pointer {
+                            any_shader_uses_pointer = true;
+                        }
+                        if program.reflection.uses_audio {
+                            any_shader_uses_audio = true;
+                        }
+                        let max_slot = textures.len().max(
+                            program
+                                .reflection
+                                .textures
+                                .iter()
+                                .map(|tb| tb.slot as usize + 1)
+                                .max()
+                                .unwrap_or(0),
+                        );
+                        let mut aux_textures = Vec::with_capacity(max_slot);
+                        let mut pass_binds: Vec<(usize, String)> = Vec::new();
+                        for slot in 0..max_slot {
+                            if slot == 0 {
+                                aux_textures.push(None);
+                            } else {
+                                let explicit_ref = textures.get(slot).and_then(Option::as_deref);
+                                let default_ref = program
+                                    .reflection
+                                    .textures
+                                    .iter()
+                                    .find(|tb| tb.slot as usize == slot)
+                                    .and_then(|tb| tb.default_texture.as_deref());
+                                let chosen_ref = explicit_ref.or(default_ref);
+                                if let Some(rt_ref) = chosen_ref
+                                    && (rt_ref.eq_ignore_ascii_case("_rt_FullFrameBuffer")
+                                        || rt_ref.starts_with("_rt_imageLayerComposite_"))
+                                {
+                                    pass_binds.push((slot, rt_ref.to_string()));
+                                    aux_textures.push(None);
+                                } else {
+                                    aux_textures.push(chosen_ref.and_then(|r| {
+                                        register_tex_header(
+                                            &vfs,
+                                            &mut tex_headers,
+                                            &mut texture_vpaths,
+                                            r,
+                                        )
+                                    }));
+                                }
+                            }
+                        }
+                        compiled_effects_count += 1;
+                        prepared_effects.push(PreparedEffectPass {
+                            effect_idx: usize::MAX,
+                            pass_idx: 0,
+                            shader_name: base_pass.shader.clone(),
+                            program,
+                            constants,
+                            aux_textures,
+                            target: None,
+                            bind: pass_binds,
+                            visible_prop: vitrail_format::SceneValue::default(),
+                            blend: BlendKind::Opaque,
+                        });
+                    }
+                    Err(err) => {
+                        skipped_effects_count += 1;
+                        warn!(
+                            shader = %base_pass.shader,
+                            error = %err,
+                            "skipping custom base material shader that failed WGSL compilation"
+                        );
+                    }
+                }
+            }
             for (ei, eff_ov) in obj.effects.iter().enumerate() {
                 if eff_ov.visible.user_property.is_none()
                     && eff_ov.visible.script.is_none()
@@ -3314,7 +3498,7 @@ fn load_or_build_scene_assets(
                 alpha_prop: obj.alpha.clone(),
                 color_prop: obj.color.clone(),
                 visible_prop: obj.visible.clone(),
-                blend: BlendKind::Translucent,
+                blend: BlendKind::from_we(None, obj.color_blend_mode),
                 effects: text_effects,
                 sprite_frames: Vec::new(),
                 sprite_time: 0.0,
@@ -3376,12 +3560,17 @@ fn load_or_build_scene_assets(
                     }
                 }
 
-                let (tex_path, sprite_frames, atlas_size, blend) = if let Some(mat_str) =
+                let (tex_path, sprite_frames, atlas_size, blend, is_refract) = if let Some(mat_str) =
                     vfs.read_string(&p_doc.material)
                     && let Ok(mat) = parse_json_lenient::<MaterialDocument>(&mat_str)
                     && let Some(pass) = mat.passes.first()
                 {
-                    let blend = BlendKind::from_we_str(pass.blending.as_deref());
+                    let is_refract = pass.combos.get("REFRACT").copied().unwrap_or(0) != 0;
+                    let blend = if is_refract {
+                        BlendKind::Screen
+                    } else {
+                        BlendKind::from_we_str(pass.blending.as_deref())
+                    };
                     if let Some(tex_ref) = pass.textures.first().and_then(|t| t.as_deref())
                         && let Some(tp) = register_tex_header(
                             &vfs,
@@ -3396,6 +3585,7 @@ fn load_or_build_scene_assets(
                             meta.spritesheet_frames.clone(),
                             [meta.texture_width.max(1), meta.texture_height.max(1)],
                             blend,
+                            is_refract,
                         )
                     } else {
                         (
@@ -3403,6 +3593,7 @@ fn load_or_build_scene_assets(
                             Vec::new(),
                             [64, 64],
                             blend,
+                            is_refract,
                         )
                     }
                 } else {
@@ -3411,6 +3602,7 @@ fn load_or_build_scene_assets(
                         Vec::new(),
                         [64, 64],
                         BlendKind::Additive,
+                        false,
                     )
                 };
 
@@ -3435,6 +3627,7 @@ fn load_or_build_scene_assets(
                     sprite_frames,
                     atlas_size,
                     blend,
+                    is_refract,
                     doc: p_doc,
                     seed: sub_seed,
                 });
@@ -3658,6 +3851,7 @@ impl SceneWallpaper {
                 sprite_frames: tpl.sprite_frames.clone(),
                 atlas_size: tpl.atlas_size,
                 blend: tpl.blend,
+                is_refract: tpl.is_refract,
                 system: sys,
             });
         }
@@ -3682,6 +3876,13 @@ impl SceneWallpaper {
             let alpha_init = obj.alpha.resolve(1.0, props);
             let color_init = obj.color.resolve_color([1.0, 1.0, 1.0], props);
 
+            // Wallpaper Engine `scene.json` stores `angles` in radians, whereas SceneScript
+            // `ILayer.angles` operates in degrees (e.g. `lookAt` clamping `±25` deg).
+            let angles_deg = [
+                node.angles[0].to_degrees(),
+                node.angles[1].to_degrees(),
+                node.angles[2].to_degrees(),
+            ];
             script_layer_inits.push(ScriptLayerInit {
                 index: idx,
                 id: obj.id.unwrap_or(idx as i64),
@@ -3690,7 +3891,7 @@ impl SceneWallpaper {
                 alpha: alpha_init,
                 origin: node.origin,
                 scale: node.scale,
-                angles: node.angles,
+                angles: angles_deg,
                 size: size_hint,
                 color: color_init,
                 parallax_depth: node.parallax_depth,
@@ -3760,7 +3961,7 @@ impl SceneWallpaper {
                     target: ScriptTarget::LayerAngles,
                     source: src.clone(),
                     script_properties: obj.angles.script_properties.clone(),
-                    initial_value: ScriptVal::Vec3(node.angles),
+                    initial_value: ScriptVal::Vec3(angles_deg),
                 });
             }
             if let Some(src) = &obj.color.script {
@@ -5296,7 +5497,7 @@ impl SceneWallpaper {
                 .resolve_vec3_animated([0.0, 0.0, default_angles_z], elapsed_secs)[2]
         } else {
             script_layer
-                .map(|s| s.angles[2])
+                .map(|s| s.angles[2].to_radians())
                 .unwrap_or(default_angles_z)
         };
         let color = script_layer.map(|s| s.color).unwrap_or(default_color);
@@ -5352,7 +5553,9 @@ impl SceneWallpaper {
                     .angles_prop
                     .resolve_vec3_animated(pnode.angles, elapsed_secs)[2]
             } else {
-                p_script.map(|s| s.angles[2]).unwrap_or(pnode.angles[2])
+                p_script
+                    .map(|s| s.angles[2].to_radians())
+                    .unwrap_or(pnode.angles[2])
             };
 
             visible = visible && p_vis;
@@ -6060,6 +6263,20 @@ impl WallpaperInstance for SceneWallpaper {
                         0.0
                     };
 
+                    // Refraction-mode particles (e.g. `rain_screen_4k` with `REFRACT: 1`) carry
+                    // pure-white RGB droplet masks intended for background refraction rather than
+                    // opaque white paint; render them as subtle translucent glass highlights so
+                    // they never blow out into solid white blobs or trigger bloom.
+                    let color_tint = if part.is_refract {
+                        [
+                            color[0] * 0.72,
+                            color[1] * 0.78,
+                            color[2] * 0.85,
+                            alpha * 0.14,
+                        ]
+                    } else {
+                        [color[0], color[1], color[2], alpha]
+                    };
                     particle_draw_slot += 1;
                     let pu = ParticleUniforms {
                         mvp: ortho_particle_mvp(
@@ -6068,7 +6285,7 @@ impl WallpaperInstance for SceneWallpaper {
                             px_off + shake_x,
                             py_off + shake_y,
                         ),
-                        color_tint: [color[0], color[1], color[2], alpha],
+                        color_tint,
                         tex_format: tex_entry.tex0_format,
                         _pad: [0; 3],
                     };
@@ -6377,37 +6594,59 @@ impl WallpaperInstance for SceneWallpaper {
                         // on small/medium layers while keeping exact [0..1] UVs!).
                         let eff_px_w = layer_w.abs() * (fbo_w_f / ortho_w.max(1.0));
                         let eff_px_h = layer_h.abs() * (fbo_h_f / ortho_h.max(1.0));
-                        let (ping_tier, ping_pair) =
-                            if layer.is_fullscreen_post || compose_src_rt.is_some() {
-                                (PingTier::Full, ping_full)
-                            } else if let Some(pq) = &state.ping_quarter
-                                && eff_px_w <= pq.a.width as f32 * 1.15
-                                && eff_px_h <= pq.a.height as f32 * 1.15
-                            {
-                                (PingTier::Quarter, pq)
-                            } else if let Some(ph) = &state.ping_half
-                                && eff_px_w <= ph.a.width as f32 * 1.15
-                                && eff_px_h <= ph.a.height as f32 * 1.15
-                            {
-                                (PingTier::Half, ph)
-                            } else {
-                                (PingTier::Full, ping_full)
-                            };
+                        let (ping_tier, ping_pair) = if layer.is_fullscreen_post
+                            || layer.is_compose_copy_bg
+                            || compose_src_rt.is_some()
+                        {
+                            (PingTier::Full, ping_full)
+                        } else if let Some(pq) = &state.ping_quarter
+                            && eff_px_w <= pq.a.width as f32 * 1.15
+                            && eff_px_h <= pq.a.height as f32 * 1.15
+                        {
+                            (PingTier::Quarter, pq)
+                        } else if let Some(ph) = &state.ping_half
+                            && eff_px_w <= ph.a.width as f32 * 1.15
+                            && eff_px_h <= ph.a.height as f32 * 1.15
+                        {
+                            (PingTier::Half, ph)
+                        } else {
+                            (PingTier::Full, ping_full)
+                        };
 
                         quad_draw_slot += 1;
-                        let seed_uv = if layer.is_fullscreen_post {
-                            [0.0, 0.0, 1.0, 1.0]
+                        let (seed_mvp, seed_uv) = if layer.is_fullscreen_post {
+                            (
+                                [
+                                    [2.0, 0.0, 0.0, 0.0],
+                                    [0.0, 2.0, 0.0, 0.0],
+                                    [0.0, 0.0, 1.0, 0.0],
+                                    [0.0, 0.0, 0.0, 1.0],
+                                ],
+                                [0.0, 0.0, 1.0, 1.0],
+                            )
                         } else if layer.is_compose_copy_bg {
-                            let w = layer_w.abs().max(1.0);
-                            let h = layer_h.abs().max(1.0);
-                            [
-                                (layer_cx - w * 0.5) / ortho_w.max(1.0),
-                                1.0 - (layer_cy + h * 0.5) / ortho_h.max(1.0),
-                                w / ortho_w.max(1.0),
-                                h / ortho_h.max(1.0),
-                            ]
+                            (
+                                compose_bg_seed_mvp(
+                                    ortho_w,
+                                    ortho_h,
+                                    layer_cx,
+                                    layer_cy,
+                                    layer_w,
+                                    layer_h,
+                                    angles_z_rad,
+                                ),
+                                [0.0, 0.0, 1.0, 1.0],
+                            )
                         } else {
-                            base_uv_rect
+                            (
+                                [
+                                    [2.0, 0.0, 0.0, 0.0],
+                                    [0.0, 2.0, 0.0, 0.0],
+                                    [0.0, 0.0, 1.0, 0.0],
+                                    [0.0, 0.0, 0.0, 1.0],
+                                ],
+                                base_uv_rect,
+                            )
                         };
                         let active_image_id = layer
                             .sprite_frames
@@ -6425,12 +6664,7 @@ impl WallpaperInstance for SceneWallpaper {
                             )
                         };
                         let seed_u = QuadUniforms {
-                            mvp: [
-                                [2.0, 0.0, 0.0, 0.0],
-                                [0.0, 2.0, 0.0, 0.0],
-                                [0.0, 0.0, 1.0, 0.0],
-                                [0.0, 0.0, 0.0, 1.0],
-                            ],
+                            mvp: seed_mvp,
                             uv_rect: seed_uv,
                             color_alpha: [1.0, 1.0, 1.0, 1.0],
                             tex_format: seed_tex_format,
@@ -6513,6 +6747,11 @@ impl WallpaperInstance for SceneWallpaper {
 
                             let (layer_eff_w, layer_eff_h) = if layer.is_fullscreen_post {
                                 (ortho_w.max(1.0), ortho_h.max(1.0))
+                            } else if layer.is_compose_copy_bg {
+                                // Compose layers (`composelayer.json`) run effects in unscaled
+                                // model space (e.g. 2000x2000 `audio_ring`) before the layer's
+                                // scale/rotation transform squashes them onto `scene_fbo`.
+                                (layer.size[0].abs().max(1.0), layer.size[1].abs().max(1.0))
                             } else {
                                 (layer_w.abs().max(1.0), layer_h.abs().max(1.0))
                             };
@@ -7151,5 +7390,41 @@ mod tests {
             "align_y=1.0 at bottom should map to 1.0, got {}",
             bot[1]
         );
+    }
+
+    #[test]
+    fn compose_bg_seed_mvp_inverts_rotated_negative_scale_ortho_quad() {
+        let ortho_w = 3860.0;
+        let ortho_h = 2160.0;
+        let cx = 2449.56;
+        let cy = 1477.47;
+        let quad_w = 1400.0;
+        let quad_h = -200.0;
+        let angle_z = 0.10723;
+
+        let fwd = ortho_quad_mvp(ortho_w, ortho_h, cx, cy, quad_w, quad_h, angle_z);
+        let inv = compose_bg_seed_mvp(ortho_w, ortho_h, cx, cy, quad_w, quad_h, angle_z);
+
+        let mul_pt = |m: [[f32; 4]; 4], x: f32, y: f32| -> (f32, f32) {
+            (
+                m[0][0] * x + m[1][0] * y + m[3][0],
+                m[0][1] * x + m[1][1] * y + m[3][1],
+            )
+        };
+
+        for (px, py) in [
+            (-0.5, -0.5),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+            (0.1, -0.25),
+        ] {
+            let (nx, ny) = mul_pt(fwd, px, py);
+            let (back_x, back_y) = mul_pt(inv, nx * 0.5, ny * 0.5);
+            assert!(
+                (back_x - px * 2.0).abs() < 1e-4 && (back_y - py * 2.0).abs() < 1e-4,
+                "round-trip failed for ({px}, {py}): got ({back_x}, {back_y})"
+            );
+        }
     }
 }

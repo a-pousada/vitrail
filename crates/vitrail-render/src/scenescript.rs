@@ -317,7 +317,7 @@ impl SceneScriptEngine {
                         return None;
                     }
                 };
-                let (evaluated, _promise) = match declared.eval() {
+                let (evaluated, eval_promise) = match declared.eval() {
                     Ok(pair) => pair,
                     Err(err) => {
                         let detail = format_js_error(&ctx, err);
@@ -325,6 +325,11 @@ impl SceneScriptEngine {
                         return None;
                     }
                 };
+                if let Err(err) = eval_promise.finish::<Value>() {
+                    let detail = format_js_error(&ctx, err);
+                    warn!(script_id = idx, layer = spec.layer_index, error = %detail, "SceneScript module top-level evaluation threw");
+                    return None;
+                }
                 let ns = match evaluated.namespace() {
                     Ok(ns) => ns,
                     Err(err) => {
@@ -1568,6 +1573,7 @@ globalThis.engine = {
         return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
     },
     canvasSize: new Vec2(1920, 1080),
+    get screenResolution() { return this.canvasSize; },
     isDesktopDevice: () => true,
     isPortrait: () => false,
     isLandscape: () => true,
@@ -1577,6 +1583,9 @@ globalThis.engine = {
     clearTimeout: globalThis.clearTimeout,
     setInterval: globalThis.setInterval,
     clearInterval: globalThis.clearInterval,
+    registerAsset(assetPath, _keepLoaded) {
+        return typeof assetPath === 'string' ? assetPath : '';
+    },
     registerAudioBuffers(resolution) {
         const res = resolution === 64 ? 64 : (resolution === 32 ? 32 : 16);
         globalThis.__vitrail_uses_audio = true;
@@ -1592,6 +1601,14 @@ globalThis.engine = {
         globalThis.__vitrail_audio_buffers.push(buf);
         return buf;
     },
+};
+
+globalThis.IModelData = {
+    POSITION: 0,
+    NORMAL: 1,
+    TANGENT: 2,
+    TEXCOORD: 3,
+    COLOR: 4,
 };
 
 globalThis.input = {
@@ -1728,6 +1745,13 @@ globalThis.thisScene = {
         if (t.eye) cameraTransforms.eye = new Vec3(t.eye);
         if (t.center) cameraTransforms.center = new Vec3(t.center);
         if (t.up) cameraTransforms.up = new Vec3(t.up);
+    },
+    createModelData(_config) {
+        return {
+            applyData() {},
+            updateShape() {},
+            destroy() {},
+        };
     },
     getInitialLayerConfig(layer) {
         if (!layer) return {};

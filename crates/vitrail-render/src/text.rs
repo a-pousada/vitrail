@@ -153,9 +153,9 @@ impl TextRasterizer {
         style: &TextLayerStyle,
         target_size: [f32; 2],
     ) -> RasterizedText {
-        // Convert typographic points (pt) to scene pixels (96/72 = 4/3) so text/clock layers
-        // match Wallpaper Engine orthographic sizing instead of rendering undersized.
-        let font_size = (style.pointsize * (96.0 / 72.0)).clamp(4.0, 512.0);
+        // Wallpaper Engine rasterizes `pointsize` at 300 DPI (`300 / 72 ≈ 4.167 px/pt`) in
+        // orthographic scene units (e.g. pt=36 -> ~150px em, pt=18 -> ~75px em on 3840x2160).
+        let font_size = (style.pointsize * (300.0 / 72.0)).clamp(4.0, 1024.0);
         let line_height = (font_size * 1.25).ceil();
         let padding = style.padding.clamp(0.0, 256.0);
 
@@ -192,9 +192,7 @@ impl TextRasterizer {
         }
 
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
-        let wrap_width = style.max_width.filter(|&w| w > 1.0).or_else(|| {
-            (target_size[0] > 1.0).then_some((target_size[0] - padding * 2.0).max(1.0))
-        });
+        let wrap_width = style.max_width.filter(|&w| w > 1.0);
         if let Some(w) = wrap_width {
             buffer.set_size(Some(w), None);
             buffer.set_wrap(Wrap::WordOrGlyph);
