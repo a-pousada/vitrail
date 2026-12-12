@@ -1,8 +1,8 @@
 name: vitrail
-arch: "${NFPM_ARCH}"
+arch: "@NFPM_ARCH@"
 platform: linux
-version: "${VERSION}"
-release: "${RELEASE}"
+version: "@VERSION@"
+release: "@RELEASE@"
 section: utils
 priority: optional
 maintainer: "a-pousada <https://github.com/a-pousada/vitrail>"
@@ -15,15 +15,15 @@ homepage: "https://github.com/a-pousada/vitrail"
 license: "AGPL-3.0-or-later"
 
 contents:
-  - src: "${BIN_DIR}/vitrail"
+  - src: target/release/vitrail
     dst: /usr/bin/vitrail
     file_info:
       mode: 0755
-  - src: "${BIN_DIR}/vitraild"
+  - src: target/release/vitraild
     dst: /usr/bin/vitraild
     file_info:
       mode: 0755
-  - src: "${BIN_DIR}/vitrailctl"
+  - src: target/release/vitrailctl
     dst: /usr/bin/vitrailctl
     file_info:
       mode: 0755
@@ -62,11 +62,11 @@ scripts:
 overrides:
   deb:
     depends:
-      - "${DEB_AVCODEC_PKG}"
-      - "${DEB_AVFORMAT_PKG}"
-      - "${DEB_AVUTIL_PKG}"
-      - "${DEB_SWSCALE_PKG}"
-      - "${DEB_SWRESAMPLE_PKG}"
+      - "@DEB_AVCODEC_PKG@"
+      - "@DEB_AVFORMAT_PKG@"
+      - "@DEB_AVUTIL_PKG@"
+      - "@DEB_SWSCALE_PKG@"
+      - "@DEB_SWRESAMPLE_PKG@"
       - libfontconfig1
       - libfreetype6
       - libpulse0

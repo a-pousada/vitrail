@@ -198,7 +198,6 @@ jobs:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           RELEASE: "1"
           NFPM_ARCH: amd64
-          BIN_DIR: target/release
           DEB_AVCODEC_PKG: ${{ matrix.avcodec }}
           DEB_AVFORMAT_PKG: ${{ matrix.avformat }}
           DEB_AVUTIL_PKG: ${{ matrix.avutil }}
@@ -207,8 +206,18 @@ jobs:
         run: |
           desktop-file-validate packaging/desktop/vitrail.desktop
           mkdir -p dist
+          sed \
+            -e "s|@VERSION@|${VERSION}|g" \
+            -e "s|@RELEASE@|${RELEASE}|g" \
+            -e "s|@NFPM_ARCH@|${NFPM_ARCH}|g" \
+            -e "s|@DEB_AVCODEC_PKG@|${DEB_AVCODEC_PKG}|g" \
+            -e "s|@DEB_AVFORMAT_PKG@|${DEB_AVFORMAT_PKG}|g" \
+            -e "s|@DEB_AVUTIL_PKG@|${DEB_AVUTIL_PKG}|g" \
+            -e "s|@DEB_SWSCALE_PKG@|${DEB_SWSCALE_PKG}|g" \
+            -e "s|@DEB_SWRESAMPLE_PKG@|${DEB_SWRESAMPLE_PKG}|g" \
+            packaging/nfpm.yaml > /tmp/nfpm.yaml
           OUT="dist/vitrail_${VERSION}_${{ matrix.distro }}_amd64.deb"
-          nfpm package --config packaging/nfpm.yaml --packager deb --target "$OUT"
+          nfpm package --config /tmp/nfpm.yaml --packager deb --target "$OUT"
           dpkg-deb --info "$OUT"
           dpkg-deb --contents "$OUT"
 
@@ -272,18 +281,23 @@ jobs:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           RELEASE: "1.fc42"
           NFPM_ARCH: x86_64
-          BIN_DIR: target/release
-          DEB_AVCODEC_PKG: unused
-          DEB_AVFORMAT_PKG: unused
-          DEB_AVUTIL_PKG: unused
-          DEB_SWSCALE_PKG: unused
-          DEB_SWRESAMPLE_PKG: unused
         run: |
           desktop-file-validate packaging/desktop/vitrail.desktop
           mkdir -p dist
+          sed \
+            -e "s|@VERSION@|${VERSION}|g" \
+            -e "s|@RELEASE@|${RELEASE}|g" \
+            -e "s|@NFPM_ARCH@|${NFPM_ARCH}|g" \
+            -e "s|@DEB_AVCODEC_PKG@|unused|g" \
+            -e "s|@DEB_AVFORMAT_PKG@|unused|g" \
+            -e "s|@DEB_AVUTIL_PKG@|unused|g" \
+            -e "s|@DEB_SWSCALE_PKG@|unused|g" \
+            -e "s|@DEB_SWRESAMPLE_PKG@|unused|g" \
+            packaging/nfpm.yaml > /tmp/nfpm.yaml
           OUT="dist/vitrail-${VERSION}-1.fc42.x86_64.rpm"
-          nfpm package --config packaging/nfpm.yaml --packager rpm --target "$OUT"
+          nfpm package --config /tmp/nfpm.yaml --packager rpm --target "$OUT"
           rpm -qip "$OUT"
+          rpm -qp --requires "$OUT"
           rpm -qlp "$OUT"
 
       - uses: actions/upload-artifact@v4
