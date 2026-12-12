@@ -36,9 +36,12 @@ impl ParticleVertex {
 pub struct ParticleUniforms {
     pub mvp: [[f32; 4]; 4],
     pub color_tint: [f32; 4],
+    pub normal_uv_scale: [f32; 2],
+    pub viewport_size: [f32; 2],
     /// 0 = RGBA, 1 = RG88 (Luminance+Alpha -> rrra), 2 = R8 (Alpha -> 1,1,1,r)
     pub tex_format: u32,
-    pub _pad: [u32; 3],
+    pub refract_amount: f32,
+    pub _pad: [u32; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1443,5 +1446,6 @@ mod tests {
         inst.build_vertices(&[], [0, 0], &mut verts);
         // 2 particles => 1 rope segment * 4 Catmull-Rom subdivisions * 6 vertices = 24
         assert_eq!(verts.len(), 24);
+        assert_eq!(std::mem::size_of::<ParticleUniforms>(), 112);
     }
 }

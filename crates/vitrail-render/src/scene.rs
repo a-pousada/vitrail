@@ -294,6 +294,8 @@ struct PreparedParticleTemplate {
     visible_prop: vitrail_format::SceneValue<bool>,
     instance_override: Option<ParticleInstanceOverride>,
     tex_path: String,
+    refract_tex_path: Option<String>,
+    refract_amount: f32,
     target_compose_rt: Option<String>,
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
@@ -388,6 +390,8 @@ struct PreparedParticleLayer {
     visible_prop: vitrail_format::SceneValue<bool>,
     instance_override: Option<ParticleInstanceOverride>,
     tex_path: String,
+    refract_tex_path: Option<String>,
+    refract_amount: f32,
     target_compose_rt: Option<String>,
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
@@ -849,7 +853,7 @@ struct GpuEffectPass {
 }
 
 struct RenderTargetTex {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     quad_bg_clamp: wgpu::BindGroup,
     width: u32,
@@ -866,6 +870,10 @@ struct SceneGpuState {
     particle_u_bg: wgpu::BindGroup,
     particle_t_bgl: wgpu::BindGroupLayout,
     particle_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
+    refract_particle_bgl: wgpu::BindGroupLayout,
+    refract_particle_pipeline: wgpu::RenderPipeline,
+    refract_snapshot_fbo: Option<RenderTargetTex>,
+    refract_particle_bgs: HashMap<usize, wgpu::BindGroup>,
     particle_uniform_buf: wgpu::Buffer,
     particle_vb: wgpu::Buffer,
     particle_vb_cap: usize,
@@ -1245,7 +1253,10 @@ fn create_render_target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1258,7 +1269,7 @@ fn create_render_target(
         label,
     );
     RenderTargetTex {
-        _texture: texture,
+        texture,
         view,
         quad_bg_clamp,
         width: w,
@@ -1467,7 +1478,7 @@ fn upload_tex_payload(
                 GpuTexEntry::from_parts(
                     gpu,
                     bind_res,
-                    rt._texture,
+                    rt.texture,
                     w,
                     h,
                     w,
@@ -2463,6 +2474,40 @@ fn create_particle_pipeline(
                 targets: &[Some(wgpu::ColorTargetState {
                     format: fbo_format,
                     blend: blend.to_wgpu(),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+}
+
+fn create_refract_particle_pipeline(
+    gpu: &GpuContext,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    fbo_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    gpu.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vitrail-scene-particle-refract"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(ParticleVertex::desc())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_refract"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: fbo_format,
+                    blend: BlendKind::Translucent.to_wgpu(),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -3585,12 +3630,42 @@ fn load_or_build_scene_assets(
                     }
                 }
 
-                let (tex_path, sprite_frames, atlas_size, blend, is_refract) = if let Some(mat_str) =
-                    vfs.read_string(&p_doc.material)
+                let (
+                    tex_path,
+                    refract_tex_path,
+                    refract_amount,
+                    sprite_frames,
+                    atlas_size,
+                    blend,
+                    is_refract,
+                ) = if let Some(mat_str) = vfs.read_string(&p_doc.material)
                     && let Ok(mat) = parse_json_lenient::<MaterialDocument>(&mat_str)
                     && let Some(pass) = mat.passes.first()
                 {
                     let is_refract = pass.combos.get("REFRACT").copied().unwrap_or(0) != 0;
+                    let refract_amount = pass
+                        .constantshadervalues
+                        .get("ui_editor_properties_refract_amount")
+                        .and_then(|v| {
+                            resolve_shader_constant(v, &project_default_properties)
+                                .and_then(|vals| vals.first().copied())
+                        })
+                        .unwrap_or(0.5);
+                    let refract_tex_path = if is_refract {
+                        pass.textures
+                            .get(1)
+                            .and_then(|t| t.as_deref())
+                            .and_then(|tex_ref| {
+                                register_tex_header(
+                                    &vfs,
+                                    &mut tex_headers,
+                                    &mut texture_vpaths,
+                                    tex_ref,
+                                )
+                            })
+                    } else {
+                        None
+                    };
                     let blend = if is_refract {
                         BlendKind::Screen
                     } else {
@@ -3607,6 +3682,8 @@ fn load_or_build_scene_assets(
                         let meta = &tex_headers[&tp];
                         (
                             tp,
+                            refract_tex_path,
+                            refract_amount,
                             meta.spritesheet_frames.clone(),
                             [meta.texture_width.max(1), meta.texture_height.max(1)],
                             blend,
@@ -3615,6 +3692,8 @@ fn load_or_build_scene_assets(
                     } else {
                         (
                             PARTICLE_GLOW_TEX_KEY.to_string(),
+                            refract_tex_path,
+                            refract_amount,
                             Vec::new(),
                             [64, 64],
                             blend,
@@ -3624,6 +3703,8 @@ fn load_or_build_scene_assets(
                 } else {
                     (
                         PARTICLE_GLOW_TEX_KEY.to_string(),
+                        None,
+                        0.5,
                         Vec::new(),
                         [64, 64],
                         BlendKind::Additive,
@@ -3648,6 +3729,8 @@ fn load_or_build_scene_assets(
                     visible_prop: obj.visible.clone(),
                     instance_override: obj.instanceoverride.clone(),
                     tex_path,
+                    refract_tex_path,
+                    refract_amount,
                     target_compose_rt: find_ancestor_compose_rt(idx, &hierarchy, &compose_obj_rt),
                     sprite_frames,
                     atlas_size,
@@ -3862,6 +3945,8 @@ impl SceneWallpaper {
                 visible_prop: tpl.visible_prop.clone(),
                 instance_override: tpl.instance_override.clone(),
                 tex_path: tpl.tex_path.clone(),
+                refract_tex_path: tpl.refract_tex_path.clone(),
+                refract_amount: tpl.refract_amount,
                 target_compose_rt: tpl.target_compose_rt.clone(),
                 sprite_frames: tpl.sprite_frames.clone(),
                 atlas_size: tpl.atlas_size,
@@ -4559,6 +4644,53 @@ impl SceneWallpaper {
             state.present_bg_bloom = None;
         }
 
+        state.refract_particle_bgs.clear();
+        let has_refract_particles = self.particles.iter().any(|p| p.refract_tex_path.is_some());
+        if has_refract_particles {
+            let snap = create_render_target(
+                gpu,
+                &state.quad_bgl,
+                &state.quad_uniform_buf,
+                &state.sampler_linear_clamp,
+                "vitrail-scene-refract-snapshot",
+                fbo_w,
+                fbo_h,
+                fbo_format,
+            );
+            for (pi, part) in self.particles.iter().enumerate() {
+                if let Some(norm_path) = part.refract_tex_path.as_deref()
+                    && let Some(norm_entry) = state.textures.get(norm_path)
+                {
+                    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("vitrail-scene-particle-refract-bg"),
+                        layout: &state.refract_particle_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &norm_entry.shared.view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&snap.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &state.sampler_linear_clamp,
+                                ),
+                            },
+                        ],
+                    });
+                    state.refract_particle_bgs.insert(pi, bg);
+                }
+            }
+            state.refract_snapshot_fbo = Some(snap);
+        } else {
+            state.refract_snapshot_fbo = None;
+        }
+
         state.present_bg_no_bloom = create_present_bind_group(
             gpu,
             &state.present_bgl,
@@ -4929,6 +5061,56 @@ impl SceneWallpaper {
                 ),
             );
         }
+        let refract_particle_bgl =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("vitrail-scene-particle-refract-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+        let refract_particle_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("vitrail-scene-particle-refract-layout"),
+                    bind_group_layouts: &[
+                        Some(&particle_u_bgl),
+                        Some(&particle_t_bgl),
+                        Some(&refract_particle_bgl),
+                    ],
+                    immediate_size: 0,
+                });
+        let refract_particle_pipeline = create_refract_particle_pipeline(
+            gpu,
+            &particle_shader,
+            &refract_particle_layout,
+            fbo_format,
+        );
         let particle_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vitrail-scene-particle-ubo"),
             size: QUAD_UBO_STRIDE * MAX_PARTICLE_DRAWS as u64,
@@ -5012,6 +5194,11 @@ impl SceneWallpaper {
                 for t in pass.aux_textures.iter().flatten() {
                     aux_effect_textures.insert(t.as_str());
                 }
+            }
+        }
+        for part in &self.particles {
+            if let Some(t) = part.refract_tex_path.as_deref() {
+                aux_effect_textures.insert(t);
             }
         }
 
@@ -5237,6 +5424,10 @@ impl SceneWallpaper {
             particle_u_bg,
             particle_t_bgl,
             particle_pipelines,
+            refract_particle_bgl,
+            refract_particle_pipeline,
+            refract_snapshot_fbo: None,
+            refract_particle_bgs: HashMap::new(),
             particle_uniform_buf,
             particle_vb,
             particle_vb_cap: INITIAL_PARTICLE_VB_VERTS,
@@ -6300,10 +6491,139 @@ impl WallpaperInstance for SceneWallpaper {
                         [0.0, 0.0]
                     };
 
-                    // Refraction-mode particles (e.g. `rain_screen_4k` with `REFRACT: 1`) carry
-                    // pure-white RGB droplet masks intended for background refraction rather than
-                    // opaque white paint; render them as subtle translucent glass highlights so
-                    // they never blow out into solid white blobs or trigger bloom.
+                    let desired_target = match part.target_compose_rt.as_deref() {
+                        Some(rt) if state.named_effect_fbos.contains_key(rt) => {
+                            BatchTarget::Named(rt)
+                        }
+                        _ => BatchTarget::SceneFbo,
+                    };
+
+                    // Real screen-space refraction for `REFRACT: 1` particles carrying a normal map
+                    // (`g_Texture1`, e.g. window raindrops with a blank white `g_Texture0` + DXT5nm normal map).
+                    if desired_target == BatchTarget::SceneFbo
+                        && let Some(norm_path) = part.refract_tex_path.as_deref()
+                        && let Some(norm_entry) = state.textures.get(norm_path)
+                        && let Some(refract_bg) = state.refract_particle_bgs.get(&pi)
+                        && let Some(snap) = &state.refract_snapshot_fbo
+                    {
+                        flush_pending_draws(
+                            &mut encoder,
+                            pending_draws,
+                            open_target,
+                            &mut scene_fbo_cleared,
+                            clear_color,
+                            state,
+                            &self.layers,
+                            &self.particles,
+                        );
+                        open_target = BatchTarget::None;
+
+                        if !scene_fbo_cleared {
+                            scene_fbo_cleared = true;
+                            let _clear_rp =
+                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("vitrail-scene-refract-clear"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &state.scene_fbo.view,
+                                        depth_slice: None,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(clear_color),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: None,
+                                    occlusion_query_set: None,
+                                    timestamp_writes: None,
+                                    multiview_mask: None,
+                                });
+                        }
+
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &state.scene_fbo.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &snap.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: snap.width,
+                                height: snap.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+
+                        let albedo_u_ratio =
+                            tex_entry.img_width as f32 / tex_entry.tex_width.max(1) as f32;
+                        let albedo_v_ratio =
+                            tex_entry.img_height as f32 / tex_entry.tex_height.max(1) as f32;
+                        let norm_u_ratio =
+                            norm_entry.img_width as f32 / norm_entry.tex_width.max(1) as f32;
+                        let norm_v_ratio =
+                            norm_entry.img_height as f32 / norm_entry.tex_height.max(1) as f32;
+                        let normal_uv_scale = [
+                            if albedo_u_ratio > 1e-4 {
+                                norm_u_ratio / albedo_u_ratio
+                            } else {
+                                1.0
+                            },
+                            if albedo_v_ratio > 1e-4 {
+                                norm_v_ratio / albedo_v_ratio
+                            } else {
+                                1.0
+                            },
+                        ];
+
+                        particle_draw_slot += 1;
+                        let pu = ParticleUniforms {
+                            mvp: ortho_particle_mvp(
+                                ortho_w,
+                                ortho_h,
+                                px_off + shake_x,
+                                py_off + shake_y,
+                            ),
+                            color_tint: [color[0], color[1], color[2], alpha],
+                            normal_uv_scale,
+                            viewport_size: [fbo_w_f, fbo_h_f],
+                            tex_format: tex_entry.tex0_format,
+                            refract_amount: part.refract_amount,
+                            _pad: [0; 2],
+                        };
+                        let part_offset = push_particle_ubo(particle_ubo_staging, &pu);
+
+                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("vitrail-scene-particle-refract-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &state.scene_fbo.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                            multiview_mask: None,
+                        });
+                        rp.set_pipeline(&state.refract_particle_pipeline);
+                        rp.set_bind_group(0, &state.particle_u_bg, &[part_offset]);
+                        rp.set_bind_group(1, &tex_entry.particle_t_bg, &[]);
+                        rp.set_bind_group(2, refract_bg, &[]);
+                        rp.set_vertex_buffer(0, state.particle_vb.slice(..));
+                        rp.draw(v_start..v_end, 0..1);
+                        continue;
+                    }
+
+                    // Fallback for `REFRACT: 1` particles without a normal map (e.g. builtin
+                    // soft glow droplets): render subtle translucent glass highlights.
                     let color_tint = if part.is_refract {
                         [
                             color[0] * 0.72,
@@ -6323,17 +6643,14 @@ impl WallpaperInstance for SceneWallpaper {
                             py_off + shake_y,
                         ),
                         color_tint,
+                        normal_uv_scale: [1.0, 1.0],
+                        viewport_size: [fbo_w_f, fbo_h_f],
                         tex_format: tex_entry.tex0_format,
-                        _pad: [0; 3],
+                        refract_amount: 0.0,
+                        _pad: [0; 2],
                     };
                     let part_offset = push_particle_ubo(particle_ubo_staging, &pu);
 
-                    let desired_target = match part.target_compose_rt.as_deref() {
-                        Some(rt) if state.named_effect_fbos.contains_key(rt) => {
-                            BatchTarget::Named(rt)
-                        }
-                        _ => BatchTarget::SceneFbo,
-                    };
                     if open_target != desired_target {
                         flush_pending_draws(
                             &mut encoder,
