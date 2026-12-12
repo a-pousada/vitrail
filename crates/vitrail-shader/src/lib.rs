@@ -384,4 +384,39 @@ void main() {
         assert!(compiled.vert_wgsl.contains("@vertex"));
         assert!(compiled.frag_wgsl.contains("@fragment"));
     }
+
+    #[test]
+    fn compiles_macro_redefinition_and_packed_vec4_audio_indexing() {
+        let vert = r#"
+uniform mat4 g_ModelViewProjectionMatrix;
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = a_TexCoord;
+}
+"#;
+        let frag = r#"
+#include "common.h"
+#define M_PI 3.14159265359
+#define M_PI_2 1.57079632679
+uniform sampler2D g_Texture0;
+uniform float g_AudioSpectrum64Left[64];
+varying vec2 v_TexCoord;
+float sampleAudio(float barID) {
+    return clamp(0.0, 1.0, g_AudioSpectrum64Left[barID / 4][barID % 4]);
+}
+void main() {
+    vec4 tex = texSample2D(g_Texture0, v_TexCoord);
+    float amp = sampleAudio(v_TexCoord.x * 63.0) * sin(M_PI_2);
+    gl_FragColor = vec4(tex.rgb * amp, tex.a);
+}
+"#;
+        let compiled = compile_we_shader_pair(vert, frag, &BTreeMap::new(), &|_| None, None)
+            .expect("compile shader with redefined M_PI_2 and packed vec4 audio spectrum indexing");
+        assert!(compiled.vert_wgsl.contains("@vertex"));
+        assert!(compiled.frag_wgsl.contains("@fragment"));
+        assert!(compiled.reflection.uses_audio);
+    }
 }

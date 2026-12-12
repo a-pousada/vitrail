@@ -552,6 +552,19 @@ pub fn rewrite_pair_to_glsl450(
         }
 
         let mut rewritten_body = rewrite_body_tokens(&body_lines.join("\n"), is_frag);
+        let scalar_arrays: Vec<(String, usize)> = array_shadows
+            .iter()
+            .filter(|(_, ty, _)| {
+                matches!(
+                    ty,
+                    UniformGlslType::Float | UniformGlslType::Int | UniformGlslType::Bool
+                )
+            })
+            .map(|(name, _, cnt)| (name.clone(), *cnt))
+            .collect();
+        if !scalar_arrays.is_empty() {
+            rewritten_body = rewrite_packed_scalar_array_indexing(&rewritten_body, &scalar_arrays);
+        }
         let mut prologue = String::new();
         for (name, ty, cnt) in &array_shadows {
             let rhs = match ty {
@@ -642,4 +655,113 @@ pub fn rewrite_pair_to_glsl450(
             effective_combos,
         },
     }
+}
+
+fn rewrite_packed_scalar_array_indexing(src: &str, scalar_arrays: &[(String, usize)]) -> String {
+    let mut out = src.to_string();
+    for (name, cnt) in scalar_arrays {
+        if *cnt == 0 || !out.contains(name.as_str()) {
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(out.len());
+        let bytes = out.as_bytes();
+        let name_bytes = name.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let matches_ident = bytes[i..].starts_with(name_bytes)
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+                && (i + name_bytes.len() < bytes.len()
+                    && !is_ident_char(bytes[i + name_bytes.len()]));
+            if matches_ident
+                && let Some((end_pos, idx_expr)) =
+                    parse_packed_vec4_double_index(&out, i + name_bytes.len())
+            {
+                rebuilt.push_str(name);
+                rebuilt.push_str(&format!(
+                    "[clamp(int({idx_expr}), 0, {})]",
+                    cnt.saturating_sub(1)
+                ));
+                i = end_pos;
+                continue;
+            }
+            let ch = out[i..].chars().next().unwrap();
+            rebuilt.push(ch);
+            i += ch.len_utf8();
+        }
+        out = rebuilt;
+    }
+    out
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_matching_bracket(s: &str, open_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_pos) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (offset, &b) in bytes[open_pos..].iter().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_pos + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses `[<expr> / 4][<expr> % 4]` (with optional whitespace or `.0`) right after a scalar
+/// uniform array identifier (e.g. `g_AudioSpectrum64Left[barID / 4][barID % 4]`), returning the
+/// end byte index and the inner `<expr>`.
+fn parse_packed_vec4_double_index(s: &str, start: usize) -> Option<(usize, String)> {
+    let bytes = s.as_bytes();
+    let mut p = start;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let first_close = find_matching_bracket(s, p)?;
+    let first_inner = s[p + 1..first_close].trim();
+
+    let mut p2 = first_close + 1;
+    while p2 < bytes.len() && bytes[p2].is_ascii_whitespace() {
+        p2 += 1;
+    }
+    let second_close = find_matching_bracket(s, p2)?;
+    let second_inner = s[p2 + 1..second_close].trim();
+
+    let strip_div_or_mod_4 = |expr: &str, op: char| -> Option<String> {
+        let mut depth = 0i32;
+        let mut split_idx = None;
+        for (idx, ch) in expr.char_indices() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                c if c == op && depth == 0 => split_idx = Some(idx),
+                _ => {}
+            }
+        }
+        let idx = split_idx?;
+        let lhs = expr[..idx].trim();
+        let rhs = expr[idx + 1..].trim();
+        if matches!(rhs, "4" | "4.0" | "4." | "4u") && !lhs.is_empty() {
+            Some(lhs.to_string())
+        } else {
+            None
+        }
+    };
+
+    let lhs_div = strip_div_or_mod_4(first_inner, '/')?;
+    let lhs_mod = strip_div_or_mod_4(second_inner, '%')?;
+    if lhs_div.replace(' ', "") != lhs_mod.replace(' ', "") {
+        return None;
+    }
+    Some((second_close + 1, lhs_div))
 }

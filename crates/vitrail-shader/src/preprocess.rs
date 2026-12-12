@@ -133,6 +133,7 @@ where
     }
 
     let mut uniform_meta = HashMap::new();
+    let mut emitted_defines: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out_lines = Vec::new();
     // Stack of (parent_active, branch_taken, current_active)
     let mut cond_stack: Vec<(bool, bool, bool)> = Vec::new();
@@ -206,6 +207,9 @@ where
         if let Some(rest) = trimmed.strip_prefix("#undef ") {
             if let Some(sym) = rest.split_whitespace().next() {
                 defines.remove(sym);
+                if emitted_defines.remove(sym) {
+                    out_lines.push(format!("#undef {sym}"));
+                }
             }
             continue;
         }
@@ -229,6 +233,12 @@ where
                         | "texSample2DCompare"
                 ) && !lhs.starts_with("CAST")
                 {
+                    let macro_name = lhs.split('(').next().unwrap_or(lhs).trim();
+                    if !macro_name.is_empty() && !emitted_defines.insert(macro_name.to_string()) {
+                        // GLSL/HLSL compilers tolerate redefining a macro (e.g. `#define M_PI_2`),
+                        // whereas `pp-rs` treats redefinition as a hard `DefineRedefined` error.
+                        out_lines.push(format!("#undef {macro_name}"));
+                    }
                     out_lines.push(raw_line.to_string());
                 }
             }
