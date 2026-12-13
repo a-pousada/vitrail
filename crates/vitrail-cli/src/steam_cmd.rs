@@ -426,6 +426,7 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                         target,
                         assignment,
                         transition: None,
+                        prefs: vitrail_proto::SetOutputPrefsOptions::default(),
                     },
                 )? {
                     Response::Ack => println!("Applied '{}' to daemon.", entry.title),

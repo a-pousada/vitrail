@@ -14,12 +14,13 @@ use calloop_wayland_source::WaylandSource;
 use clap::Parser;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
+use vitrail_format::parse_project_properties;
 use vitrail_platform::audio_monitor::spawn_audio_activity_monitor;
 use vitrail_platform::compositor::ActiveCompositor;
 use vitrail_platform::hyprland::{HyprlandEndpoints, spawn_hyprland_observer};
@@ -33,9 +34,13 @@ use vitrail_platform::x11::{X11AppState, X11Event};
 use vitrail_platform::{CompositorPolicySource, OutputMetrics, PlatformEvent};
 use vitrail_proto::{
     ActiveConfig, CursorTrackingMode, DaemonEvent, DaemonStatus, MatugenRuntimeStatus,
-    OutputAssignment, OutputPowerPolicy, OutputStatus, OutputTarget, PauseRules, QualityConfig,
-    Request, Response, TransitionConfig, TransitionKind, TransitionOriginMode, TransitionOverride,
-    WallpaperSpec, default_config_path, default_socket_path, read_frame, send_request, write_frame,
+    OutputAssignment, OutputPowerPolicy, OutputStatus, OutputTarget, PatchField, PauseRules,
+    QualityConfig, Request, Response, ScenePropertyValue, SetOutputPrefsOptions, TransitionConfig,
+    TransitionKind, TransitionOriginMode, TransitionOverride, VideoFitMode, WallpaperPrefs,
+    WallpaperPrefsPatch, WallpaperPrefsResetScope, WallpaperPrefsStore, WallpaperSpec,
+    canonical_wallpaper_key_from_spec, default_config_path, default_socket_path,
+    normalize_wallpaper_key_input, read_frame, send_request, wallpaper_prefs_path_for_config,
+    write_frame,
 };
 use vitrail_render::{
     ActiveTransition, AudioMonitorLease, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface,
@@ -184,6 +189,173 @@ fn spec_same_wgpu_source(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
     }
 }
 
+fn spec_same_source(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
+    match (a, b) {
+        (WallpaperSpec::Web { path: pa, .. }, WallpaperSpec::Web { path: pb, .. }) => pa == pb,
+        _ => spec_same_wgpu_source(a, b),
+    }
+}
+
+fn project_defaults_for_spec(spec: &WallpaperSpec) -> Option<BTreeMap<String, ScenePropertyValue>> {
+    let root = match spec {
+        WallpaperSpec::Scene { path, .. } | WallpaperSpec::Web { path, .. } => path,
+        WallpaperSpec::Video { .. } | WallpaperSpec::Procedural { .. } => return None,
+    };
+    let defs = parse_project_properties(&root.join("project.json")).ok()?;
+    let mut map = BTreeMap::new();
+    for def in defs {
+        map.insert(def.key.clone(), def.default_value());
+    }
+    Some(map)
+}
+
+fn quality_requires_gpu_reset(prev: &QualityConfig, next: &QualityConfig) -> bool {
+    prev.max_texture_dim != next.max_texture_dim
+        || prev.mipmaps != next.mipmaps
+        || prev.hdr_fp16 != next.hdr_fp16
+        || (prev.bloom_tier == 0) != (next.bloom_tier == 0)
+}
+
+fn apply_prefs_patch_to_spec(
+    spec: &mut WallpaperSpec,
+    patch: &WallpaperPrefsPatch,
+    prop_defaults: Option<&BTreeMap<String, ScenePropertyValue>>,
+) {
+    match spec {
+        WallpaperSpec::Video {
+            fit,
+            speed,
+            muted,
+            volume,
+            ..
+        } => {
+            match patch.fit {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) => *fit = v,
+                PatchField::Clear => *fit = VideoFitMode::Cover,
+            }
+            match patch.speed {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) if v.is_finite() => *speed = v.clamp(0.1, 4.0),
+                PatchField::Set(_) | PatchField::Clear => *speed = 1.0,
+            }
+            match patch.muted {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) => *muted = v,
+                PatchField::Clear => *muted = true,
+            }
+            match patch.volume {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) if v.is_finite() => *volume = v.clamp(0.0, 1.0),
+                PatchField::Set(_) | PatchField::Clear => *volume = 0.7,
+            }
+        }
+        WallpaperSpec::Scene {
+            fit,
+            properties,
+            muted,
+            volume,
+            ..
+        }
+        | WallpaperSpec::Web {
+            fit,
+            properties,
+            muted,
+            volume,
+            ..
+        } => {
+            match patch.fit {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) => *fit = v,
+                PatchField::Clear => *fit = VideoFitMode::Cover,
+            }
+            match patch.muted {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) => *muted = v,
+                PatchField::Clear => *muted = false,
+            }
+            match patch.volume {
+                PatchField::Unchanged => {}
+                PatchField::Set(v) if v.is_finite() => *volume = v.clamp(0.0, 1.0),
+                PatchField::Set(_) | PatchField::Clear => *volume = 1.0,
+            }
+            if patch.replace_properties {
+                properties.clear();
+                if let Some(defs) = prop_defaults {
+                    for (k, v) in defs {
+                        properties.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            for (k, v) in &patch.properties {
+                match v {
+                    Some(val) => {
+                        properties.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        if let Some(def) = prop_defaults.and_then(|d| d.get(k)) {
+                            properties.insert(k.clone(), def.clone());
+                        } else {
+                            properties.remove(k);
+                        }
+                    }
+                }
+            }
+        }
+        WallpaperSpec::Procedural { .. } => {}
+    }
+}
+
+fn reset_spec_for_scope(
+    spec: &mut WallpaperSpec,
+    scope: WallpaperPrefsResetScope,
+    prop_defaults: Option<&BTreeMap<String, ScenePropertyValue>>,
+) {
+    match spec {
+        WallpaperSpec::Video {
+            fit,
+            speed,
+            muted,
+            volume,
+            ..
+        } => {
+            if scope == WallpaperPrefsResetScope::All {
+                *fit = VideoFitMode::Cover;
+                *speed = 1.0;
+                *muted = true;
+                *volume = 0.7;
+            }
+        }
+        WallpaperSpec::Scene {
+            fit,
+            properties,
+            muted,
+            volume,
+            ..
+        }
+        | WallpaperSpec::Web {
+            fit,
+            properties,
+            muted,
+            volume,
+            ..
+        } => {
+            properties.clear();
+            if let Some(defs) = prop_defaults {
+                for (k, v) in defs {
+                    properties.insert(k.clone(), v.clone());
+                }
+            }
+            if scope == WallpaperPrefsResetScope::All {
+                *fit = VideoFitMode::Cover;
+                *muted = false;
+                *volume = 1.0;
+            }
+        }
+        WallpaperSpec::Procedural { .. } => {}
+    }
+}
+
 fn create_wgpu_wallpaper_instance(
     spec: &WallpaperSpec,
     video_pool: &SharedVideoPool,
@@ -253,6 +425,12 @@ struct DaemonState {
     compositor: ActiveCompositor,
     config_path: PathBuf,
     config: ActiveConfig,
+    wallpaper_prefs_path: PathBuf,
+    wallpaper_prefs: WallpaperPrefsStore,
+    wallpaper_prefs_dirty: bool,
+    wallpaper_prefs_flush_scheduled: bool,
+    wallpaper_prefs_last_dirty: Instant,
+    explicit_quality_outputs: HashSet<String>,
     on_demand: bool,
     socket_path: PathBuf,
     session_locked: bool,
@@ -282,6 +460,204 @@ impl DaemonState {
             self.gpu = Some(gpu);
         }
         Ok(self.gpu.as_ref().expect("gpu initialized"))
+    }
+
+    fn effective_quality_for(
+        &self,
+        output_name: &str,
+        assignment: &OutputAssignment,
+    ) -> QualityConfig {
+        let wp_quality = self
+            .wallpaper_prefs
+            .get_for_spec(&assignment.wallpaper)
+            .and_then(|p| p.quality);
+        let explicit_out = self.explicit_quality_outputs.contains(output_name);
+        self.config
+            .effective_quality_for_with_wallpaper(assignment, wp_quality, explicit_out)
+    }
+
+    fn mark_wallpaper_prefs_dirty(&mut self) {
+        self.wallpaper_prefs_dirty = true;
+        self.wallpaper_prefs_last_dirty = Instant::now();
+        if self.wallpaper_prefs_flush_scheduled {
+            return;
+        }
+        self.wallpaper_prefs_flush_scheduled = true;
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(400)),
+            |_, _, state: &mut DaemonState| {
+                if !state.wallpaper_prefs_dirty {
+                    state.wallpaper_prefs_flush_scheduled = false;
+                    return TimeoutAction::Drop;
+                }
+                let elapsed = state.wallpaper_prefs_last_dirty.elapsed();
+                if elapsed < Duration::from_millis(380) {
+                    return TimeoutAction::ToDuration(
+                        Duration::from_millis(400).saturating_sub(elapsed),
+                    );
+                }
+                state.wallpaper_prefs_flush_scheduled = false;
+                state.flush_wallpaper_prefs();
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    fn flush_wallpaper_prefs(&mut self) {
+        if !self.wallpaper_prefs_dirty {
+            return;
+        }
+        self.wallpaper_prefs_dirty = false;
+        if let Err(err) = self.wallpaper_prefs.save_atomic(&self.wallpaper_prefs_path) {
+            warn!(%err, path = %self.wallpaper_prefs_path.display(), "failed to persist wallpapers.toml");
+        }
+    }
+
+    fn broadcast_wallpaper_prefs(&mut self, key: String, prefs: Option<WallpaperPrefs>) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let resp = Response::Event(DaemonEvent::WallpaperPrefsUpdated { key, prefs });
+        self.subscribers
+            .retain_mut(|stream| write_frame(stream, &resp).is_ok());
+    }
+
+    /// Synchronizes all active outputs currently displaying `norm_key` after a `SetWallpaperPrefs`
+    /// or `ResetWallpaperPrefs` call. Pre-releases GPU resources across all affected outputs
+    /// before re-upload if effective quality changes texture/FBO formats, and NEVER triggers
+    /// transitions or Matugen (Guardrail #4).
+    fn sync_active_outputs_for_wallpaper_key(
+        &mut self,
+        norm_key: &str,
+        prev_qualities: &[(OutputKey, QualityConfig)],
+        mutator: impl Fn(&mut WallpaperSpec, Option<&BTreeMap<String, ScenePropertyValue>>),
+    ) {
+        let mut active_config_changed = false;
+
+        if canonical_wallpaper_key_from_spec(&self.config.default_assignment.wallpaper).as_deref()
+            == Some(norm_key)
+        {
+            let defs = project_defaults_for_spec(&self.config.default_assignment.wallpaper);
+            mutator(&mut self.config.default_assignment.wallpaper, defs.as_ref());
+            self.config.default_assignment = self.config.default_assignment.clone().sanitized();
+            active_config_changed = true;
+        }
+        for assignment in self.config.per_output.values_mut() {
+            if canonical_wallpaper_key_from_spec(&assignment.wallpaper).as_deref() == Some(norm_key)
+            {
+                let defs = project_defaults_for_spec(&assignment.wallpaper);
+                mutator(&mut assignment.wallpaper, defs.as_ref());
+                *assignment = assignment.clone().sanitized();
+                active_config_changed = true;
+            }
+        }
+
+        // Phase 1: pre-release GPU resources on every affected output whose texture cap,
+        // mipmaps, or HDR/bloom format changed so multi-monitor VRAM never double-peaks.
+        let keys = self.display.output_keys();
+        let mut affected_keys: Vec<OutputKey> = Vec::new();
+        let mut released_any = false;
+
+        for key in &keys {
+            let Some(metrics) = self.display.output_metrics(key) else {
+                continue;
+            };
+            let matches_key = self.render_outputs.get(key).is_some_and(|ro| {
+                canonical_wallpaper_key_from_spec(&ro.assignment.wallpaper).as_deref()
+                    == Some(norm_key)
+            });
+            if !matches_key {
+                continue;
+            }
+            affected_keys.push(key.clone());
+
+            let next_assignment = self
+                .config
+                .assignment_for(&metrics.name, &metrics.description);
+            let next_q = self.effective_quality_for(&metrics.name, &next_assignment);
+            let needs_reset = prev_qualities
+                .iter()
+                .find(|(k, _)| k == key)
+                .is_some_and(|(_, prev_q)| quality_requires_gpu_reset(prev_q, &next_q));
+
+            if needs_reset
+                && let Some(ro) = self.render_outputs.get_mut(key)
+                && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
+            {
+                ro.transition = None;
+                instance.release_gpu_resources();
+                released_any = true;
+            }
+        }
+
+        if released_any {
+            self.reclaim_unused_memory();
+        }
+
+        // Phase 2: apply updated spec & quality in-place (zero transitions, zero Matugen).
+        for key in &affected_keys {
+            let Some(metrics) = self.display.output_metrics(key) else {
+                continue;
+            };
+            let next_assignment = self
+                .config
+                .assignment_for(&metrics.name, &metrics.description);
+            let next_q = self.effective_quality_for(&metrics.name, &next_assignment);
+            let policy = self.effective_policy(&metrics.name);
+            let paused = matches!(
+                policy,
+                OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+            );
+
+            if let Some(ro) = self.render_outputs.get_mut(key) {
+                ro.assignment = next_assignment.clone();
+                match &mut ro.backend {
+                    OutputRenderBackend::Wgpu { instance, .. } => {
+                        instance.apply_spec(&ro.assignment.wallpaper);
+                        instance.apply_quality(&next_q);
+                        ro.force_redraw = true;
+                    }
+                    OutputRenderBackend::Web { host } => {
+                        host.apply_spec(&ro.assignment.wallpaper);
+                        let fps_hint = Self::effective_fps_cap(
+                            policy,
+                            ro.assignment.fps_limit,
+                            next_q.fps_cap,
+                        )
+                        .unwrap_or_else(|| {
+                            ((metrics.refresh_millihz / 1000).clamp(30, 120)) as u16
+                        });
+                        host.set_fps_hint(fps_hint);
+                        host.set_paused(paused);
+                    }
+                }
+            }
+            self.render_or_schedule_output(key);
+        }
+
+        if active_config_changed && let Err(err) = self.config.save_atomic(&self.config_path) {
+            warn!(%err, "failed to persist active.toml after wallpaper prefs sync");
+        }
+        if released_any {
+            self.reclaim_unused_memory();
+        }
+        if !affected_keys.is_empty() || active_config_changed {
+            self.broadcast_status();
+        }
+    }
+
+    fn capture_active_qualities(&self) -> Vec<(OutputKey, QualityConfig)> {
+        let mut out = Vec::new();
+        for key in self.display.output_keys() {
+            if let (Some(metrics), Some(ro)) = (
+                self.display.output_metrics(&key),
+                self.render_outputs.get(&key),
+            ) {
+                let q = self.effective_quality_for(&metrics.name, &ro.assignment);
+                out.push((key, q));
+            }
+        }
+        out
     }
 
     fn reclaim_unused_memory(&self) {
@@ -473,7 +849,7 @@ impl DaemonState {
                     ),
                     OutputRenderBackend::Web { .. } => {
                         let phys = metrics.physical_size(ro.assignment.render_scale);
-                        let eff_q = self.config.effective_quality_for(&ro.assignment);
+                        let eff_q = self.effective_quality_for(&metrics.name, &ro.assignment);
                         let fps_est = match Self::effective_fps_cap(
                             ro.policy,
                             ro.assignment.fps_limit,
@@ -691,7 +1067,7 @@ impl DaemonState {
         let assignment = self
             .config
             .assignment_for(&metrics.name, &metrics.description);
-        let eff_quality = self.config.effective_quality_for(&assignment);
+        let eff_quality = self.effective_quality_for(&metrics.name, &assignment);
         let policy = self.effective_policy(&metrics.name);
         let paused = matches!(
             policy,
@@ -1037,7 +1413,18 @@ impl DaemonState {
         }
         ro.force_redraw = false;
 
-        let quality_fps_cap = self.config.effective_quality_for(&ro.assignment).fps_cap;
+        let wp_q = self
+            .wallpaper_prefs
+            .get_for_spec(&ro.assignment.wallpaper)
+            .and_then(|p| p.quality);
+        let quality_fps_cap = self
+            .config
+            .effective_quality_for_with_wallpaper(
+                &ro.assignment,
+                wp_q,
+                self.explicit_quality_outputs.contains(&metrics.name),
+            )
+            .fps_cap;
         let effective_cap =
             Self::effective_fps_cap(new_policy, ro.assignment.fps_limit, quality_fps_cap).map(
                 |cap| {
@@ -1264,7 +1651,7 @@ impl DaemonState {
 
     fn check_fullscreen_vram_unload(&mut self) {
         let mut unloaded_any = false;
-        for ro in self.render_outputs.values_mut() {
+        for (key, ro) in &mut self.render_outputs {
             if !matches!(
                 ro.policy,
                 OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
@@ -1272,7 +1659,20 @@ impl DaemonState {
             {
                 continue;
             }
-            let eff_q = self.config.effective_quality_for(&ro.assignment);
+            let out_name = self
+                .display
+                .output_metrics(key)
+                .map(|m| m.name)
+                .unwrap_or_default();
+            let wp_q = self
+                .wallpaper_prefs
+                .get_for_spec(&ro.assignment.wallpaper)
+                .and_then(|p| p.quality);
+            let eff_q = self.config.effective_quality_for_with_wallpaper(
+                &ro.assignment,
+                wp_q,
+                self.explicit_quality_outputs.contains(&out_name),
+            );
             if !eff_q.free_vram_on_fullscreen {
                 continue;
             }
@@ -1309,7 +1709,15 @@ impl DaemonState {
             let should_kick = if let Some(ro) = self.render_outputs.get_mut(&key) {
                 let prev = ro.policy;
                 ro.policy = new_policy;
-                let eff_q = self.config.effective_quality_for(&ro.assignment);
+                let wp_q = self
+                    .wallpaper_prefs
+                    .get_for_spec(&ro.assignment.wallpaper)
+                    .and_then(|p| p.quality);
+                let eff_q = self.config.effective_quality_for_with_wallpaper(
+                    &ro.assignment,
+                    wp_q,
+                    self.explicit_quality_outputs.contains(&metrics.name),
+                );
                 match &mut ro.backend {
                     OutputRenderBackend::Wgpu { instance, .. } => {
                         if paused {
@@ -1568,7 +1976,7 @@ impl DaemonState {
             warn!("rejecting IPC connection from unauthorized peer UID");
             return;
         }
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
         let request: Request = match read_frame(&mut stream) {
@@ -1612,8 +2020,96 @@ impl DaemonState {
                 target,
                 assignment,
                 transition,
+                prefs,
             } => {
-                let sanitized = assignment.sanitized();
+                let mut sanitized = assignment.sanitized();
+                let prev_assignment = match &target {
+                    OutputTarget::Output(name) => self
+                        .config
+                        .per_output
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| self.config.default_assignment.clone()),
+                    OutputTarget::All => self.config.default_assignment.clone(),
+                };
+                let same_source =
+                    spec_same_source(&prev_assignment.wallpaper, &sanitized.wallpaper);
+
+                // Hydrate saved per-wallpaper preferences when switching wallpapers (unless --ignore-prefs).
+                if !prefs.ignore_prefs
+                    && !same_source
+                    && let Some(saved) = self.wallpaper_prefs.get_for_spec(&sanitized.wallpaper)
+                {
+                    saved.hydrate_spec(&mut sanitized.wallpaper, &prefs);
+                    sanitized = sanitized.sanitized();
+                }
+
+                // Track explicit one-shot CLI `--quality` overrides so they outrank wallpaper quality
+                // for this output until the wallpaper changes or quality override is cleared.
+                let target_output_names: Vec<String> = match &target {
+                    OutputTarget::All => self
+                        .display
+                        .output_keys()
+                        .iter()
+                        .filter_map(|k| self.display.output_metrics(k).map(|m| m.name))
+                        .collect(),
+                    OutputTarget::Output(name) => vec![name.clone()],
+                };
+                if prefs.explicit_quality && sanitized.quality_override.is_some() {
+                    for name in &target_output_names {
+                        self.explicit_quality_outputs.insert(name.clone());
+                    }
+                } else if !same_source || sanitized.quality_override.is_none() {
+                    for name in &target_output_names {
+                        self.explicit_quality_outputs.remove(name);
+                    }
+                }
+
+                // Persist sparse wallpaper prefs diff if enabled and this call modified fields
+                // (or edited an already-active wallpaper).
+                let has_explicit_spec_edit = prefs.explicit_fit
+                    || prefs.explicit_volume
+                    || prefs.explicit_muted
+                    || prefs.explicit_speed
+                    || prefs.explicit_properties;
+                if prefs.persist
+                    && !prefs.ignore_prefs
+                    && (same_source || has_explicit_spec_edit)
+                    && let Some(wp_key) = canonical_wallpaper_key_from_spec(&sanitized.wallpaper)
+                {
+                    let prop_defaults = project_defaults_for_spec(&sanitized.wallpaper);
+                    let prev_saved = self.wallpaper_prefs.wallpapers.get(&wp_key).cloned();
+                    {
+                        let entry = self
+                            .wallpaper_prefs
+                            .wallpapers
+                            .entry(wp_key.clone())
+                            .or_default();
+                        entry.record_from_spec(&sanitized.wallpaper, prop_defaults.as_ref());
+                        *entry = entry.clone().sanitized();
+                    }
+                    if self
+                        .wallpaper_prefs
+                        .wallpapers
+                        .get(&wp_key)
+                        .is_some_and(WallpaperPrefs::is_completely_empty)
+                    {
+                        self.wallpaper_prefs.wallpapers.remove(&wp_key);
+                    }
+                    let next_saved = self.wallpaper_prefs.wallpapers.get(&wp_key).cloned();
+                    if prev_saved != next_saved {
+                        self.mark_wallpaper_prefs_dirty();
+                        self.broadcast_wallpaper_prefs(wp_key, next_saved);
+                    }
+                }
+
+                // Capture previous effective qualities in case explicit_quality changed on same_source.
+                let prev_qualities = if same_source {
+                    Some(self.capture_active_qualities())
+                } else {
+                    None
+                };
+
                 let bind_filter = match &target {
                     OutputTarget::All => {
                         self.config.default_assignment = sanitized.clone();
@@ -1632,13 +2128,144 @@ impl DaemonState {
                 {
                     wl.bind_outputs_by_target(bind_filter.as_deref());
                 }
+
+                // Pre-release GPU resources if same-source quality override changed texture/FBO formats.
+                if let Some(prev_qs) = prev_qualities {
+                    let mut released_any = false;
+                    for key in self.display.output_keys() {
+                        let Some(metrics) = self.display.output_metrics(&key) else {
+                            continue;
+                        };
+                        let next_a = self
+                            .config
+                            .assignment_for(&metrics.name, &metrics.description);
+                        let next_q = self.effective_quality_for(&metrics.name, &next_a);
+                        if prev_qs
+                            .iter()
+                            .find(|(k, _)| k == &key)
+                            .is_some_and(|(_, pq)| quality_requires_gpu_reset(pq, &next_q))
+                            && let Some(ro) = self.render_outputs.get_mut(&key)
+                            && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
+                        {
+                            ro.transition = None;
+                            instance.release_gpu_resources();
+                            released_any = true;
+                        }
+                    }
+                    if released_any {
+                        self.reclaim_unused_memory();
+                    }
+                }
+
                 if let Err(err) = self.config.save_atomic(&self.config_path) {
                     warn!(%err, "failed to persist active.toml");
                 }
                 self.apply_config_to_outputs_with_override(transition);
                 self.reclaim_unused_memory();
-                self.notify_matugen_change(&target);
+                if !same_source {
+                    self.notify_matugen_change(&target);
+                }
                 Response::Ack
+            }
+            Request::GetWallpaperPrefs { key } => {
+                let norm = normalize_wallpaper_key_input(&key);
+                let prefs = self.wallpaper_prefs.wallpapers.get(&norm).cloned();
+                Response::WallpaperPrefs { key: norm, prefs }
+            }
+            Request::GetAllWallpaperPrefs => {
+                Response::AllWallpaperPrefs(self.wallpaper_prefs.wallpapers.clone())
+            }
+            Request::SetWallpaperPrefs { key, patch } => {
+                let prev_qualities = self.capture_active_qualities();
+                let (norm_key, _) = self.wallpaper_prefs.apply_patch(&key, &patch);
+
+                // If any active output displays this wallpaper, prune defaults accurately and
+                // drop any stale explicit output override when the user sets wallpaper quality.
+                let matching_spec = self.find_active_spec_for_key(&norm_key);
+                if let Some(spec) = &matching_spec
+                    && let Some(entry) = self.wallpaper_prefs.wallpapers.get_mut(&norm_key)
+                {
+                    if let Some(defs) = project_defaults_for_spec(spec) {
+                        entry.prune_default_properties(&defs);
+                    }
+                    entry.prune_spec_defaults(spec);
+                }
+                self.wallpaper_prefs.prune_empty();
+
+                if !patch.quality.is_unchanged() {
+                    for out_key in self.display.output_keys() {
+                        if let (Some(metrics), Some(ro)) = (
+                            self.display.output_metrics(&out_key),
+                            self.render_outputs.get(&out_key),
+                        ) && canonical_wallpaper_key_from_spec(&ro.assignment.wallpaper)
+                            .as_deref()
+                            == Some(norm_key.as_str())
+                        {
+                            self.explicit_quality_outputs.remove(&metrics.name);
+                        }
+                    }
+                }
+
+                let next_prefs = self.wallpaper_prefs.wallpapers.get(&norm_key).cloned();
+                self.mark_wallpaper_prefs_dirty();
+                self.broadcast_wallpaper_prefs(norm_key.clone(), next_prefs.clone());
+
+                self.sync_active_outputs_for_wallpaper_key(
+                    &norm_key,
+                    &prev_qualities,
+                    |spec, defs| apply_prefs_patch_to_spec(spec, &patch, defs),
+                );
+                Response::WallpaperPrefs {
+                    key: norm_key,
+                    prefs: next_prefs,
+                }
+            }
+            Request::ResetWallpaperPrefs { key, scope } => {
+                let prev_qualities = self.capture_active_qualities();
+                let (norm_key, next_prefs) = self.wallpaper_prefs.reset(&key, scope);
+                if scope == WallpaperPrefsResetScope::All {
+                    for out_key in self.display.output_keys() {
+                        if let (Some(metrics), Some(ro)) = (
+                            self.display.output_metrics(&out_key),
+                            self.render_outputs.get(&out_key),
+                        ) && canonical_wallpaper_key_from_spec(&ro.assignment.wallpaper)
+                            .as_deref()
+                            == Some(norm_key.as_str())
+                        {
+                            self.explicit_quality_outputs.remove(&metrics.name);
+                        }
+                    }
+                }
+                self.mark_wallpaper_prefs_dirty();
+                self.broadcast_wallpaper_prefs(norm_key.clone(), next_prefs.clone());
+
+                self.sync_active_outputs_for_wallpaper_key(
+                    &norm_key,
+                    &prev_qualities,
+                    |spec, defs| reset_spec_for_scope(spec, scope, defs),
+                );
+                Response::WallpaperPrefs {
+                    key: norm_key,
+                    prefs: next_prefs,
+                }
+            }
+            Request::SavePropertyPreset { key, preset } => {
+                let (norm_key, next_prefs) = self.wallpaper_prefs.save_preset(&key, preset);
+                self.mark_wallpaper_prefs_dirty();
+                self.broadcast_wallpaper_prefs(norm_key.clone(), Some(next_prefs.clone()));
+                Response::WallpaperPrefs {
+                    key: norm_key,
+                    prefs: Some(next_prefs),
+                }
+            }
+            Request::DeletePropertyPreset { key, name } => {
+                let (norm_key, next_prefs) = self.wallpaper_prefs.delete_preset(&key, &name);
+                self.mark_wallpaper_prefs_dirty();
+                self.broadcast_wallpaper_prefs(norm_key.clone(), next_prefs.clone());
+                Response::WallpaperPrefs {
+                    key: norm_key,
+                    prefs: next_prefs,
+                }
             }
             Request::GetTransitionConfig => {
                 Response::TransitionConfig(self.config.transition.clone())
@@ -1811,16 +2438,30 @@ impl DaemonState {
                 // Pre-release GPU resources across ALL outputs whose texture cap, mipmaps, or
                 // FBO format changes BEFORE uploading new textures so VRAM never double-peaks.
                 let mut released_any = false;
-                for ro in self.render_outputs.values_mut() {
-                    let prev_q = self.config.effective_quality_for(&ro.assignment);
+                for (key, ro) in &mut self.render_outputs {
+                    let out_name = self
+                        .display
+                        .output_metrics(key)
+                        .map(|m| m.name)
+                        .unwrap_or_default();
+                    let wp_q = self
+                        .wallpaper_prefs
+                        .get_for_spec(&ro.assignment.wallpaper)
+                        .and_then(|p| p.quality);
+                    let explicit_out = self.explicit_quality_outputs.contains(&out_name);
+                    let prev_q = self.config.effective_quality_for_with_wallpaper(
+                        &ro.assignment,
+                        wp_q,
+                        explicit_out,
+                    );
                     let mut preview_cfg = self.config.clone();
                     preview_cfg.quality = next_global.clone();
-                    let next_q = preview_cfg.effective_quality_for(&ro.assignment);
-                    let needs_gpu_reset = prev_q.max_texture_dim != next_q.max_texture_dim
-                        || prev_q.mipmaps != next_q.mipmaps
-                        || prev_q.hdr_fp16 != next_q.hdr_fp16
-                        || (prev_q.bloom_tier == 0) != (next_q.bloom_tier == 0);
-                    if needs_gpu_reset
+                    let next_q = preview_cfg.effective_quality_for_with_wallpaper(
+                        &ro.assignment,
+                        wp_q,
+                        explicit_out,
+                    );
+                    if quality_requires_gpu_reset(&prev_q, &next_q)
                         && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
                     {
                         instance.release_gpu_resources();
@@ -1915,6 +2556,13 @@ impl DaemonState {
             Request::ReloadConfig => match ActiveConfig::load_or_default(&self.config_path) {
                 Ok(cfg) => {
                     self.config = cfg;
+                    if let Ok(store) =
+                        WallpaperPrefsStore::load_or_default(&self.wallpaper_prefs_path)
+                    {
+                        self.wallpaper_prefs = store;
+                        self.wallpaper_prefs_dirty = false;
+                    }
+                    self.explicit_quality_outputs.clear();
                     let updates = self
                         .playlists
                         .sync_with_config(&self.config.playlists, Instant::now());
@@ -1942,6 +2590,27 @@ impl DaemonState {
         }
     }
 
+    fn find_active_spec_for_key(&self, norm_key: &str) -> Option<WallpaperSpec> {
+        for ro in self.render_outputs.values() {
+            if canonical_wallpaper_key_from_spec(&ro.assignment.wallpaper).as_deref()
+                == Some(norm_key)
+            {
+                return Some(ro.assignment.wallpaper.clone());
+            }
+        }
+        for a in self.config.per_output.values() {
+            if canonical_wallpaper_key_from_spec(&a.wallpaper).as_deref() == Some(norm_key) {
+                return Some(a.wallpaper.clone());
+            }
+        }
+        if canonical_wallpaper_key_from_spec(&self.config.default_assignment.wallpaper).as_deref()
+            == Some(norm_key)
+        {
+            return Some(self.config.default_assignment.wallpaper.clone());
+        }
+        None
+    }
+
     fn apply_playlist_updates(&mut self, updates: Vec<(String, OutputAssignment)>) {
         if updates.is_empty() {
             return;
@@ -1950,7 +2619,12 @@ impl DaemonState {
         let pinned_output = self.config.matugen.source_output.clone();
 
         for (output_name, assignment) in updates {
-            let sanitized = assignment.sanitized();
+            let mut sanitized = assignment.sanitized();
+            if let Some(saved) = self.wallpaper_prefs.get_for_spec(&sanitized.wallpaper) {
+                saved.hydrate_spec(&mut sanitized.wallpaper, &SetOutputPrefsOptions::default());
+                sanitized = sanitized.sanitized();
+            }
+            self.explicit_quality_outputs.remove(&output_name);
             if let Some(pinned) = &pinned_output {
                 if &output_name == pinned {
                     matugen_pick = Some((output_name.clone(), sanitized.wallpaper.clone()));
@@ -2073,6 +2747,7 @@ impl DaemonState {
 
     fn shutdown_cleanly(&mut self) {
         info!("shutting down vitraild cleanly");
+        self.flush_wallpaper_prefs();
         self.matugen.shutdown();
         self.web_audio_lease.set_active(false);
         for ro in self.render_outputs.values_mut() {
@@ -2241,6 +2916,22 @@ fn main() -> Result<()> {
         warn!(%err, path = %config_path.display(), "using default config");
         ActiveConfig::default()
     });
+    let wallpaper_prefs_path = wallpaper_prefs_path_for_config(&config_path);
+    let mut wallpaper_prefs = WallpaperPrefsStore::load_or_default(&wallpaper_prefs_path)
+        .unwrap_or_else(|err| {
+            warn!(%err, path = %wallpaper_prefs_path.display(), "using default wallpaper prefs");
+            WallpaperPrefsStore::default()
+        });
+    if wallpaper_prefs.migrate_legacy_presets_from(&config.property_presets) {
+        if let Err(err) = wallpaper_prefs.save_atomic(&wallpaper_prefs_path) {
+            warn!(%err, path = %wallpaper_prefs_path.display(), "failed saving migrated wallpapers.toml");
+        } else {
+            info!(
+                path = %wallpaper_prefs_path.display(),
+                "migrated legacy property_presets from active.toml into wallpapers.toml"
+            );
+        }
+    }
 
     let listener = bind_ipc_socket(&socket_path)?;
 
@@ -2438,6 +3129,12 @@ fn main() -> Result<()> {
         compositor,
         config_path,
         config,
+        wallpaper_prefs_path,
+        wallpaper_prefs,
+        wallpaper_prefs_dirty: false,
+        wallpaper_prefs_flush_scheduled: false,
+        wallpaper_prefs_last_dirty: Instant::now(),
+        explicit_quality_outputs: HashSet::new(),
         on_demand: args.on_demand,
         socket_path: socket_path.clone(),
         session_locked: false,

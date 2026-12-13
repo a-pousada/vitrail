@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use vitrail_catalog::{Catalog, CatalogFilter, CatalogSort, default_catalog_paths};
 use vitrail_proto::{
-    MatugenMode, MatugenScheme, MatugenSource, OutputAssignment, OutputTarget, ProceduralPreset,
-    QualityConfig, QualityPreset, Request, Response, TransitionConfig, TransitionEasing,
-    TransitionKind, TransitionOriginMode, TransitionOverride, VideoFitMode, WallpaperSpec,
+    MatugenMode, MatugenScheme, MatugenSource, OutputAssignment, OutputTarget, PatchField,
+    ProceduralPreset, QualityConfig, QualityPreset, Request, Response, SetOutputPrefsOptions,
+    TransitionConfig, TransitionEasing, TransitionKind, TransitionOriginMode, TransitionOverride,
+    VideoFitMode, WallpaperPrefs, WallpaperPrefsPatch, WallpaperPrefsResetScope, WallpaperSpec,
     default_socket_path, parse_hex_rgb, send_request,
 };
 use vitrail_steam::WorkshopWallpaperType;
@@ -99,6 +100,9 @@ enum Command {
         /// One-shot transition origin override (cursor, center).
         #[arg(long, alias = "transition-origin")]
         origin: Option<TransitionOriginMode>,
+        /// Ignore saved per-wallpaper preferences and start from clean defaults.
+        #[arg(long, default_value_t = false)]
+        ignore_prefs: bool,
     },
     /// Manage the local Steam Workshop (431960) SQLite catalog and thumbnail cache.
     Library {
@@ -117,18 +121,18 @@ enum Command {
         item: String,
         #[arg(long, default_value = "all")]
         output: String,
-        #[arg(long, default_value = "cover")]
-        fit: VideoFitMode,
+        #[arg(long)]
+        fit: Option<VideoFitMode>,
         #[arg(long, default_value_t = 0.5)]
         align_x: f32,
         #[arg(long, default_value_t = 0.5)]
         align_y: f32,
-        #[arg(long, default_value_t = 1.0)]
-        speed: f32,
-        #[arg(long, default_value_t = true)]
-        muted: bool,
-        #[arg(long, default_value_t = 0.7)]
-        volume: f32,
+        #[arg(long)]
+        speed: Option<f32>,
+        #[arg(long)]
+        muted: Option<bool>,
+        #[arg(long)]
+        volume: Option<f32>,
         #[arg(long)]
         render_scale: Option<f32>,
         #[arg(long, default_value_t = 0)]
@@ -155,6 +159,9 @@ enum Command {
         /// One-shot transition origin override (cursor, center).
         #[arg(long, alias = "transition-origin")]
         origin: Option<TransitionOriginMode>,
+        /// Ignore saved per-wallpaper preferences and start from clean defaults.
+        #[arg(long, default_value_t = false)]
+        ignore_prefs: bool,
     },
     /// Clear (remove) Vitrail's layer-shell surface from one or all outputs.
     Clear {
@@ -283,6 +290,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<TransitionCommand>,
     },
+    /// Inspect, update, or reset persisted per-wallpaper preferences (wallpapers.toml).
+    Prefs {
+        #[command(subcommand)]
+        action: PrefsCommand,
+    },
     /// Force-pause all outputs.
     Pause,
     /// Resume automatic compositor-driven scheduling.
@@ -350,6 +362,63 @@ enum TransitionCommand {
     Enable,
     /// Disable GPU wallpaper transitions (instant cut).
     Disable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PrefsQualityArg {
+    Inherit,
+    Auto,
+    Eco,
+    Balanced,
+    High,
+    Ultra,
+}
+
+#[derive(Debug, Subcommand)]
+enum PrefsCommand {
+    /// List all wallpapers that currently have saved preferences or presets.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show persisted preferences for a wallpaper (Workshop ID, `workshop:<id>`, or local path).
+    Show {
+        /// Workshop ID (`3539244485`), `steam:<id>`, `workshop:<id>`, or local path.
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or clear persisted preferences for a wallpaper (syncs immediately if active).
+    Set {
+        /// Workshop ID (`3539244485`), `steam:<id>`, `workshop:<id>`, or local path.
+        target: String,
+        #[arg(long)]
+        muted: Option<bool>,
+        #[arg(long)]
+        volume: Option<f32>,
+        #[arg(long)]
+        fit: Option<VideoFitMode>,
+        #[arg(long)]
+        speed: Option<f32>,
+        /// Quality override: inherit/auto (clear), eco, balanced, high, ultra.
+        #[arg(long)]
+        quality: Option<PrefsQualityArg>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset persisted live preferences for a wallpaper (preserves saved named presets).
+    Reset {
+        /// Workshop ID (`3539244485`), `steam:<id>`, `workshop:<id>`, or local path.
+        target: String,
+        /// Reset only customized scene/web properties while keeping fit, audio, and quality.
+        #[arg(long, conflicts_with = "all")]
+        properties_only: bool,
+        /// Reset all live preferences (fit, audio, speed, quality, properties); keeps named presets.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -522,6 +591,7 @@ fn main() -> Result<()> {
             easing,
             angle,
             origin,
+            ignore_prefs,
         } => {
             let status = match send_request(&socket, &Request::GetStatus)? {
                 Response::Status(s) => s,
@@ -705,12 +775,23 @@ fn main() -> Result<()> {
 
             let transition_override =
                 build_transition_override(transition, duration, easing, angle, origin);
+            let prefs = SetOutputPrefsOptions {
+                ignore_prefs,
+                persist: !ignore_prefs,
+                explicit_fit: fit.is_some(),
+                explicit_volume: volume.is_some(),
+                explicit_muted: muted.is_some(),
+                explicit_speed: speed.is_some(),
+                explicit_properties: false,
+                explicit_quality: quality.is_some(),
+            };
             match send_request(
                 &socket,
                 &Request::SetOutput {
                     target,
                     assignment,
                     transition: transition_override,
+                    prefs,
                 },
             )? {
                 Response::Ack => println!("Updated wallpaper configuration"),
@@ -827,7 +908,15 @@ fn main() -> Result<()> {
             easing,
             angle,
             origin,
+            ignore_prefs,
         } => {
+            let eff_fit = fit.unwrap_or_default();
+            let eff_speed = speed.unwrap_or(1.0);
+            let eff_video_muted = muted.unwrap_or(true);
+            let eff_video_volume = volume.unwrap_or(0.7);
+            let eff_scene_muted = muted.unwrap_or(false);
+            let eff_scene_volume = volume.unwrap_or(1.0);
+
             let direct_path = PathBuf::from(&item);
             let is_html_file = direct_path.is_file()
                 && direct_path
@@ -842,10 +931,10 @@ fn main() -> Result<()> {
                 WallpaperSpec::Web {
                     path: root_dir,
                     entry_html,
-                    fit,
+                    fit: eff_fit,
                     properties: BTreeMap::new(),
-                    muted: false,
-                    volume,
+                    muted: eff_scene_muted,
+                    volume: eff_scene_volume,
                 }
             } else if direct_path.is_dir()
                 || direct_path
@@ -857,23 +946,23 @@ fn main() -> Result<()> {
                 let abs = std::fs::canonicalize(&direct_path).unwrap_or(direct_path);
                 WallpaperSpec::Scene {
                     path: abs,
-                    fit,
+                    fit: eff_fit,
                     align_x,
                     align_y,
                     properties: BTreeMap::new(),
-                    muted,
-                    volume,
+                    muted: eff_scene_muted,
+                    volume: eff_scene_volume,
                 }
             } else if direct_path.is_file() {
                 let abs = std::fs::canonicalize(&direct_path).unwrap_or(direct_path);
                 WallpaperSpec::Video {
                     path: abs,
-                    fit,
+                    fit: eff_fit,
                     align_x,
                     align_y,
-                    speed,
-                    muted,
-                    volume,
+                    speed: eff_speed,
+                    muted: eff_video_muted,
+                    volume: eff_video_volume,
                 }
             } else {
                 let mut catalog = open_catalog(db, thumbs_dir)?;
@@ -893,22 +982,22 @@ fn main() -> Result<()> {
                         }
                         WallpaperSpec::Video {
                             path: entry.entry_path,
-                            fit,
+                            fit: eff_fit,
                             align_x,
                             align_y,
-                            speed,
-                            muted,
-                            volume,
+                            speed: eff_speed,
+                            muted: eff_video_muted,
+                            volume: eff_video_volume,
                         }
                     }
                     WorkshopWallpaperType::Scene => WallpaperSpec::Scene {
                         path: entry.root_dir,
-                        fit,
+                        fit: eff_fit,
                         align_x,
                         align_y,
                         properties: BTreeMap::new(),
-                        muted,
-                        volume,
+                        muted: eff_scene_muted,
+                        volume: eff_scene_volume,
                     },
                     WorkshopWallpaperType::Web => {
                         let entry_html = entry
@@ -919,10 +1008,10 @@ fn main() -> Result<()> {
                         WallpaperSpec::Web {
                             path: entry.root_dir,
                             entry_html,
-                            fit,
+                            fit: eff_fit,
                             properties: BTreeMap::new(),
-                            muted: false,
-                            volume,
+                            muted: eff_scene_muted,
+                            volume: eff_scene_volume,
                         }
                     }
                     other => bail!(
@@ -965,12 +1054,23 @@ fn main() -> Result<()> {
 
             let transition_override =
                 build_transition_override(transition, duration, easing, angle, origin);
+            let prefs = SetOutputPrefsOptions {
+                ignore_prefs,
+                persist: !ignore_prefs,
+                explicit_fit: fit.is_some(),
+                explicit_volume: volume.is_some(),
+                explicit_muted: muted.is_some(),
+                explicit_speed: speed.is_some(),
+                explicit_properties: false,
+                explicit_quality: quality.is_some(),
+            };
             match send_request(
                 &socket,
                 &Request::SetOutput {
                     target,
                     assignment,
                     transition: transition_override,
+                    prefs,
                 },
             )? {
                 Response::Ack => println!("Applied {label}"),
@@ -1061,6 +1161,7 @@ fn main() -> Result<()> {
                         target: OutputTarget::Output(out.name.clone()),
                         assignment,
                         transition: None,
+                        prefs: SetOutputPrefsOptions::default(),
                     },
                 )? {
                     Response::Ack => println!(
@@ -1629,6 +1730,135 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Prefs { action } => match action {
+            PrefsCommand::List { json } => {
+                match send_request(&socket, &Request::GetAllWallpaperPrefs)? {
+                    Response::AllWallpaperPrefs(map) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&map)?);
+                        } else if map.is_empty() {
+                            println!("No per-wallpaper preferences saved yet.");
+                        } else {
+                            println!("Saved per-wallpaper preferences ({}):", map.len());
+                            for (key, prefs) in &map {
+                                println!("  {key}: {}", summarize_wallpaper_prefs(prefs));
+                            }
+                        }
+                    }
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected response: {other:?}"),
+                }
+            }
+            PrefsCommand::Show { target, json } => {
+                match send_request(&socket, &Request::GetWallpaperPrefs { key: target })? {
+                    Response::WallpaperPrefs { key, prefs } => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "key": key,
+                                    "prefs": prefs,
+                                }))?
+                            );
+                        } else {
+                            print_wallpaper_prefs(&key, prefs.as_ref());
+                        }
+                    }
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected response: {other:?}"),
+                }
+            }
+            PrefsCommand::Set {
+                target,
+                muted,
+                volume,
+                fit,
+                speed,
+                quality,
+                json,
+            } => {
+                if muted.is_none()
+                    && volume.is_none()
+                    && fit.is_none()
+                    && speed.is_none()
+                    && quality.is_none()
+                {
+                    bail!(
+                        "no preference fields specified (use --muted, --volume, --fit, --speed, or --quality)"
+                    );
+                }
+                let patch = WallpaperPrefsPatch {
+                    fit: fit.map_or(PatchField::Unchanged, PatchField::Set),
+                    volume: volume.map_or(PatchField::Unchanged, PatchField::Set),
+                    muted: muted.map_or(PatchField::Unchanged, PatchField::Set),
+                    speed: speed.map_or(PatchField::Unchanged, PatchField::Set),
+                    quality: match quality {
+                        None => PatchField::Unchanged,
+                        Some(PrefsQualityArg::Inherit | PrefsQualityArg::Auto) => PatchField::Clear,
+                        Some(PrefsQualityArg::Eco) => PatchField::Set(QualityPreset::Eco),
+                        Some(PrefsQualityArg::Balanced) => PatchField::Set(QualityPreset::Balanced),
+                        Some(PrefsQualityArg::High) => PatchField::Set(QualityPreset::High),
+                        Some(PrefsQualityArg::Ultra) => PatchField::Set(QualityPreset::Ultra),
+                    },
+                    ..Default::default()
+                };
+                match send_request(&socket, &Request::SetWallpaperPrefs { key: target, patch })? {
+                    Response::WallpaperPrefs { key, prefs } => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "key": key,
+                                    "prefs": prefs,
+                                }))?
+                            );
+                        } else {
+                            println!("Updated wallpaper preferences:");
+                            print_wallpaper_prefs(&key, prefs.as_ref());
+                        }
+                    }
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected response: {other:?}"),
+                }
+            }
+            PrefsCommand::Reset {
+                target,
+                properties_only,
+                all: _,
+                json,
+            } => {
+                let scope = if properties_only {
+                    WallpaperPrefsResetScope::PropertiesOnly
+                } else {
+                    WallpaperPrefsResetScope::All
+                };
+                match send_request(
+                    &socket,
+                    &Request::ResetWallpaperPrefs { key: target, scope },
+                )? {
+                    Response::WallpaperPrefs { key, prefs } => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "key": key,
+                                    "prefs": prefs,
+                                }))?
+                            );
+                        } else {
+                            let label = match scope {
+                                WallpaperPrefsResetScope::PropertiesOnly => "properties",
+                                WallpaperPrefsResetScope::All => "all live preferences",
+                            };
+                            println!("Reset {label} for {key}:");
+                            print_wallpaper_prefs(&key, prefs.as_ref());
+                        }
+                    }
+                    Response::Error { message } => bail!("{message}"),
+                    other => bail!("unexpected response: {other:?}"),
+                }
+            }
+        },
         Command::Pause => {
             match send_request(&socket, &Request::SetGlobalOverride { paused: Some(true) })? {
                 Response::Ack => println!("Paused all outputs"),
@@ -1680,6 +1910,54 @@ fn build_transition_override(
         angle_deg,
         origin_mode,
     })
+}
+
+fn summarize_wallpaper_prefs(p: &WallpaperPrefs) -> String {
+    let mut parts = Vec::new();
+    if let Some(fit) = p.fit {
+        parts.push(format!("fit={fit}"));
+    }
+    if let Some(muted) = p.muted {
+        parts.push(format!("muted={muted}"));
+    }
+    if let Some(vol) = p.volume {
+        parts.push(format!("volume={:.0}%", vol * 100.0));
+    }
+    if let Some(spd) = p.speed {
+        parts.push(format!("speed={spd:.2}x"));
+    }
+    if let Some(q) = p.quality {
+        parts.push(format!("quality={q}"));
+    }
+    if !p.properties.is_empty() {
+        parts.push(format!("properties={}", p.properties.len()));
+    }
+    if !p.presets.is_empty() {
+        parts.push(format!("presets={}", p.presets.len()));
+    }
+    if parts.is_empty() {
+        "(defaults)".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn print_wallpaper_prefs(key: &str, prefs: Option<&WallpaperPrefs>) {
+    let Some(p) = prefs else {
+        println!("{key}: no saved preferences (using defaults)");
+        return;
+    };
+    println!("{key}: {}", summarize_wallpaper_prefs(p));
+    if !p.properties.is_empty() {
+        println!("  properties:");
+        for (k, v) in &p.properties {
+            println!("    {k} = {v:?}");
+        }
+    }
+    if !p.presets.is_empty() {
+        let names: Vec<&str> = p.presets.iter().map(|pr| pr.name.as_str()).collect();
+        println!("  presets: {}", names.join(", "));
+    }
 }
 
 fn print_transition_config(cfg: &TransitionConfig) {

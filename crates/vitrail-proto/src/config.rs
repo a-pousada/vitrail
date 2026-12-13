@@ -56,9 +56,34 @@ pub struct ActiveConfig {
 
 impl ActiveConfig {
     pub fn effective_quality_for(&self, assignment: &OutputAssignment) -> QualityConfig {
-        if let Some(preset) = assignment.quality_override
-            && preset != QualityPreset::Custom
-        {
+        self.effective_quality_for_with_wallpaper(assignment, None, false)
+    }
+
+    /// Resolves effective quality with precedence:
+    /// 1. Explicit one-shot CLI/command override (`explicit_output_override && assignment.quality_override`)
+    /// 2. Per-wallpaper quality override (`wallpaper_quality` from `wallpapers.toml`)
+    /// 3. Per-output standing override (`assignment.quality_override` from `active.toml` / Rules tab)
+    /// 4. Global quality profile (`self.quality`)
+    ///
+    /// Always preserves global `free_vram_on_fullscreen` and `free_vram_delay_secs`.
+    pub fn effective_quality_for_with_wallpaper(
+        &self,
+        assignment: &OutputAssignment,
+        wallpaper_quality: Option<QualityPreset>,
+        explicit_output_override: bool,
+    ) -> QualityConfig {
+        let output_preset = assignment
+            .quality_override
+            .filter(|&p| p != QualityPreset::Custom);
+        let wp_preset = wallpaper_quality.filter(|&p| p != QualityPreset::Custom);
+
+        let chosen = if explicit_output_override {
+            output_preset.or(wp_preset)
+        } else {
+            wp_preset.or(output_preset)
+        };
+
+        if let Some(preset) = chosen {
             let mut q = QualityConfig::from_preset(preset);
             q.free_vram_on_fullscreen = self.quality.free_vram_on_fullscreen;
             q.free_vram_delay_secs = self.quality.free_vram_delay_secs;
@@ -206,5 +231,41 @@ mod tests {
         let loaded = ActiveConfig::load_or_default(&path).expect("reload");
         assert_eq!(cfg, loaded);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_precedence_wallpaper_beats_output_unless_explicit_override() {
+        let mut cfg = ActiveConfig {
+            quality: QualityConfig::from_preset(QualityPreset::High),
+            ..Default::default()
+        };
+        cfg.quality.free_vram_on_fullscreen = true;
+        cfg.quality.free_vram_delay_secs = 15;
+
+        let mut assignment = OutputAssignment {
+            quality_override: Some(QualityPreset::Balanced),
+            ..Default::default()
+        };
+
+        // No wallpaper override -> per-output Balanced wins over global High.
+        let q1 = cfg.effective_quality_for_with_wallpaper(&assignment, None, false);
+        assert_eq!(q1.preset, QualityPreset::Balanced);
+        assert_eq!(q1.free_vram_delay_secs, 15);
+
+        // Wallpaper Eco beats per-output Balanced.
+        let q2 =
+            cfg.effective_quality_for_with_wallpaper(&assignment, Some(QualityPreset::Eco), false);
+        assert_eq!(q2.preset, QualityPreset::Eco);
+        assert!(q2.free_vram_on_fullscreen);
+
+        // Explicit one-shot CLI override beats wallpaper Eco.
+        let q3 =
+            cfg.effective_quality_for_with_wallpaper(&assignment, Some(QualityPreset::Eco), true);
+        assert_eq!(q3.preset, QualityPreset::Balanced);
+
+        // Neither wallpaper nor output override -> global High.
+        assignment.quality_override = None;
+        let q4 = cfg.effective_quality_for_with_wallpaper(&assignment, None, false);
+        assert_eq!(q4.preset, QualityPreset::High);
     }
 }

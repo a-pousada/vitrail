@@ -32,8 +32,10 @@ use vitrail_format::properties::{
     ProjectPropertyDef, ProjectPropertyKind, default_property_map, parse_project_properties,
 };
 use vitrail_proto::{
-    DaemonStatus, OutputAssignment, OutputTarget, PauseRules, QualityConfig, Request,
-    ScenePropertyValue, VideoFitMode, WallpaperSpec, default_socket_path,
+    DaemonStatus, OutputAssignment, OutputTarget, PatchField, PauseRules, PropertyPreset,
+    QualityConfig, QualityPreset, Request, ScenePropertyValue, SetOutputPrefsOptions, VideoFitMode,
+    WallpaperPrefs, WallpaperPrefsPatch, WallpaperPrefsResetScope, WallpaperSpec,
+    canonical_wallpaper_key_from_path, default_socket_path, scene_property_values_equal,
 };
 use vitrail_steam::WorkshopWallpaperType;
 
@@ -143,9 +145,10 @@ pub struct VitrailApp {
     pub(crate) scene_slider_states: HashMap<String, Entity<SliderState>>,
     pub(crate) scene_color_pickers: HashMap<String, Entity<ColorPickerState>>,
     pub(crate) scene_text_inputs: HashMap<String, Entity<InputState>>,
-    pub(crate) property_presets: BTreeMap<String, Vec<vitrail_proto::config::PropertyPreset>>,
+    pub(crate) wallpaper_prefs: BTreeMap<String, WallpaperPrefs>,
     scene_prop_subscriptions: Vec<Subscription>,
     prop_debounce_task: Option<Task<()>>,
+    prefs_debounce_task: Option<Task<()>>,
 
     pub(crate) workshop: WorkshopState,
 
@@ -198,6 +201,19 @@ impl VitrailApp {
                     let changed = if this.is_inspected_entry_video_and_inactive() {
                         if (this.staged_video_speed - speed).abs() > 0.005 {
                             this.staged_video_speed = speed;
+                            if let Some(entry) = this.inspected_entry().cloned() {
+                                let key = Self::entry_canonical_key(&entry);
+                                let patch = WallpaperPrefsPatch {
+                                    speed: if (speed - 1.0).abs() < 1e-3 {
+                                        PatchField::Clear
+                                    } else {
+                                        PatchField::Set(speed)
+                                    },
+                                    ..Default::default()
+                                };
+                                this.apply_local_prefs_patch(&key, &patch);
+                                this.schedule_debounced_prefs_patch(key, patch, cx);
+                            }
                             cx.notify();
                         }
                         false
@@ -246,11 +262,37 @@ impl VitrailApp {
                     if this.is_inspected_entry_video_and_inactive() {
                         if (this.staged_video_volume - vol).abs() > 0.005 {
                             this.staged_video_volume = vol;
+                            if let Some(entry) = this.inspected_entry().cloned() {
+                                let key = Self::entry_canonical_key(&entry);
+                                let patch = WallpaperPrefsPatch {
+                                    volume: if (vol - 0.7).abs() < 1e-3 {
+                                        PatchField::Clear
+                                    } else {
+                                        PatchField::Set(vol)
+                                    },
+                                    ..Default::default()
+                                };
+                                this.apply_local_prefs_patch(&key, &patch);
+                                this.schedule_debounced_prefs_patch(key, patch, cx);
+                            }
                             cx.notify();
                         }
                     } else if this.is_inspected_entry_scene_and_inactive() {
                         if (this.staged_scene_volume - vol).abs() > 0.005 {
                             this.staged_scene_volume = vol;
+                            if let Some(entry) = this.inspected_entry().cloned() {
+                                let key = Self::entry_canonical_key(&entry);
+                                let patch = WallpaperPrefsPatch {
+                                    volume: if (vol - 1.0).abs() < 1e-3 {
+                                        PatchField::Clear
+                                    } else {
+                                        PatchField::Set(vol)
+                                    },
+                                    ..Default::default()
+                                };
+                                this.apply_local_prefs_patch(&key, &patch);
+                                this.schedule_debounced_prefs_patch(key, patch, cx);
+                            }
                             cx.notify();
                         }
                     } else {
@@ -295,7 +337,7 @@ impl VitrailApp {
         let window_handle = window.window_handle();
         let ipc_task = cx.spawn(async move |this, cx| {
             while let Ok(msg) = rx.recv().await {
-                let updated = this.update(cx, |app, cx| match msg {
+                let needs_rebuild = this.update(cx, |app, cx| match msg {
                     DaemonFeedMessage::Connected(new_status) => {
                         let first_connect = app.status.is_none();
                         app.status = Some(*new_status);
@@ -304,24 +346,52 @@ impl VitrailApp {
                             app.sync_editor_from_selection();
                         }
                         cx.notify();
-                        first_connect
+                        if first_connect { 1u8 } else { 0u8 }
+                    }
+                    DaemonFeedMessage::WallpaperPrefsSnapshot(map) => {
+                        app.wallpaper_prefs = map;
+                        cx.notify();
+                        2u8
+                    }
+                    DaemonFeedMessage::WallpaperPrefsUpdated { key, prefs } => {
+                        let affects_inspected = app
+                            .inspected_entry()
+                            .is_some_and(|e| Self::entry_canonical_key(e) == key);
+                        match prefs {
+                            Some(p) => {
+                                app.wallpaper_prefs.insert(key, p);
+                            }
+                            None => {
+                                app.wallpaper_prefs.remove(&key);
+                            }
+                        }
+                        cx.notify();
+                        if affects_inspected { 2u8 } else { 0u8 }
                     }
                     DaemonFeedMessage::Disconnected(reason) => {
                         app.status = None;
                         app.disconnect_reason = Some(reason);
                         cx.notify();
-                        false
+                        0u8
                     }
                 });
-                match updated {
-                    Ok(true) => {
+                match needs_rebuild {
+                    Ok(1) => {
                         let _ = window_handle.update(cx, |_, window, cx| {
                             let _ = this.update(cx, |app, cx| {
                                 app.sync_selection_to_active_output(window, cx);
                             });
                         });
                     }
-                    Ok(false) => {}
+                    Ok(2) => {
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.rebuild_inspected_controls(window, cx);
+                                cx.notify();
+                            });
+                        });
+                    }
+                    Ok(_) => {}
                     Err(_) => break,
                 }
             }
@@ -332,7 +402,7 @@ impl VitrailApp {
             vitrail_proto::ActiveConfig::load_or_default(&vitrail_proto::default_config_path())
                 .unwrap_or_default();
         let playlist_config = active_cfg.playlists;
-        let property_presets = active_cfg.property_presets;
+        let wallpaper_prefs = BTreeMap::new();
 
         let mut app = Self {
             root_focus,
@@ -389,9 +459,10 @@ impl VitrailApp {
             scene_slider_states: HashMap::new(),
             scene_color_pickers: HashMap::new(),
             scene_text_inputs: HashMap::new(),
-            property_presets,
+            wallpaper_prefs,
             scene_prop_subscriptions: Vec::new(),
             prop_debounce_task: None,
+            prefs_debounce_task: None,
             workshop,
             _subscriptions: subscriptions,
             _ipc_task: ipc_task,
@@ -402,6 +473,50 @@ impl VitrailApp {
         app.trigger_steam_scan_with_window(window, cx);
         app.refresh_steam_status(cx);
         app
+    }
+
+    pub(crate) fn entry_canonical_key(entry: &CatalogEntry) -> String {
+        match entry.wallpaper_type {
+            WorkshopWallpaperType::Video => canonical_wallpaper_key_from_path(&entry.entry_path),
+            _ => canonical_wallpaper_key_from_path(&entry.root_dir),
+        }
+    }
+
+    pub(crate) fn entry_prefs(&self, entry: &CatalogEntry) -> Option<&WallpaperPrefs> {
+        self.wallpaper_prefs.get(&Self::entry_canonical_key(entry))
+    }
+
+    pub(crate) fn entry_presets(&self, entry: &CatalogEntry) -> Vec<PropertyPreset> {
+        self.entry_prefs(entry)
+            .map(|p| p.presets.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn inspected_quality_override(&self, entry: &CatalogEntry) -> Option<QualityPreset> {
+        self.entry_prefs(entry).and_then(|p| p.quality)
+    }
+
+    pub(crate) fn inherited_quality_label(&self) -> String {
+        if let Some(out_q) = self.editing_assignment.quality_override
+            && out_q != QualityPreset::Custom
+        {
+            return format!("Output: {}", out_q.display_name());
+        }
+        let global_preset = self
+            .status
+            .as_ref()
+            .map(|s| s.quality.preset)
+            .unwrap_or_default();
+        global_preset.display_name().to_string()
+    }
+
+    fn apply_local_prefs_patch(&mut self, key: &str, patch: &WallpaperPrefsPatch) {
+        let entry = self.wallpaper_prefs.entry(key.to_string()).or_default();
+        entry.apply_patch(patch);
+        *entry = entry.clone().sanitized();
+        if entry.is_completely_empty() {
+            self.wallpaper_prefs.remove(key);
+        }
     }
 
     pub(crate) fn favorites_count(&self) -> usize {
@@ -682,6 +797,7 @@ impl VitrailApp {
         };
 
         let is_active = self.entry_matches_editing(&entry);
+        let saved_prefs = self.entry_prefs(&entry).cloned();
 
         match entry.wallpaper_type {
             WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
@@ -710,8 +826,19 @@ impl VitrailApp {
                     }
                     (merged, *muted, *volume)
                 } else {
-                    self.staged_fit = VideoFitMode::Cover;
-                    (default_property_map(&defs), false, 1.0)
+                    let mut merged = default_property_map(&defs);
+                    if let Some(saved) = &saved_prefs {
+                        for (k, v) in &saved.properties {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    self.staged_fit = saved_prefs
+                        .as_ref()
+                        .and_then(|p| p.fit)
+                        .unwrap_or(VideoFitMode::Cover);
+                    let muted = saved_prefs.as_ref().and_then(|p| p.muted).unwrap_or(false);
+                    let volume = saved_prefs.as_ref().and_then(|p| p.volume).unwrap_or(1.0);
+                    (merged, muted, volume)
                 };
 
                 self.staged_scene_muted = muted;
@@ -847,7 +974,15 @@ impl VitrailApp {
                 {
                     (fit, speed, muted, volume)
                 } else {
-                    (VideoFitMode::Cover, 1.0, true, 0.7)
+                    (
+                        saved_prefs
+                            .as_ref()
+                            .and_then(|p| p.fit)
+                            .unwrap_or(VideoFitMode::Cover),
+                        saved_prefs.as_ref().and_then(|p| p.speed).unwrap_or(1.0),
+                        saved_prefs.as_ref().and_then(|p| p.muted).unwrap_or(true),
+                        saved_prefs.as_ref().and_then(|p| p.volume).unwrap_or(0.7),
+                    )
                 };
                 self.staged_fit = fit;
                 self.staged_video_speed = speed;
@@ -877,10 +1012,16 @@ impl VitrailApp {
         cx: &mut Context<Self>,
     ) {
         self.staged_scene_props.insert(key.clone(), value.clone());
-        let is_active = self
-            .inspected_entry()
-            .map(|e| self.entry_matches_editing(e))
-            .unwrap_or(false);
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        let is_active = self.entry_matches_editing(&entry);
+        let is_default = self
+            .inspected_scene_prop_defs
+            .iter()
+            .find(|d| d.key == key)
+            .is_some_and(|d| scene_property_values_equal(&value, &d.default_value()));
+
         if is_active
             && let WallpaperSpec::Scene { properties, .. } | WallpaperSpec::Web { properties, .. } =
                 &mut self.editing_assignment.wallpaper
@@ -890,6 +1031,20 @@ impl VitrailApp {
                 self.schedule_debounced_push(cx);
             } else {
                 self.push_assignment();
+            }
+        } else {
+            let wp_key = Self::entry_canonical_key(&entry);
+            let mut props_patch = BTreeMap::new();
+            props_patch.insert(key, (!is_default).then_some(value));
+            let patch = WallpaperPrefsPatch {
+                properties: props_patch,
+                ..Default::default()
+            };
+            self.apply_local_prefs_patch(&wp_key, &patch);
+            if debounce {
+                self.schedule_debounced_prefs_patch(wp_key, patch, cx);
+            } else {
+                self.push_wallpaper_prefs_patch(wp_key, patch);
             }
         }
         cx.notify();
@@ -912,42 +1067,63 @@ impl VitrailApp {
 
     pub(crate) fn set_inspected_video_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
         self.staged_video_muted = muted;
-        let is_active = self
-            .inspected_entry()
-            .map(|e| self.entry_matches_editing(e))
-            .unwrap_or(false);
-        if is_active
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        if self.entry_matches_editing(&entry)
             && let WallpaperSpec::Video { muted: m, .. } = &mut self.editing_assignment.wallpaper
         {
             *m = muted;
             self.push_assignment();
+        } else {
+            let wp_key = Self::entry_canonical_key(&entry);
+            let patch = WallpaperPrefsPatch {
+                muted: if muted {
+                    PatchField::Clear
+                } else {
+                    PatchField::Set(false)
+                },
+                ..Default::default()
+            };
+            self.apply_local_prefs_patch(&wp_key, &patch);
+            self.push_wallpaper_prefs_patch(wp_key, patch);
         }
         cx.notify();
     }
 
     pub(crate) fn set_inspected_scene_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
         self.staged_scene_muted = muted;
-        let is_active = self
-            .inspected_entry()
-            .map(|e| self.entry_matches_editing(e))
-            .unwrap_or(false);
-        if is_active
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        if self.entry_matches_editing(&entry)
             && let WallpaperSpec::Scene { muted: m, .. } | WallpaperSpec::Web { muted: m, .. } =
                 &mut self.editing_assignment.wallpaper
         {
             *m = muted;
             self.push_assignment();
+        } else {
+            let wp_key = Self::entry_canonical_key(&entry);
+            let patch = WallpaperPrefsPatch {
+                muted: if !muted {
+                    PatchField::Clear
+                } else {
+                    PatchField::Set(true)
+                },
+                ..Default::default()
+            };
+            self.apply_local_prefs_patch(&wp_key, &patch);
+            self.push_wallpaper_prefs_patch(wp_key, patch);
         }
         cx.notify();
     }
 
     pub(crate) fn set_inspected_fit(&mut self, fit: VideoFitMode, cx: &mut Context<Self>) {
         self.staged_fit = fit;
-        let is_active = self
-            .inspected_entry()
-            .map(|e| self.entry_matches_editing(e))
-            .unwrap_or(false);
-        if is_active {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        if self.entry_matches_editing(&entry) {
             match &mut self.editing_assignment.wallpaper {
                 WallpaperSpec::Video { fit: cur, .. }
                 | WallpaperSpec::Scene { fit: cur, .. }
@@ -957,7 +1133,40 @@ impl VitrailApp {
                 }
                 WallpaperSpec::Procedural { .. } => {}
             }
+        } else {
+            let wp_key = Self::entry_canonical_key(&entry);
+            let patch = WallpaperPrefsPatch {
+                fit: if fit == VideoFitMode::Cover {
+                    PatchField::Clear
+                } else {
+                    PatchField::Set(fit)
+                },
+                ..Default::default()
+            };
+            self.apply_local_prefs_patch(&wp_key, &patch);
+            self.push_wallpaper_prefs_patch(wp_key, patch);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_inspected_quality(
+        &mut self,
+        quality: Option<QualityPreset>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        let wp_key = Self::entry_canonical_key(&entry);
+        let patch = WallpaperPrefsPatch {
+            quality: match quality {
+                Some(q) if q != QualityPreset::Custom => PatchField::Set(q),
+                _ => PatchField::Clear,
+            },
+            ..Default::default()
+        };
+        self.apply_local_prefs_patch(&wp_key, &patch);
+        self.push_wallpaper_prefs_patch(wp_key, patch);
         cx.notify();
     }
 
@@ -969,7 +1178,72 @@ impl VitrailApp {
         let Some(entry) = self.inspected_entry().cloned() else {
             return;
         };
+        let wp_key = Self::entry_canonical_key(&entry);
         let is_active = self.entry_matches_editing(&entry);
+
+        if let Some(saved) = self.wallpaper_prefs.get_mut(&wp_key) {
+            saved.reset(WallpaperPrefsResetScope::PropertiesOnly);
+            if saved.is_completely_empty() {
+                self.wallpaper_prefs.remove(&wp_key);
+            }
+        }
+        send_command_async(
+            self.socket_path.clone(),
+            Request::ResetWallpaperPrefs {
+                key: wp_key,
+                scope: WallpaperPrefsResetScope::PropertiesOnly,
+            },
+        );
+
+        match entry.wallpaper_type {
+            WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
+                let defaults = default_property_map(&self.inspected_scene_prop_defs);
+                self.staged_scene_props = defaults.clone();
+                if is_active
+                    && let WallpaperSpec::Scene { properties, .. }
+                    | WallpaperSpec::Web { properties, .. } =
+                        &mut self.editing_assignment.wallpaper
+                {
+                    *properties = defaults;
+                }
+                self.rebuild_inspected_controls(window, cx);
+            }
+            WorkshopWallpaperType::Video => {
+                self.reset_inspected_all_prefs(window, cx);
+                return;
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_inspected_all_prefs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.inspected_entry().cloned() else {
+            return;
+        };
+        let wp_key = Self::entry_canonical_key(&entry);
+        let is_active = self.entry_matches_editing(&entry);
+
+        // Guardrail #1: preserves named PropertyPresets while clearing all live preferences.
+        if let Some(saved) = self.wallpaper_prefs.get_mut(&wp_key) {
+            saved.reset(WallpaperPrefsResetScope::All);
+            if saved.is_completely_empty() {
+                self.wallpaper_prefs.remove(&wp_key);
+            }
+        }
+        send_command_async(
+            self.socket_path.clone(),
+            Request::ResetWallpaperPrefs {
+                key: wp_key,
+                scope: WallpaperPrefsResetScope::All,
+            },
+        );
+
+        self.staged_fit = VideoFitMode::Cover;
         match entry.wallpaper_type {
             WorkshopWallpaperType::Scene | WorkshopWallpaperType::Web => {
                 let defaults = default_property_map(&self.inspected_scene_prop_defs);
@@ -978,22 +1252,24 @@ impl VitrailApp {
                 self.staged_scene_volume = 1.0;
                 if is_active
                     && let WallpaperSpec::Scene {
+                        fit,
                         properties,
                         muted,
                         volume,
                         ..
                     }
                     | WallpaperSpec::Web {
+                        fit,
                         properties,
                         muted,
                         volume,
                         ..
                     } = &mut self.editing_assignment.wallpaper
                 {
+                    *fit = VideoFitMode::Cover;
                     *properties = defaults;
                     *muted = false;
                     *volume = 1.0;
-                    self.push_assignment();
                 }
                 self.rebuild_inspected_controls(window, cx);
             }
@@ -1003,16 +1279,17 @@ impl VitrailApp {
                 self.staged_video_volume = 0.7;
                 if is_active
                     && let WallpaperSpec::Video {
+                        fit,
                         speed,
                         muted,
                         volume,
                         ..
                     } = &mut self.editing_assignment.wallpaper
                 {
+                    *fit = VideoFitMode::Cover;
                     *speed = 1.0;
                     *muted = true;
                     *volume = 0.7;
-                    self.push_assignment();
                 }
                 self.speed_slider
                     .update(cx, |s, cx| s.set_value(1.0, window, cx));
@@ -1028,15 +1305,35 @@ impl VitrailApp {
         let Some(entry) = self.inspected_entry().cloned() else {
             return;
         };
-        let props = self.inspected_scene_values();
-        let list = self.property_presets.entry(entry.id.clone()).or_default();
-        let next_idx = list.len() + 1;
-        let name = format!("Preset {next_idx}");
-        list.push(vitrail_proto::config::PropertyPreset {
-            name,
-            properties: props,
-        });
-        self.persist_property_presets();
+        let wp_key = Self::entry_canonical_key(&entry);
+        let all_vals = self.inspected_scene_values();
+        let defaults = default_property_map(&self.inspected_scene_prop_defs);
+        let mut sparse = BTreeMap::new();
+        for (k, v) in all_vals {
+            let is_default = defaults
+                .get(&k)
+                .is_some_and(|d| scene_property_values_equal(&v, d));
+            if !is_default {
+                sparse.insert(k, v);
+            }
+        }
+        let next_idx = self.entry_presets(&entry).len() + 1;
+        let preset = PropertyPreset {
+            name: format!("Preset {next_idx}"),
+            properties: sparse,
+        };
+        self.wallpaper_prefs
+            .entry(wp_key.clone())
+            .or_default()
+            .presets
+            .push(preset.clone());
+        send_command_async(
+            self.socket_path.clone(),
+            Request::SavePropertyPreset {
+                key: wp_key,
+                preset,
+            },
+        );
         cx.notify();
     }
 
@@ -1050,19 +1347,36 @@ impl VitrailApp {
             return;
         };
         let Some(preset_props) = self
-            .property_presets
-            .get(&entry.id)
-            .and_then(|list| list.iter().find(|p| p.name == name))
-            .map(|p| p.properties.clone())
+            .entry_presets(&entry)
+            .into_iter()
+            .find(|p| p.name == name)
+            .map(|p| p.properties)
         else {
             return;
         };
-        self.staged_scene_props = preset_props.clone();
+        let mut merged = default_property_map(&self.inspected_scene_prop_defs);
+        for (k, v) in &preset_props {
+            merged.insert(k.clone(), v.clone());
+        }
+        self.staged_scene_props = merged.clone();
         if self.entry_matches_editing(&entry)
-            && let WallpaperSpec::Scene { properties, .. } = &mut self.editing_assignment.wallpaper
+            && let WallpaperSpec::Scene { properties, .. } | WallpaperSpec::Web { properties, .. } =
+                &mut self.editing_assignment.wallpaper
         {
-            *properties = preset_props;
+            *properties = merged;
             self.push_assignment();
+        } else {
+            let wp_key = Self::entry_canonical_key(&entry);
+            let patch = WallpaperPrefsPatch {
+                properties: preset_props
+                    .into_iter()
+                    .map(|(k, v)| (k, Some(v)))
+                    .collect(),
+                replace_properties: true,
+                ..Default::default()
+            };
+            self.apply_local_prefs_patch(&wp_key, &patch);
+            self.push_wallpaper_prefs_patch(wp_key, patch);
         }
         self.rebuild_inspected_controls(window, cx);
         cx.notify();
@@ -1072,22 +1386,42 @@ impl VitrailApp {
         let Some(entry) = self.inspected_entry().cloned() else {
             return;
         };
-        if let Some(list) = self.property_presets.get_mut(&entry.id) {
-            list.retain(|p| p.name != name);
-            if list.is_empty() {
-                self.property_presets.remove(&entry.id);
+        let wp_key = Self::entry_canonical_key(&entry);
+        if let Some(prefs) = self.wallpaper_prefs.get_mut(&wp_key) {
+            prefs.presets.retain(|p| p.name != name);
+            if prefs.is_completely_empty() {
+                self.wallpaper_prefs.remove(&wp_key);
             }
-            self.persist_property_presets();
-            cx.notify();
         }
+        send_command_async(
+            self.socket_path.clone(),
+            Request::DeletePropertyPreset {
+                key: wp_key,
+                name: name.to_string(),
+            },
+        );
+        cx.notify();
     }
 
-    fn persist_property_presets(&self) {
-        let cfg_path = vitrail_proto::default_config_path();
-        if let Ok(mut cfg) = vitrail_proto::ActiveConfig::load_or_default(&cfg_path) {
-            cfg.property_presets = self.property_presets.clone();
-            let _ = cfg.save_atomic(&cfg_path);
-        }
+    fn push_wallpaper_prefs_patch(&self, key: String, patch: WallpaperPrefsPatch) {
+        send_command_async(
+            self.socket_path.clone(),
+            Request::SetWallpaperPrefs { key, patch },
+        );
+    }
+
+    fn schedule_debounced_prefs_patch(
+        &mut self,
+        key: String,
+        patch: WallpaperPrefsPatch,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs_debounce_task = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_millis(75)).await;
+            let _ = this.update(cx, |app, _cx| {
+                app.push_wallpaper_prefs_patch(key, patch);
+            });
+        }));
     }
 
     fn schedule_debounced_push(&mut self, cx: &mut Context<Self>) {
@@ -1366,6 +1700,7 @@ impl VitrailApp {
             guard.title = entry.title.clone();
         }
 
+        let saved_prefs = self.entry_prefs(entry).cloned();
         match entry.wallpaper_type {
             WorkshopWallpaperType::Video => {
                 let (fit, speed, muted, volume) = if same_inspected {
@@ -1376,18 +1711,15 @@ impl VitrailApp {
                         self.staged_video_volume,
                     )
                 } else {
-                    match &self.editing_assignment.wallpaper {
-                        WallpaperSpec::Video {
-                            fit,
-                            speed,
-                            muted,
-                            volume,
-                            ..
-                        } => (*fit, *speed, *muted, *volume),
-                        WallpaperSpec::Procedural { .. }
-                        | WallpaperSpec::Scene { .. }
-                        | WallpaperSpec::Web { .. } => (VideoFitMode::Cover, 1.0, true, 0.7),
-                    }
+                    (
+                        saved_prefs
+                            .as_ref()
+                            .and_then(|p| p.fit)
+                            .unwrap_or(VideoFitMode::Cover),
+                        saved_prefs.as_ref().and_then(|p| p.speed).unwrap_or(1.0),
+                        saved_prefs.as_ref().and_then(|p| p.muted).unwrap_or(true),
+                        saved_prefs.as_ref().and_then(|p| p.volume).unwrap_or(0.7),
+                    )
                 };
 
                 self.editing_assignment.wallpaper = WallpaperSpec::Video {
@@ -1413,7 +1745,21 @@ impl VitrailApp {
                         self.staged_scene_volume,
                     )
                 } else {
-                    (VideoFitMode::Cover, default_property_map(&defs), false, 1.0)
+                    let mut merged = default_property_map(&defs);
+                    if let Some(saved) = &saved_prefs {
+                        for (k, v) in &saved.properties {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    (
+                        saved_prefs
+                            .as_ref()
+                            .and_then(|p| p.fit)
+                            .unwrap_or(VideoFitMode::Cover),
+                        merged,
+                        saved_prefs.as_ref().and_then(|p| p.muted).unwrap_or(false),
+                        saved_prefs.as_ref().and_then(|p| p.volume).unwrap_or(1.0),
+                    )
                 };
                 self.editing_assignment.wallpaper = WallpaperSpec::Scene {
                     path: entry.root_dir.clone(),
@@ -1438,7 +1784,21 @@ impl VitrailApp {
                         self.staged_scene_volume,
                     )
                 } else {
-                    (VideoFitMode::Cover, default_property_map(&defs), false, 1.0)
+                    let mut merged = default_property_map(&defs);
+                    if let Some(saved) = &saved_prefs {
+                        for (k, v) in &saved.properties {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    (
+                        saved_prefs
+                            .as_ref()
+                            .and_then(|p| p.fit)
+                            .unwrap_or(VideoFitMode::Cover),
+                        merged,
+                        saved_prefs.as_ref().and_then(|p| p.muted).unwrap_or(false),
+                        saved_prefs.as_ref().and_then(|p| p.volume).unwrap_or(1.0),
+                    )
                 };
                 let entry_html = entry
                     .entry_path
@@ -1459,7 +1819,13 @@ impl VitrailApp {
 
         self.rebuild_inspected_controls(window, cx);
         self.info_notice = None;
-        self.push_assignment();
+        // Guardrail #3: leave explicit_* flags false so Apply hydrates saved prefs on daemon
+        // without clobbering them with raw defaults, and keep `persist: false` for Live Preview.
+        self.push_assignment_with_prefs(SetOutputPrefsOptions {
+            ignore_prefs: false,
+            persist: !as_live_preview,
+            ..Default::default()
+        });
         cx.notify();
     }
 
@@ -1471,7 +1837,11 @@ impl VitrailApp {
         self.editing_assignment = guard.previous_assignment;
         self.sync_sliders_from_editing(window, cx);
         self.rebuild_inspected_controls(window, cx);
-        self.push_assignment();
+        self.push_assignment_with_prefs(SetOutputPrefsOptions {
+            ignore_prefs: false,
+            persist: false,
+            ..Default::default()
+        });
         cx.notify();
     }
 
@@ -1516,12 +1886,21 @@ impl VitrailApp {
     }
 
     pub(crate) fn push_assignment(&self) {
+        self.push_assignment_with_prefs(SetOutputPrefsOptions {
+            ignore_prefs: false,
+            persist: self.live_preview.is_none(),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn push_assignment_with_prefs(&self, prefs: SetOutputPrefsOptions) {
         send_command_async(
             self.socket_path.clone(),
             Request::SetOutput {
                 target: self.selected_target.clone(),
                 assignment: self.editing_assignment.clone(),
                 transition: None,
+                prefs,
             },
         );
     }

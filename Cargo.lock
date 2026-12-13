@@ -8803,6 +8803,7 @@ dependencies = [
  "smithay-client-toolkit",
  "tracing",
  "tracing-subscriber",
+ "vitrail-format",
  "vitrail-platform",
  "vitrail-proto",
  "vitrail-render",

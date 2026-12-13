@@ -3,6 +3,7 @@ pub mod ipc;
 pub mod matugen;
 pub mod playlist;
 pub mod transition;
+pub mod wallpaper_prefs;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,7 +11,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-pub use config::{ActiveConfig, default_config_path};
+pub use config::{ActiveConfig, PropertyPreset, default_config_path};
 pub use ipc::{
     DaemonEvent, MAX_FRAME_BYTES, Request, Response, default_socket_path, read_frame, send_request,
     write_frame,
@@ -24,6 +25,13 @@ pub use playlist::{
 pub use transition::{
     DEFAULT_TRANSITION_DURATION_MS, MAX_TRANSITION_DURATION_MS, MIN_TRANSITION_DURATION_MS,
     TransitionConfig, TransitionEasing, TransitionKind, TransitionOriginMode, TransitionOverride,
+};
+pub use wallpaper_prefs::{
+    PatchField, SetOutputPrefsOptions, WALLPAPER_PREFS_SCHEMA_VERSION, WallpaperPrefs,
+    WallpaperPrefsPatch, WallpaperPrefsResetScope, WallpaperPrefsStore,
+    canonical_wallpaper_key_from_path, canonical_wallpaper_key_from_spec,
+    default_wallpaper_prefs_path, normalize_wallpaper_key_input, scene_property_values_equal,
+    wallpaper_prefs_path_for_config,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

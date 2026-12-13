@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_catalog::CatalogEntry;
 use vitrail_format::properties::{ProjectPropertyDef, evaluate_property_condition};
-use vitrail_proto::{OutputTarget, VideoFitMode};
+use vitrail_proto::{OutputTarget, QualityPreset, VideoFitMode};
 use vitrail_steam::WorkshopWallpaperType;
 
 fn extract_resolution_tag(entry: &CatalogEntry) -> Option<&'static str> {
@@ -40,11 +40,91 @@ fn extract_resolution_tag(entry: &CatalogEntry) -> Option<&'static str> {
     None
 }
 
-/// Collapses multi-line Steam Workshop descriptions (and strips Braille/divider ASCII art)
-/// into a single bounded summary string so it never expands a flex header off-screen.
+/// Strips common Steam Workshop BBCode tags (`[url=...]`, `[b]`, `[i]`, `[h1]`, `[img]...[/img]`,
+/// `[list]`, `[*]`, `[quote]`, etc.) while preserving readable inner text.
+fn strip_bbcode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut inside_img = false;
+
+    while let Some(open_idx) = rest.find('[') {
+        if !inside_img {
+            out.push_str(&rest[..open_idx]);
+        }
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_rel) = after_open.find(']') else {
+            if !inside_img {
+                out.push_str(&rest[open_idx..]);
+            }
+            return out;
+        };
+        let tag_body = &after_open[..close_rel];
+        let lower = tag_body.trim().to_ascii_lowercase();
+        let tag_name = lower
+            .strip_prefix('/')
+            .unwrap_or(&lower)
+            .split(['=', ' '])
+            .next()
+            .unwrap_or("");
+        let is_closing = lower.starts_with('/');
+
+        let is_known_bbcode = matches!(
+            tag_name,
+            "b" | "i"
+                | "u"
+                | "s"
+                | "strike"
+                | "url"
+                | "img"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "list"
+                | "olist"
+                | "*"
+                | "code"
+                | "quote"
+                | "spoiler"
+                | "noparse"
+                | "hr"
+                | "table"
+                | "tr"
+                | "th"
+                | "td"
+                | "color"
+                | "size"
+                | "center"
+        );
+
+        if is_known_bbcode {
+            if tag_name == "img" {
+                inside_img = !is_closing;
+            } else if matches!(tag_name, "h1" | "h2" | "h3" | "*" | "hr" | "br")
+                && !out.is_empty()
+                && !out.ends_with(' ')
+            {
+                out.push(' ');
+            }
+        } else if !inside_img {
+            out.push('[');
+            out.push_str(tag_body);
+            out.push(']');
+        }
+        rest = &after_open[close_rel + 1..];
+    }
+
+    if !inside_img {
+        out.push_str(rest);
+    }
+    out
+}
+
+/// Collapses multi-line Steam Workshop descriptions (stripping BBCode and Braille/divider ASCII
+/// art) into a single bounded summary string so it never expands a flex header off-screen.
 fn compact_description(raw: &str, max_chars: usize) -> String {
+    let cleaned = strip_bbcode(raw);
     let mut out = String::new();
-    for tok in raw.split_whitespace() {
+    for tok in cleaned.split_whitespace() {
         let is_art = tok.chars().all(|c| {
             ('\u{2800}'..='\u{28FF}').contains(&c)
                 || matches!(c, '-' | '_' | '=' | '*' | '~' | '─' | '━' | '═')
@@ -266,11 +346,7 @@ pub fn render_inspector(
                         })
                         .collect()
                 };
-                let presets = app
-                    .property_presets
-                    .get(&entry.id)
-                    .cloned()
-                    .unwrap_or_default();
+                let presets = app.entry_presets(&entry);
                 let preset_bar = div()
                     .w_full()
                     .flex()
@@ -359,6 +435,45 @@ pub fn render_inspector(
                 .child("Windows Application (.exe) wallpapers are not natively supported on Linux.")
                 .into_any_element(),
         ),
+    };
+
+    let quality_override = app.inspected_quality_override(&entry);
+    let inherited_quality = app.inherited_quality_label();
+    let has_live_overrides = app
+        .entry_prefs(&entry)
+        .is_some_and(|p| p.has_live_overrides());
+    let app_for_wp_quality = cx.entity().clone();
+    let wp_quality_items = [
+        (None, "Auto"),
+        (Some(QualityPreset::Eco), "Eco"),
+        (Some(QualityPreset::Balanced), "Bal"),
+        (Some(QualityPreset::High), "High"),
+        (Some(QualityPreset::Ultra), "Ultra"),
+    ]
+    .into_iter()
+    .map(|(val, label)| SegmentedItem {
+        id: SharedString::from(match val {
+            None => "insp-quality-auto".to_string(),
+            Some(p) => format!("insp-quality-{p}"),
+        }),
+        value: val,
+        label: SharedString::from(label),
+        icon: None,
+    })
+    .collect();
+    let wp_quality_control = primitives::segmented_control(
+        wp_quality_items,
+        &quality_override,
+        26.0,
+        move |val, _, cx| {
+            app_for_wp_quality.update(cx, |this, cx| {
+                this.set_inspected_quality(val, cx);
+            });
+        },
+    );
+    let quality_status_hint = match quality_override {
+        Some(q) => format!("Override: {}", q.display_name()),
+        None => format!("Auto ({inherited_quality})"),
     };
 
     let description_summary = compact_description(&entry.description, 150);
@@ -858,7 +973,78 @@ pub fn render_inspector(
                                         ),
                                 )
                                             },
-                                        ),
+                                        )
+                                        // Per-wallpaper Quality override selector + optional Reset All
+                                        .when(is_playable, |d| {
+                                            d.child(
+                                                div()
+                                                    .v_flex()
+                                                    .gap_1p5()
+                                                    .pt_1()
+                                                    .child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                theme::text_secondary(
+                                                                                ),
+                                                                            )
+                                                                            .child("Quality"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(
+                                                                                theme::FONT_CAPTION,
+                                                                            ))
+                                                                            .text_color(
+                                                                                if quality_override
+                                                                                    .is_some()
+                                                                                {
+                                                                                    theme::accent_cobalt()
+                                                                                } else {
+                                                                                    theme::text_muted()
+                                                                                },
+                                                                            )
+                                                                            .child(
+                                                                                quality_status_hint,
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .when(has_live_overrides, |row| {
+                                                                row.child(
+                                                                    VitrailButton::new(
+                                                                        "insp-reset-all-prefs",
+                                                                        "Reset All",
+                                                                    )
+                                                                    .variant(ButtonVariant::Ghost)
+                                                                    .size(ButtonSize::Sm)
+                                                                    .icon(LucideIcon::RotateCcw)
+                                                                    .tooltip(
+                                                                        "Reset fit, audio, quality, and properties (keeps saved presets)",
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, window, cx| {
+                                                                            this.reset_inspected_all_prefs(
+                                                                                window, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(wp_quality_control),
+                                            )
+                                        }),
                                 )
                                 // Properties section inside the full inspector scroll container
                                 .child(
@@ -878,6 +1064,9 @@ pub fn render_inspector(
                                                         .variant(ButtonVariant::Ghost)
                                                         .size(ButtonSize::Sm)
                                                         .icon(LucideIcon::RotateCcw)
+                                                        .tooltip(
+                                                            "Reset properties to defaults (keeps fit, audio, quality, and presets)",
+                                                        )
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.reset_inspected_properties(
@@ -1262,4 +1451,23 @@ pub fn render_workshop_inspector(
                 .vertical_scrollbar(&app.inspector_scroll),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn strip_bbcode_cleans_steam_markup_and_img_blocks() {
+        let raw = "[h1]Cyber City[/h1]\n[b]4K[/b] scene by [url=https://example.com/art]Artist[/url] [img]https://cdn.example.com/banner.png[/img] [i]with audio[/i] [1080p]";
+        let cleaned = compact_description(raw, 200);
+        assert_eq!(cleaned, "Cyber City 4K scene by Artist with audio [1080p]");
+    }
+
+    #[::core::prelude::v1::test]
+    fn strip_bbcode_handles_nested_lists_and_braille_dividers() {
+        let raw = "⣿⣿⣿ [list][*]Parallax[*]Clock[/list] =====";
+        let cleaned = compact_description(raw, 200);
+        assert_eq!(cleaned, "Parallax Clock");
+    }
 }

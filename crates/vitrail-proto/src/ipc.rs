@@ -1,8 +1,10 @@
 use crate::{
     DaemonStatus, MatugenConfig, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig,
-    QualityConfig, TransitionConfig, TransitionOverride,
+    PropertyPreset, QualityConfig, SetOutputPrefsOptions, TransitionConfig, TransitionOverride,
+    WallpaperPrefs, WallpaperPrefsPatch, WallpaperPrefsResetScope,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,29 @@ pub enum Request {
         assignment: OutputAssignment,
         #[serde(default)]
         transition: Option<TransitionOverride>,
+        #[serde(default)]
+        prefs: SetOutputPrefsOptions,
+    },
+    GetWallpaperPrefs {
+        key: String,
+    },
+    GetAllWallpaperPrefs,
+    SetWallpaperPrefs {
+        key: String,
+        patch: WallpaperPrefsPatch,
+    },
+    ResetWallpaperPrefs {
+        key: String,
+        #[serde(default)]
+        scope: WallpaperPrefsResetScope,
+    },
+    SavePropertyPreset {
+        key: String,
+        preset: PropertyPreset,
+    },
+    DeletePropertyPreset {
+        key: String,
+        name: String,
     },
     ClearOutput {
         target: OutputTarget,
@@ -80,20 +105,33 @@ pub enum Request {
     Shutdown,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum DaemonEvent {
     StatusUpdated(DaemonStatus),
+    WallpaperPrefsUpdated {
+        key: String,
+        prefs: Option<WallpaperPrefs>,
+    },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "resp", rename_all = "kebab-case")]
 pub enum Response {
     Pong,
     Status(DaemonStatus),
     TransitionConfig(TransitionConfig),
+    WallpaperPrefs {
+        key: String,
+        prefs: Option<WallpaperPrefs>,
+    },
+    AllWallpaperPrefs(BTreeMap<String, WallpaperPrefs>),
     Ack,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     Event(DaemonEvent),
 }
 

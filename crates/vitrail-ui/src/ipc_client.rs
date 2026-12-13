@@ -1,15 +1,21 @@
+use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use vitrail_proto::{
-    DaemonEvent, DaemonStatus, Request, Response, default_socket_path, read_frame, send_request,
-    write_frame,
+    DaemonEvent, DaemonStatus, Request, Response, WallpaperPrefs, default_socket_path, read_frame,
+    send_request, write_frame,
 };
 
 #[derive(Debug, Clone)]
 pub enum DaemonFeedMessage {
     Connected(Box<DaemonStatus>),
+    WallpaperPrefsSnapshot(BTreeMap<String, WallpaperPrefs>),
+    WallpaperPrefsUpdated {
+        key: String,
+        prefs: Option<WallpaperPrefs>,
+    },
     Disconnected(String),
 }
 
@@ -50,6 +56,17 @@ pub fn start_event_stream(
         .name("vitrail-ui-ipc".to_string())
         .spawn(move || {
             loop {
+                // Fetch initial wallpaper preferences snapshot BEFORE opening the streaming
+                // SubscribeEvents socket so we never hold an idle accepted UnixStream while
+                // vitraild synchronously waits in `read_frame`.
+                if let Ok(Response::AllWallpaperPrefs(map)) =
+                    send_request(&socket, &Request::GetAllWallpaperPrefs)
+                    && tx
+                        .send_blocking(DaemonFeedMessage::WallpaperPrefsSnapshot(map))
+                        .is_err()
+                {
+                    return;
+                }
                 match UnixStream::connect(&socket) {
                     Ok(mut stream) => {
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -69,6 +86,20 @@ pub fn start_event_stream(
                                         .send_blocking(DaemonFeedMessage::Connected(Box::new(
                                             status,
                                         )))
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Ok(Response::Event(DaemonEvent::WallpaperPrefsUpdated {
+                                    key,
+                                    prefs,
+                                })) => {
+                                    if tx
+                                        .send_blocking(DaemonFeedMessage::WallpaperPrefsUpdated {
+                                            key,
+                                            prefs,
+                                        })
                                         .is_err()
                                     {
                                         return;
