@@ -24,6 +24,9 @@ jobs:
     name: RustSec Advisory Audit
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       # Reads temporary documented waivers from .cargo/audit.toml
