@@ -43,3 +43,16 @@ unknown-registry = "warn"
 unknown-git = "warn"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "Transitive via steamroom 0.3.0 (rsa crate); used only for client-side public-key encryption during Steam login, never private-key decryption (Marvin Attack does not apply). Remove once steamroom migrates off rsa 0.9." },
+    { id = "RUSTSEC-2026-0367", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). Vitrail uses zip 9 with manual confined extraction and never calls ZipArchive::extract() or runs privileged. Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0368", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). Vitrail uses zip 9 and rejects all symlinks in extract_zip_confined without calling ZipArchive::extract(). Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0369", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). Neither Vitrail nor steamroom calls ZipStreamReader::extract() or ZipArchive::extract(). Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0429", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). Vitrail rejects symlinks before reading and never calls ZipArchive::extract(). Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0545", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). AES ZIP decryption is not used; Vitrail uses zip 9 with deflate only. Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0546", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). Vitrail uses zip 9 with confined manual extraction and rejects symlinks. Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0547", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). legacy-zip feature (Shrink/Reduce/Implode) is not enabled. Remove once steamroom upgrades to zip >= 9." },
+    { id = "RUSTSEC-2026-0548", reason = "Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (zip ^8). Vitrail uses zip 9 with ZipArchive::validate_header_consistency() and never calls ZipStreamReader. Remove once steamroom upgrades to zip >= 9." },
+]

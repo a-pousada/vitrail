@@ -2,6 +2,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const MAX_TEX_MIP_BYTES: usize = 384 * 1024 * 1024;
+pub const MAX_TEX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_TEX_IMAGES: usize = 64;
 pub const MAX_TEX_MIPMAPS: usize = 32;
 
@@ -15,6 +16,8 @@ pub enum TexError {
     UnsupportedFormat(u32),
     #[error("LZ4 decompressed size {0} exceeds safety cap {MAX_TEX_MIP_BYTES}")]
     DecompressedTooLarge(usize),
+    #[error("cumulative TEX payload size {0} exceeds safety cap {MAX_TEX_TOTAL_BYTES}")]
+    TotalPayloadTooLarge(usize),
     #[error("LZ4 decompression failed: {0}")]
     Lz4(String),
     #[error("TEX contained no usable image payload")]
@@ -235,11 +238,27 @@ struct RawMipEntry<'a> {
     raw: &'a [u8],
 }
 
-fn decode_raw_mip(entry: &RawMipEntry<'_>) -> Result<TexMipmap, TexError> {
+fn decode_raw_mip(
+    entry: &RawMipEntry<'_>,
+    total_payload_bytes: &mut usize,
+) -> Result<TexMipmap, TexError> {
+    let declared_bytes = if entry.is_lz4 {
+        entry.decompressed_size
+    } else {
+        entry.raw.len()
+    };
+    if entry.is_lz4 && entry.decompressed_size > MAX_TEX_MIP_BYTES {
+        return Err(TexError::DecompressedTooLarge(entry.decompressed_size));
+    }
+    let next_total = total_payload_bytes
+        .checked_add(declared_bytes)
+        .ok_or(TexError::TotalPayloadTooLarge(usize::MAX))?;
+    if next_total > MAX_TEX_TOTAL_BYTES {
+        return Err(TexError::TotalPayloadTooLarge(next_total));
+    }
+    *total_payload_bytes = next_total;
+
     let data = if entry.is_lz4 {
-        if entry.decompressed_size > MAX_TEX_MIP_BYTES {
-            return Err(TexError::DecompressedTooLarge(entry.decompressed_size));
-        }
         lz4_flex::block::decompress(entry.raw, entry.decompressed_size)
             .map_err(|e| TexError::Lz4(e.to_string()))?
     } else {
@@ -252,6 +271,7 @@ fn decode_raw_mip(entry: &RawMipEntry<'_>) -> Result<TexMipmap, TexError> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_image_payload_with_limits(
     entries: &[RawMipEntry<'_>],
     format: TexFormat,
@@ -260,6 +280,7 @@ fn decode_image_payload_with_limits(
     is_video_mp4: bool,
     max_dim: u32,
     load_mip_chain: bool,
+    total_payload_bytes: &mut usize,
 ) -> Result<TexPayload, TexError> {
     let Some(first_entry) = entries.first() else {
         return Err(TexError::EmptyPayload);
@@ -270,11 +291,11 @@ fn decode_image_payload_with_limits(
         || (!first_entry.is_lz4 && looks_like_mp4(first_entry.raw));
 
     if is_embedded_mp4_hint {
-        let top_mip = decode_raw_mip(first_entry)?;
+        let top_mip = decode_raw_mip(first_entry, total_payload_bytes)?;
         return Ok(TexPayload::EmbeddedMp4(top_mip.data));
     }
     if free_image_format >= 0 {
-        let top_mip = decode_raw_mip(first_entry)?;
+        let top_mip = decode_raw_mip(first_entry, total_payload_bytes)?;
         return if looks_like_mp4(&top_mip.data) {
             Ok(TexPayload::EmbeddedMp4(top_mip.data))
         } else {
@@ -317,7 +338,7 @@ fn decode_image_payload_with_limits(
     };
     let mut mips = Vec::with_capacity(end_lvl - start_lvl);
     for entry in &entries[start_lvl..end_lvl] {
-        mips.push(decode_raw_mip(entry)?);
+        mips.push(decode_raw_mip(entry, total_payload_bytes)?);
     }
     if start_lvl == 0 && mips.first().is_some_and(|m| looks_like_mp4(&m.data)) {
         Ok(TexPayload::EmbeddedMp4(mips.swap_remove(0).data))
@@ -487,10 +508,11 @@ impl TexImage {
             false
         };
 
-        let mut all_image_entries: Vec<Vec<RawMipEntry<'_>>> = Vec::with_capacity(image_count);
+        let mut all_image_entries: Vec<Vec<RawMipEntry<'_>>> =
+            Vec::with_capacity(image_count.min(r.remaining() / 4));
         for _ in 0..image_count {
             let mip_count = (r.read_u32()? as usize).min(MAX_TEX_MIPMAPS);
-            let mut entries = Vec::with_capacity(mip_count);
+            let mut entries = Vec::with_capacity(mip_count.min(r.remaining() / 12));
             for _ in 0..mip_count {
                 let width = r.read_u32()?.max(1);
                 let height = r.read_u32()?.max(1);
@@ -526,6 +548,7 @@ impl TexImage {
         let mip0_width = first_entry.width.max(1);
         let mip0_height = first_entry.height.max(1);
 
+        let mut total_payload_bytes: usize = 0;
         let payload = decode_image_payload_with_limits(
             &first_image_entries,
             format,
@@ -534,10 +557,11 @@ impl TexImage {
             is_video_mp4,
             max_dim,
             load_mip_chain,
+            &mut total_payload_bytes,
         )?;
         let mut extra_images = Vec::new();
         for entries in img_iter {
-            if let Ok(extra) = decode_image_payload_with_limits(
+            match decode_image_payload_with_limits(
                 &entries,
                 format,
                 flags,
@@ -545,8 +569,15 @@ impl TexImage {
                 is_video_mp4,
                 max_dim,
                 load_mip_chain,
+                &mut total_payload_bytes,
             ) {
-                extra_images.push(extra);
+                Ok(extra) => extra_images.push(extra),
+                Err(
+                    err @ (TexError::TotalPayloadTooLarge(_) | TexError::DecompressedTooLarge(_)),
+                ) => {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
 
@@ -939,5 +970,40 @@ mod tests {
             }
             other => panic!("expected GpuMipmaps, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_cumulative_lz4_bomb_across_mipmaps() {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"TEXV0005\0");
+        out.extend_from_slice(b"TEXI0001\0");
+        out.extend_from_slice(&0u32.to_le_bytes()); // Rgba8888
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"TEXB0002\0");
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 image
+        out.extend_from_slice(&2u32.to_le_bytes()); // 2 mips
+
+        let valid_payload = [0u8; 64];
+        let comp = lz4_flex::block::compress(&valid_payload);
+        // Each mip claims 300 MiB (below MAX_TEX_MIP_BYTES = 384 MiB), sum = 600 MiB (> 512 MiB).
+        let per_mip_claimed = 300u32 * 1024 * 1024;
+        for _ in 0..2 {
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // is_lz4
+            out.extend_from_slice(&per_mip_claimed.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp);
+        }
+
+        assert!(matches!(
+            TexImage::from_bytes(&out),
+            Err(TexError::TotalPayloadTooLarge(_))
+        ));
     }
 }

@@ -121,6 +121,11 @@ impl PkgArchive {
         if entry_count > MAX_PKG_ENTRIES {
             return Err(PkgError::TooManyEntries(entry_count));
         }
+        // Each PKGV entry occupies at least 13 bytes (4B path_len + 1B path + 4B offset + 4B length).
+        let remaining = data.len().saturating_sub(cursor.pos);
+        if entry_count > remaining / 13 {
+            return Err(PkgError::UnexpectedEof);
+        }
 
         let mut entries = Vec::with_capacity(entry_count);
         let mut index_lower = HashMap::with_capacity(entry_count);
@@ -252,6 +257,18 @@ mod tests {
         assert!(matches!(
             PkgArchive::from_bytes(evil),
             Err(PkgError::UnsafePath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_inflated_entry_count_without_large_allocation() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(b"PKGV0001");
+        buf.extend_from_slice(&(MAX_PKG_ENTRIES as u32).to_le_bytes());
+        assert!(matches!(
+            PkgArchive::from_bytes(buf),
+            Err(PkgError::UnexpectedEof)
         ));
     }
 }

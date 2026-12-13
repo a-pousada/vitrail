@@ -1,0 +1,18 @@
+# Temporary advisory waivers for cargo-audit / rustsec/audit-check.
+[advisories]
+ignore = [
+    # Transitive via steamroom 0.3.0 (rsa crate); used only for client-side Steam public-key encryption.
+    "RUSTSEC-2023-0071",
+    # Transitive via steamroom 0.3.0 / steamroom-client 0.3.0 (which pin zip ^8).
+    # Vitrail itself uses zip 9 with manual confined extraction (rejecting symlinks and validating headers)
+    # and never calls ZipArchive::extract(), ZipStreamReader, AES, or legacy-zip decoders.
+    # Remove these waivers once steamroom upgrades to zip >= 9.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
+]
