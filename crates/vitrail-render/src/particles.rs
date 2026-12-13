@@ -41,7 +41,8 @@ pub struct ParticleUniforms {
     /// 0 = RGBA, 1 = RG88 (Luminance+Alpha -> rrra), 2 = R8 (Alpha -> 1,1,1,r)
     pub tex_format: u32,
     pub refract_amount: f32,
-    pub _pad: [u32; 2],
+    pub overbright: f32,
+    pub _pad: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,25 +70,37 @@ impl Default for ParticleRuntimeOverrides {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_particle_with(
     doc: &ParticleDocument,
     rng: &mut Xorshift64,
     pointer_scene: [f32; 2],
     emitter: &ParticleEmitter,
     system_origin: [f32; 3],
+    system_scale: [f32; 3],
     overrides: ParticleRuntimeOverrides,
     is_trail_renderer: bool,
 ) -> LiveParticle {
+    let cp_locked_to_pointer = doc
+        .controlpoints
+        .iter()
+        .find(|c| c.id == emitter.controlpoint)
+        .is_some_and(|cp| cp.lock_to_pointer || (cp.flags & 0x1) != 0);
     let cp_pos = resolve_control_point(
         emitter.controlpoint,
         &doc.controlpoints,
         system_origin,
         pointer_scene,
     );
+    let eff_scale = if cp_locked_to_pointer {
+        [1.0, 1.0, 1.0]
+    } else {
+        system_scale
+    };
     let base_origin = [
-        cp_pos[0] + emitter.origin[0],
-        cp_pos[1] + emitter.origin[1],
-        cp_pos[2] + emitter.origin[2],
+        cp_pos[0] + emitter.origin[0] * eff_scale[0],
+        cp_pos[1] + emitter.origin[1] * eff_scale[1],
+        cp_pos[2] + emitter.origin[2] * eff_scale[2],
     ];
 
     let offset = if emitter.kind == "boxrandom" {
@@ -95,9 +108,9 @@ fn spawn_particle_with(
         let ry = rng.range_sym() * emitter.distance_max[1];
         let rz = rng.range_sym() * emitter.distance_max[2];
         [
-            rx * emitter.directions[0],
-            ry * emitter.directions[1],
-            rz * emitter.directions[2],
+            rx * emitter.directions[0] * eff_scale[0],
+            ry * emitter.directions[1] * eff_scale[1],
+            rz * emitter.directions[2] * eff_scale[2],
         ]
     } else {
         // sphererandom
@@ -107,10 +120,17 @@ fn spawn_particle_with(
             emitter.distance_min[0] + (emitter.distance_max[0] - emitter.distance_min[0]) * r_t;
         let rad_y =
             emitter.distance_min[1] + (emitter.distance_max[1] - emitter.distance_min[1]) * r_t;
+        let rad_z =
+            emitter.distance_min[2] + (emitter.distance_max[2] - emitter.distance_min[2]) * r_t;
+        let z_off = if emitter.directions[2].abs() > 1e-4 {
+            rng.range_sym() * rad_z * emitter.directions[2] * eff_scale[2]
+        } else {
+            0.0
+        };
         [
-            angle.cos() * rad_x * emitter.directions[0],
-            angle.sin() * rad_y * emitter.directions[1],
-            0.0,
+            angle.cos() * rad_x * emitter.directions[0] * eff_scale[0],
+            angle.sin() * rad_y * emitter.directions[1] * eff_scale[1],
+            z_off,
         ]
     };
 
@@ -278,6 +298,16 @@ pub struct ParticleSystemInstance {
 
 impl ParticleSystemInstance {
     pub fn new(doc: ParticleDocument, seed: u64, overrides: ParticleRuntimeOverrides) -> Self {
+        Self::new_at(doc, seed, overrides, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    }
+
+    pub fn new_at(
+        doc: ParticleDocument,
+        seed: u64,
+        overrides: ParticleRuntimeOverrides,
+        init_origin: [f32; 3],
+        init_scale: [f32; 3],
+    ) -> Self {
         let emitter_count = doc.emitters.len();
         let cap = ((doc.maxcount as f32) * overrides.count.max(0.1))
             .round()
@@ -301,7 +331,14 @@ impl ParticleSystemInstance {
             let step = 1.0 / 30.0;
             let steps = (prewarm / step).ceil() as usize;
             for _ in 0..steps.min(300) {
-                inst.step(step, [0.0, 0.0, 0.0], [0.0, 0.0], &silent, overrides);
+                inst.step_scaled(
+                    step,
+                    init_origin,
+                    init_scale,
+                    [0.0, 0.0],
+                    &silent,
+                    overrides,
+                );
             }
         }
         inst
@@ -327,6 +364,25 @@ impl ParticleSystemInstance {
         &mut self,
         raw_dt: f32,
         system_origin: [f32; 3],
+        pointer_scene: [f32; 2],
+        audio: &AudioSpectrumFrame,
+        overrides: ParticleRuntimeOverrides,
+    ) {
+        self.step_scaled(
+            raw_dt,
+            system_origin,
+            [1.0, 1.0, 1.0],
+            pointer_scene,
+            audio,
+            overrides,
+        );
+    }
+
+    pub fn step_scaled(
+        &mut self,
+        raw_dt: f32,
+        system_origin: [f32; 3],
+        system_scale: [f32; 3],
         pointer_scene: [f32; 2],
         audio: &AudioSpectrumFrame,
         overrides: ParticleRuntimeOverrides,
@@ -392,8 +448,10 @@ impl ParticleSystemInstance {
             };
 
             let mut to_spawn = 0usize;
+            let mut is_instant_burst = false;
             if emitter.instantaneous > 0 && !instantaneous_done[idx] {
                 instantaneous_done[idx] = true;
+                is_instant_burst = true;
                 to_spawn += emitter.instantaneous as usize;
             }
             let rate = emitter.rate * overrides.rate.max(0.0) * audio_scale;
@@ -404,9 +462,10 @@ impl ParticleSystemInstance {
                 to_spawn += whole;
             }
 
-            // Cap spawns per frame to avoid spikes
+            // Cap spawns per frame to avoid spikes while allowing initial bursts to populate promptly.
+            let per_frame_cap = if is_instant_burst { 512 } else { 128 };
             let room = max_particles.saturating_sub(particles.len());
-            let count = to_spawn.min(room).min(64);
+            let count = to_spawn.min(room).min(per_frame_cap);
             for _ in 0..count {
                 let p = spawn_particle_with(
                     doc,
@@ -414,6 +473,7 @@ impl ParticleSystemInstance {
                     *pointer_scene,
                     emitter,
                     system_origin,
+                    system_scale,
                     overrides,
                     is_trail_renderer,
                 );
@@ -853,10 +913,42 @@ impl ParticleSystemInstance {
         atlas_size: [u32; 2],
         out: &mut Vec<ParticleVertex>,
     ) {
+        self.build_vertices_scaled(sprite_frames, atlas_size, [1.0, 1.0, 1.0], [0.0, 0.0], out);
+    }
+
+    /// Appends batched triangle vertices in scene coordinates with layer scale and optional
+    /// 3D perspective depth scaling (`doc.flags & 0x4`).
+    pub fn build_vertices_scaled(
+        &self,
+        sprite_frames: &[TexSpriteFrame],
+        atlas_size: [u32; 2],
+        system_scale: [f32; 3],
+        ortho_size: [f32; 2],
+        out: &mut Vec<ParticleVertex>,
+    ) {
         out.clear();
         if self.particles.is_empty() {
             return;
         }
+        let sx = system_scale[0].abs();
+        let sy = system_scale[1].abs();
+        if sx < 1e-4 || sy < 1e-4 {
+            return;
+        }
+        let avg_scale = 0.5 * (sx + sy);
+        let perspective = (self.doc.flags & 0x4) != 0 && ortho_size[0] > 1.0 && ortho_size[1] > 1.0;
+        let cam_z = ortho_size[1] * 1.072; // ~50 deg vertical FOV
+        let center_x = ortho_size[0] * 0.5;
+        let center_y = ortho_size[1] * 0.5;
+        let project_point = |pos: [f32; 3]| -> ([f32; 3], f32) {
+            if !perspective || pos[2].abs() < 1e-3 {
+                return (pos, 1.0);
+            }
+            let depth_scale = (cam_z / (cam_z - pos[2]).max(cam_z * 0.45)).clamp(0.45, 2.2);
+            let px = center_x + (pos[0] - center_x) * depth_scale;
+            let py = center_y + (pos[1] - center_y) * depth_scale;
+            ([px, py, pos[2]], depth_scale)
+        };
         let renderer = self.doc.renderers.first();
         let kind = renderer.map(|r| r.kind.as_str()).unwrap_or("sprite");
 
@@ -868,11 +960,12 @@ impl ParticleSystemInstance {
                 for p in &self.particles {
                     let uv = particle_uv(p, sprite_frames, atlas_size, self.doc.sequencemultiplier);
                     let col = [p.color[0], p.color[1], p.color[2], p.alpha];
+                    let (head, dscale) = project_point(p.pos);
                     let speed = p.vel[0].hypot(p.vel[1]);
-                    let half_w = p.size * 0.5;
-                    let lo_len = min_len.max(half_w * 2.0);
-                    let hi_len = max_len.max(lo_len);
-                    let trail_len = (speed * len_scale).clamp(lo_len, hi_len);
+                    let half_w = p.size * 0.5 * avg_scale * dscale;
+                    let lo_len = (min_len * avg_scale * dscale).max(half_w * 2.0);
+                    let hi_len = (max_len * avg_scale * dscale).max(lo_len);
+                    let trail_len = (speed * len_scale * avg_scale * dscale).clamp(lo_len, hi_len);
                     let (dx, dy) = if speed > 1e-3 {
                         (p.vel[0] / speed, p.vel[1] / speed)
                     } else {
@@ -880,12 +973,7 @@ impl ParticleSystemInstance {
                     };
                     let px = -dy * half_w;
                     let py = dx * half_w;
-                    let head = [p.pos[0], p.pos[1], p.pos[2]];
-                    let tail = [
-                        p.pos[0] - dx * trail_len,
-                        p.pos[1] - dy * trail_len,
-                        p.pos[2],
-                    ];
+                    let tail = [head[0] - dx * trail_len, head[1] - dy * trail_len, head[2]];
                     push_quad_corners(
                         out,
                         [head[0] - px, head[1] - py, head[2]],
@@ -957,9 +1045,12 @@ impl ParticleSystemInstance {
                 let subdiv = renderer.map(|r| r.subdivision).unwrap_or(1).clamp(1, 8) as usize;
                 for p in &self.particles {
                     if p.trail.len() < 2 {
+                        let (proj_pos, dscale) = project_point(p.pos);
                         emit_sprite_quad(
                             out,
                             p,
+                            proj_pos,
+                            [sx * dscale, sy * dscale],
                             sprite_frames,
                             atlas_size,
                             self.doc.sequencemultiplier,
@@ -1014,9 +1105,12 @@ impl ParticleSystemInstance {
             _ => {
                 // Default `sprite` quad renderer
                 for p in &self.particles {
+                    let (proj_pos, dscale) = project_point(p.pos);
                     emit_sprite_quad(
                         out,
                         p,
+                        proj_pos,
+                        [sx * dscale, sy * dscale],
                         sprite_frames,
                         atlas_size,
                         self.doc.sequencemultiplier,
@@ -1030,25 +1124,28 @@ impl ParticleSystemInstance {
 fn emit_sprite_quad(
     out: &mut Vec<ParticleVertex>,
     p: &LiveParticle,
+    pos: [f32; 3],
+    quad_scale: [f32; 2],
     sprite_frames: &[TexSpriteFrame],
     atlas_size: [u32; 2],
     seq_mul: f32,
 ) {
-    let half = p.size * 0.5;
+    let half_x = p.size * 0.5 * quad_scale[0];
+    let half_y = p.size * 0.5 * quad_scale[1];
     let (s, c) = p.rot[2].sin_cos();
-    let rx = c * half;
-    let ry = s * half;
-    let ux = -s * half;
-    let uy = c * half;
+    let rx = c * half_x;
+    let ry = s * half_x;
+    let ux = -s * half_y;
+    let uy = c * half_y;
     let uv = particle_uv(p, sprite_frames, atlas_size, seq_mul);
     let col = [p.color[0], p.color[1], p.color[2], p.alpha];
-    let z = p.pos[2];
+    let z = pos[2];
     push_quad_corners(
         out,
-        [p.pos[0] - rx - ux, p.pos[1] - ry - uy, z],
-        [p.pos[0] + rx - ux, p.pos[1] + ry - uy, z],
-        [p.pos[0] + rx + ux, p.pos[1] + ry + uy, z],
-        [p.pos[0] - rx + ux, p.pos[1] - ry + uy, z],
+        [pos[0] - rx - ux, pos[1] - ry - uy, z],
+        [pos[0] + rx - ux, pos[1] + ry - uy, z],
+        [pos[0] + rx + ux, pos[1] + ry + uy, z],
+        [pos[0] - rx + ux, pos[1] - ry + uy, z],
         uv,
         col,
     );
@@ -1447,5 +1544,75 @@ mod tests {
         // 2 particles => 1 rope segment * 4 Catmull-Rom subdivisions * 6 vertices = 24
         assert_eq!(verts.len(), 24);
         assert_eq!(std::mem::size_of::<ParticleUniforms>(), 112);
+    }
+
+    #[test]
+    fn prewarm_and_sprite_quads_respect_origin_scale_and_perspective() {
+        let doc = ParticleDocument::from_json_str(
+            r#"{
+                "maxcount": 16,
+                "starttime": 0.5,
+                "flags": 7,
+                "emitter": [{
+                    "name": "boxrandom",
+                    "rate": 40,
+                    "distancemax": "100 100 0"
+                }],
+                "initializer": [
+                    { "name": "lifetimerandom", "min": 2.0, "max": 2.0 },
+                    { "name": "sizerandom", "min": 40.0, "max": 40.0 }
+                ],
+                "renderer": [{ "name": "sprite" }]
+            }"#,
+        )
+        .unwrap();
+
+        let origin = [1800.0, 1400.0, 0.0];
+        let scale = [0.5, 0.25, 1.0];
+        let inst = ParticleSystemInstance::new_at(
+            doc,
+            99,
+            ParticleRuntimeOverrides::default(),
+            origin,
+            scale,
+        );
+        assert!(inst.alive_count() > 0);
+        for p in &inst.particles {
+            assert!(
+                (p.pos[0] - origin[0]).abs() <= 50.1,
+                "x offset should be scaled by 0.5, got {}",
+                p.pos[0]
+            );
+            assert!(
+                (p.pos[1] - origin[1]).abs() <= 25.1,
+                "y offset should be scaled by 0.25, got {}",
+                p.pos[1]
+            );
+        }
+
+        let mut verts = Vec::new();
+        inst.build_vertices_scaled(&[], [0, 0], scale, [3840.0, 2160.0], &mut verts);
+        assert_eq!(verts.len(), inst.alive_count() * 6);
+        let q = &verts[0..6];
+        let w = (q[1].position[0] - q[0].position[0]).abs();
+        let h = (q[2].position[1] - q[1].position[1]).abs();
+        assert!((w - 20.0).abs() < 1e-3, "expected width 40*0.5=20, got {w}");
+        assert!(
+            (h - 10.0).abs() < 1e-3,
+            "expected height 40*0.25=10, got {h}"
+        );
+    }
+
+    #[test]
+    fn particle_wgsl_passes_naga_validation() {
+        let module =
+            naga::front::wgsl::parse_str(PARTICLE_WGSL).expect("PARTICLE_WGSL should parse");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("PARTICLE_WGSL should pass naga validation");
     }
 }

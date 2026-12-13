@@ -297,6 +297,7 @@ struct PreparedParticleTemplate {
     tex_path: String,
     refract_tex_path: Option<String>,
     refract_amount: f32,
+    overbright: f32,
     target_compose_rt: Option<String>,
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
@@ -393,6 +394,7 @@ struct PreparedParticleLayer {
     tex_path: String,
     refract_tex_path: Option<String>,
     refract_amount: f32,
+    overbright: f32,
     target_compose_rt: Option<String>,
     sprite_frames: Vec<vitrail_format::TexSpriteFrame>,
     atlas_size: [u32; 2],
@@ -872,7 +874,7 @@ struct SceneGpuState {
     particle_t_bgl: wgpu::BindGroupLayout,
     particle_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
     refract_particle_bgl: wgpu::BindGroupLayout,
-    refract_particle_pipeline: wgpu::RenderPipeline,
+    refract_particle_pipelines: HashMap<BlendKind, wgpu::RenderPipeline>,
     refract_snapshot_fbo: Option<RenderTargetTex>,
     refract_particle_bgs: HashMap<usize, wgpu::BindGroup>,
     particle_uniform_buf: wgpu::Buffer,
@@ -2500,11 +2502,16 @@ fn create_refract_particle_pipeline(
     gpu: &GpuContext,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
+    blend: BlendKind,
     fbo_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
+    let entry_point = match blend {
+        BlendKind::Additive | BlendKind::Screen | BlendKind::Lighten => "fs_refract_additive",
+        BlendKind::Translucent | BlendKind::Opaque | BlendKind::Multiply => "fs_refract",
+    };
     gpu.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("vitrail-scene-particle-refract"),
+            label: Some(&format!("vitrail-scene-particle-refract-{blend:?}")),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
@@ -2514,10 +2521,10 @@ fn create_refract_particle_pipeline(
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_refract"),
+                entry_point: Some(entry_point),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: fbo_format,
-                    blend: BlendKind::Translucent.to_wgpu(),
+                    blend: blend.to_wgpu(),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -3644,6 +3651,7 @@ fn load_or_build_scene_assets(
                     tex_path,
                     refract_tex_path,
                     refract_amount,
+                    overbright,
                     sprite_frames,
                     atlas_size,
                     blend,
@@ -3661,6 +3669,15 @@ fn load_or_build_scene_assets(
                                 .and_then(|vals| vals.first().copied())
                         })
                         .unwrap_or(0.5);
+                    let overbright = pass
+                        .constantshadervalues
+                        .get("ui_editor_properties_overbright")
+                        .and_then(|v| {
+                            resolve_shader_constant(v, &project_default_properties)
+                                .and_then(|vals| vals.first().copied())
+                        })
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 10.0);
                     let refract_tex_path = if is_refract {
                         pass.textures
                             .get(1)
@@ -3676,7 +3693,7 @@ fn load_or_build_scene_assets(
                     } else {
                         None
                     };
-                    let blend = if is_refract {
+                    let blend = if is_refract && refract_tex_path.is_none() {
                         BlendKind::Screen
                     } else {
                         BlendKind::from_we_str(pass.blending.as_deref())
@@ -3694,6 +3711,7 @@ fn load_or_build_scene_assets(
                             tp,
                             refract_tex_path,
                             refract_amount,
+                            overbright,
                             meta.spritesheet_frames.clone(),
                             [meta.texture_width.max(1), meta.texture_height.max(1)],
                             blend,
@@ -3704,6 +3722,7 @@ fn load_or_build_scene_assets(
                             PARTICLE_GLOW_TEX_KEY.to_string(),
                             refract_tex_path,
                             refract_amount,
+                            overbright,
                             Vec::new(),
                             [64, 64],
                             blend,
@@ -3715,6 +3734,7 @@ fn load_or_build_scene_assets(
                         PARTICLE_GLOW_TEX_KEY.to_string(),
                         None,
                         0.5,
+                        1.0,
                         Vec::new(),
                         [64, 64],
                         BlendKind::Additive,
@@ -3741,6 +3761,7 @@ fn load_or_build_scene_assets(
                     tex_path,
                     refract_tex_path,
                     refract_amount,
+                    overbright,
                     target_compose_rt: find_ancestor_compose_rt(idx, &hierarchy, &compose_obj_rt),
                     sprite_frames,
                     atlas_size,
@@ -3908,7 +3929,18 @@ impl SceneWallpaper {
                 tpl.obj_idx,
             );
             init_ov.count *= quality.particle_density.clamp(0.1, 1.0);
-            let sys = ParticleSystemInstance::new(tpl.doc.clone(), tpl.seed, init_ov);
+            let init_origin = [
+                tpl.origin[0] + tpl.child_offset[0],
+                tpl.origin[1] + tpl.child_offset[1],
+                tpl.origin[2] + tpl.child_offset[2],
+            ];
+            let sys = ParticleSystemInstance::new_at(
+                tpl.doc.clone(),
+                tpl.seed,
+                init_ov,
+                init_origin,
+                tpl.scale,
+            );
             if sys.uses_pointer() {
                 any_particle_uses_pointer = true;
             }
@@ -3929,6 +3961,7 @@ impl SceneWallpaper {
                 tex_path: tpl.tex_path.clone(),
                 refract_tex_path: tpl.refract_tex_path.clone(),
                 refract_amount: tpl.refract_amount,
+                overbright: tpl.overbright,
                 target_compose_rt: tpl.target_compose_rt.clone(),
                 sprite_frames: tpl.sprite_frames.clone(),
                 atlas_size: tpl.atlas_size,
@@ -5100,12 +5133,26 @@ impl SceneWallpaper {
                     ],
                     immediate_size: 0,
                 });
-        let refract_particle_pipeline = create_refract_particle_pipeline(
-            gpu,
-            &particle_shader,
-            &refract_particle_layout,
-            fbo_format,
-        );
+        let mut refract_particle_pipelines = HashMap::new();
+        for blend in [
+            BlendKind::Translucent,
+            BlendKind::Additive,
+            BlendKind::Screen,
+            BlendKind::Lighten,
+            BlendKind::Multiply,
+            BlendKind::Opaque,
+        ] {
+            refract_particle_pipelines.insert(
+                blend,
+                create_refract_particle_pipeline(
+                    gpu,
+                    &particle_shader,
+                    &refract_particle_layout,
+                    blend,
+                    fbo_format,
+                ),
+            );
+        }
         let particle_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vitrail-scene-particle-ubo"),
             size: QUAD_UBO_STRIDE * MAX_PARTICLE_DRAWS as u64,
@@ -5420,7 +5467,7 @@ impl SceneWallpaper {
             particle_t_bgl,
             particle_pipelines,
             refract_particle_bgl,
-            refract_particle_pipeline,
+            refract_particle_pipelines,
             refract_snapshot_fbo: None,
             refract_particle_bgs: HashMap::new(),
             particle_uniform_buf,
@@ -6276,6 +6323,16 @@ impl WallpaperInstance for SceneWallpaper {
                     base_origin[1] + part.child_offset[1],
                     base_origin[2] + part.child_offset[2],
                 ];
+                let eff_scale = script_layers
+                    .and_then(|ls| ls.get(part.obj_idx))
+                    .map(|l| l.scale)
+                    .unwrap_or_else(|| {
+                        self.assets
+                            .hierarchy
+                            .get(part.obj_idx)
+                            .map(|n| n.scale_prop.resolve_vec3(part.scale, &self.properties))
+                            .unwrap_or(part.scale)
+                    });
                 let mut ov = resolve_particle_overrides(
                     part.instance_override.as_ref(),
                     &self.properties,
@@ -6283,8 +6340,14 @@ impl WallpaperInstance for SceneWallpaper {
                     part.obj_idx,
                 );
                 ov.count *= particle_density;
-                part.system
-                    .step(dt_secs, eff_origin, cursor_world, &self.latest_audio, ov);
+                part.system.step_scaled(
+                    dt_secs,
+                    eff_origin,
+                    eff_scale,
+                    cursor_world,
+                    &self.latest_audio,
+                    ov,
+                );
             }
         }
 
@@ -6422,10 +6485,30 @@ impl WallpaperInstance for SceneWallpaper {
             if part.system.alive_count() == 0 {
                 continue;
             }
+            let eff_scale = self
+                .script_engine
+                .as_ref()
+                .and_then(|e| e.last_output().layers.get(part.obj_idx))
+                .map(|l| l.scale)
+                .unwrap_or_else(|| {
+                    self.assets
+                        .hierarchy
+                        .get(part.obj_idx)
+                        .map(|n| n.scale_prop.resolve_vec3(part.scale, &self.properties))
+                        .unwrap_or(part.scale)
+                });
+            let atlas_size = self
+                .gpu
+                .as_ref()
+                .and_then(|s| s.textures.get(&part.tex_path))
+                .map(|e| [e.tex_width.max(1), e.tex_height.max(1)])
+                .unwrap_or(part.atlas_size);
             let start = self.all_particle_verts_scratch.len() as u32;
-            part.system.build_vertices(
+            part.system.build_vertices_scaled(
                 &part.sprite_frames,
-                part.atlas_size,
+                atlas_size,
+                eff_scale,
+                [ortho_w, ortho_h],
                 &mut self.particle_verts_scratch,
             );
             self.all_particle_verts_scratch
@@ -6765,10 +6848,20 @@ impl WallpaperInstance for SceneWallpaper {
                             viewport_size: [fbo_w_f, fbo_h_f],
                             tex_format: tex_entry.tex0_format,
                             refract_amount: part.refract_amount,
-                            _pad: [0; 2],
+                            overbright: part.overbright,
+                            _pad: 0,
                         };
                         let part_offset = push_particle_ubo(particle_ubo_staging, &pu);
 
+                        let refract_pipe = state
+                            .refract_particle_pipelines
+                            .get(&part.blend)
+                            .or_else(|| {
+                                state
+                                    .refract_particle_pipelines
+                                    .get(&BlendKind::Translucent)
+                            })
+                            .expect("refract particle pipeline initialized");
                         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("vitrail-scene-particle-refract-pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6785,7 +6878,7 @@ impl WallpaperInstance for SceneWallpaper {
                             timestamp_writes: None,
                             multiview_mask: None,
                         });
-                        rp.set_pipeline(&state.refract_particle_pipeline);
+                        rp.set_pipeline(refract_pipe);
                         rp.set_bind_group(0, &state.particle_u_bg, &[part_offset]);
                         rp.set_bind_group(1, &tex_entry.particle_t_bg, &[]);
                         rp.set_bind_group(2, refract_bg, &[]);
@@ -6819,7 +6912,8 @@ impl WallpaperInstance for SceneWallpaper {
                         viewport_size: [fbo_w_f, fbo_h_f],
                         tex_format: tex_entry.tex0_format,
                         refract_amount: 0.0,
-                        _pad: [0; 2],
+                        overbright: part.overbright,
+                        _pad: 0,
                     };
                     let part_offset = push_particle_ubo(particle_ubo_staging, &pu);
 

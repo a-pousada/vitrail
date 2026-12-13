@@ -228,7 +228,17 @@ impl ParticleDocument {
             .to_string();
         let maxcount = read_u32(obj.get("maxcount"), 100).clamp(1, 4096);
         let starttime = read_f32(obj.get("starttime"), 0.0).max(0.0);
-        let sequencemultiplier = read_f32(obj.get("sequencemultiplier"), 1.0);
+        let animation_mode = obj
+            .get("animationmode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let sequencemultiplier = if animation_mode == "randomframe" {
+            0.0
+        } else {
+            read_f32(obj.get("sequencemultiplier"), 1.0)
+        };
         let flags = read_u32(obj.get("flags"), 0);
 
         let emitters = obj
@@ -349,8 +359,8 @@ fn parse_initializer(v: &Value) -> Option<ParticleInitializer> {
             max: read_vec3(m.get("max"), [0.0, 0.0, 0.0]),
         },
         "alpharandom" => ParticleInitializer::AlphaRandom {
-            min: read_f32(m.get("min"), 1.0),
-            max: read_f32(m.get("max"), 1.0),
+            min: read_f32(m.get("min"), 0.0).clamp(0.0, 1.0),
+            max: read_f32(m.get("max"), 1.0).clamp(0.0, 1.0),
         },
         "turbulentvelocityrandom" => ParticleInitializer::TurbulentVelocityRandom {
             speed_min: read_f32(m.get("speedmin"), 10.0),
@@ -741,6 +751,40 @@ mod tests {
         assert!(matches!(
             &doc.operators[4],
             ParticleOperator::BoxCollide { behavior, .. } if behavior == "kill"
+        ));
+    }
+
+    #[test]
+    fn animationmode_randomframe_locks_spritesheet_to_static_random_frame() {
+        let json = r#"{
+            "animationmode": "randomframe",
+            "sequencemultiplier": null,
+            "maxcount": 1000
+        }"#;
+        let doc = ParticleDocument::from_json_str(json).expect("parse randomframe particle");
+        assert_eq!(doc.sequencemultiplier, 0.0);
+
+        let seq_json = r#"{
+            "animationmode": "sequence",
+            "sequencemultiplier": 2.0,
+            "maxcount": 1000
+        }"#;
+        let seq_doc = ParticleDocument::from_json_str(seq_json).expect("parse sequence particle");
+        assert!((seq_doc.sequencemultiplier - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn alpharandom_defaults_missing_min_to_zero() {
+        let json = r#"{
+            "initializer": [
+                { "name": "alpharandom", "max": 1.0 }
+            ]
+        }"#;
+        let doc = ParticleDocument::from_json_str(json).expect("parse alpharandom");
+        assert!(matches!(
+            doc.initializers[0],
+            ParticleInitializer::AlphaRandom { min, max }
+                if min.abs() < 1e-6 && (max - 1.0).abs() < 1e-6
         ));
     }
 }
