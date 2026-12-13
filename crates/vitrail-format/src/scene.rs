@@ -260,31 +260,45 @@ where
     }
 }
 
+fn matches_user_condition(ov: &ScenePropertyValue, cond: &str) -> Option<bool> {
+    let c = cond.trim();
+    if c.is_empty() {
+        return None;
+    }
+    Some(match ov {
+        ScenePropertyValue::String(s) => s.trim() == c,
+        ScenePropertyValue::Bool(b) => {
+            (*b && (c == "1" || c.eq_ignore_ascii_case("true")))
+                || (!*b && (c == "0" || c.eq_ignore_ascii_case("false")))
+        }
+        ScenePropertyValue::Float(f) => c
+            .parse::<f32>()
+            .ok()
+            .map(|target| (f - target).abs() < 1e-3)
+            .unwrap_or(false),
+        ScenePropertyValue::Color(_) => return None,
+    })
+}
+
 impl SceneValue<bool> {
     pub fn resolve(&self, default: bool, overrides: &BTreeMap<String, ScenePropertyValue>) -> bool {
         if let Some(key) = &self.user_property
             && let Some(ov) = overrides.get(key)
         {
-            if let Some(cond) = &self.user_condition {
-                return match ov {
-                    ScenePropertyValue::String(s) => s.trim() == cond.trim(),
-                    ScenePropertyValue::Bool(b) => {
-                        let c = cond.trim();
-                        (*b && (c == "1" || c.eq_ignore_ascii_case("true")))
-                            || (!*b && (c == "0" || c.eq_ignore_ascii_case("false")))
-                    }
-                    ScenePropertyValue::Float(f) => cond
-                        .trim()
-                        .parse::<f32>()
-                        .ok()
-                        .map(|c| (f - c).abs() < 1e-3)
-                        .unwrap_or(false),
-                    ScenePropertyValue::Color(_) => self.value.unwrap_or(default),
-                };
+            if let Some(cond) = &self.user_condition
+                && let Some(matched) = matches_user_condition(ov, cond)
+            {
+                return matched;
             }
-            if let ScenePropertyValue::Bool(v) = ov {
-                return *v;
-            }
+            return match ov {
+                ScenePropertyValue::Bool(v) => *v,
+                ScenePropertyValue::Float(v) => v.abs() > 1e-6,
+                ScenePropertyValue::String(s) => {
+                    let t = s.trim();
+                    !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+                }
+                ScenePropertyValue::Color(_) => self.value.unwrap_or(default),
+            };
         }
         self.value.unwrap_or(default)
     }
@@ -293,9 +307,23 @@ impl SceneValue<bool> {
 impl SceneValue<f32> {
     pub fn resolve(&self, default: f32, overrides: &BTreeMap<String, ScenePropertyValue>) -> f32 {
         if let Some(key) = &self.user_property
-            && let Some(ScenePropertyValue::Float(v)) = overrides.get(key)
+            && let Some(ov) = overrides.get(key)
         {
-            return *v;
+            if let Some(cond) = &self.user_condition
+                && let Some(matched) = matches_user_condition(ov, cond)
+            {
+                return if matched { 1.0 } else { 0.0 };
+            }
+            match ov {
+                ScenePropertyValue::Float(v) => return *v,
+                ScenePropertyValue::Bool(b) => return if *b { 1.0 } else { 0.0 },
+                ScenePropertyValue::String(s) => {
+                    if let Ok(v) = s.trim().parse::<f32>() {
+                        return v;
+                    }
+                }
+                ScenePropertyValue::Color(_) => {}
+            }
         }
         self.value.unwrap_or(default)
     }
@@ -351,12 +379,40 @@ impl SceneValue<String> {
         self.value.as_deref().unwrap_or(default).to_string()
     }
 
-    pub fn resolve_vec3_animated(&self, default: [f32; 3], elapsed_secs: f32) -> [f32; 3] {
-        let mut base = self
-            .value
+    pub fn resolve_vec3(
+        &self,
+        default: [f32; 3],
+        overrides: &BTreeMap<String, ScenePropertyValue>,
+    ) -> [f32; 3] {
+        if let Some(key) = &self.user_property
+            && let Some(ov) = overrides.get(key)
+        {
+            return match ov {
+                ScenePropertyValue::Float(v) => [*v, *v, *v],
+                ScenePropertyValue::Color(c) => *c,
+                ScenePropertyValue::String(s) => parse_vec3(s, default),
+                ScenePropertyValue::Bool(b) => {
+                    if *b {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    }
+                }
+            };
+        }
+        self.value
             .as_deref()
             .map(|s| parse_vec3(s, default))
-            .unwrap_or(default);
+            .unwrap_or(default)
+    }
+
+    pub fn resolve_vec3_animated(
+        &self,
+        default: [f32; 3],
+        overrides: &BTreeMap<String, ScenePropertyValue>,
+        elapsed_secs: f32,
+    ) -> [f32; 3] {
+        let mut base = self.resolve_vec3(default, overrides);
         if let Some(anim) = &self.animation {
             for (ch, slot) in base.iter_mut().enumerate() {
                 if let Some(v) = anim.sample_channel(ch, elapsed_secs) {
@@ -1033,21 +1089,30 @@ pub fn resolve_shader_constant(
     raw: &Value,
     overrides: &BTreeMap<String, ScenePropertyValue>,
 ) -> Option<Vec<f32>> {
-    let (inner, user_key) = match raw {
+    let (inner, user_key, user_cond) = match raw {
         Value::Object(map) => {
-            let key = map.get("user").and_then(|u| match u {
-                Value::String(s) => Some(s.as_str()),
-                Value::Object(uo) => uo.get("name").and_then(|n| n.as_str()),
-                _ => None,
-            });
-            (map.get("value").unwrap_or(raw), key)
+            let (key, cond) = match map.get("user") {
+                Some(Value::String(s)) => (Some(s.as_str()), None),
+                Some(Value::Object(uo)) => {
+                    let k = uo.get("name").and_then(|n| n.as_str());
+                    let c = uo.get("condition").and_then(|v| v.as_str());
+                    (k, c)
+                }
+                _ => (None, None),
+            };
+            (map.get("value").unwrap_or(raw), key, cond)
         }
-        other => (other, None),
+        other => (other, None, None),
     };
 
     if let Some(key) = user_key
         && let Some(ov) = overrides.get(key)
     {
+        if let Some(cond) = user_cond
+            && let Some(matched) = matches_user_condition(ov, cond)
+        {
+            return Some(vec![if matched { 1.0 } else { 0.0 }]);
+        }
         return match ov {
             ScenePropertyValue::Float(v) => Some(vec![*v]),
             ScenePropertyValue::Bool(b) => Some(vec![if *b { 1.0 } else { 0.0 }]),
@@ -1296,9 +1361,9 @@ mod tests {
         assert!((o0.alpha.resolve_animated(1.0, &props, 2.0) - 0.5).abs() < 1e-4);
         assert!((o0.alpha.resolve_animated(1.0, &props, 5.0) - 0.0).abs() < 1e-4);
 
-        let pos0 = o0.origin.resolve_vec3_animated([0.0; 3], 0.0);
+        let pos0 = o0.origin.resolve_vec3_animated([0.0; 3], &props, 0.0);
         assert!((pos0[0] - 500.0).abs() < 1e-3 && (pos0[1] - 100.0).abs() < 1e-3);
-        let pos_done = o0.origin.resolve_vec3_animated([0.0; 3], 3.0);
+        let pos_done = o0.origin.resolve_vec3_animated([0.0; 3], &props, 3.0);
         assert!((pos_done[0] - 500.0).abs() < 1e-3 && (pos_done[1] - 300.0).abs() < 1e-3);
 
         // startpaused stays at static value
@@ -1367,5 +1432,28 @@ mod tests {
         assert_eq!(doc.lights[0].kind, SceneLightKind::Directional);
         assert!(doc.lights[0].cast_shadows);
         assert_eq!(doc.lights[3].kind, SceneLightKind::Tube);
+    }
+
+    #[test]
+    fn resolves_vec3_scale_and_shader_constant_conditions() {
+        let scale: SceneValue<String> =
+            parse_json_lenient(r#"{ "user": "stretch_size", "value": "1.65 1.65 1.65" }"#).unwrap();
+        let mut props = BTreeMap::new();
+        assert_eq!(
+            scale.resolve_vec3([1.0, 1.0, 1.0], &props),
+            [1.65, 1.65, 1.65]
+        );
+
+        props.insert("stretch_size".into(), ScenePropertyValue::Float(2.0));
+        assert_eq!(scale.resolve_vec3([1.0, 1.0, 1.0], &props), [2.0, 2.0, 2.0]);
+
+        let raw_const: Value = serde_json::json!({
+            "user": { "name": "mode", "condition": "2" },
+            "value": 0.0
+        });
+        props.insert("mode".into(), ScenePropertyValue::String("1".into()));
+        assert_eq!(resolve_shader_constant(&raw_const, &props), Some(vec![0.0]));
+        props.insert("mode".into(), ScenePropertyValue::String("2".into()));
+        assert_eq!(resolve_shader_constant(&raw_const, &props), Some(vec![1.0]));
     }
 }

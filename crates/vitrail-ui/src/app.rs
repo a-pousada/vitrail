@@ -543,14 +543,21 @@ impl VitrailApp {
     }
 
     pub(crate) fn inspected_scene_values(&self) -> BTreeMap<String, ScenePropertyValue> {
+        let mut merged = default_property_map(&self.inspected_scene_prop_defs);
         if let Some(entry) = self.inspected_entry()
             && self.entry_matches_editing(entry)
             && let WallpaperSpec::Scene { properties, .. } | WallpaperSpec::Web { properties, .. } =
                 &self.editing_assignment.wallpaper
         {
-            return properties.clone();
+            for (k, v) in properties {
+                merged.insert(k.clone(), v.clone());
+            }
+            return merged;
         }
-        self.staged_scene_props.clone()
+        for (k, v) in &self.staged_scene_props {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
     }
 
     pub(crate) fn inspected_video_params(&self) -> (f32, bool, f32) {

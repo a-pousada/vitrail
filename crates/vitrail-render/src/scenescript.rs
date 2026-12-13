@@ -102,6 +102,44 @@ pub struct ScriptFrameOutput {
     pub camerashake: Option<bool>,
 }
 
+/// Declarative `"user"` property update propagated from `scene.json` bindings into
+/// the live `SceneScriptEngine` JS layer proxies and cached `ScriptFrameOutput`.
+#[derive(Debug, Clone)]
+pub enum SceneScriptUserUpdate {
+    LayerVisible {
+        layer_index: usize,
+        visible: bool,
+    },
+    LayerAlpha {
+        layer_index: usize,
+        alpha: f32,
+    },
+    LayerOrigin {
+        layer_index: usize,
+        origin: [f32; 3],
+    },
+    LayerScale {
+        layer_index: usize,
+        scale: [f32; 3],
+    },
+    LayerAngles {
+        layer_index: usize,
+        angles_deg: [f32; 3],
+    },
+    LayerColor {
+        layer_index: usize,
+        color: [f32; 3],
+    },
+    EffectVisible {
+        layer_index: usize,
+        effect_index: usize,
+        visible: bool,
+    },
+    CameraShake {
+        enabled: bool,
+    },
+}
+
 struct CompiledBinding {
     id: usize,
     layer_index: usize,
@@ -385,6 +423,229 @@ impl SceneScriptEngine {
         self.refresh_audio_flag();
     }
 
+    pub fn set_camera_shake(&mut self, enabled: bool) {
+        self.last_output.camerashake = Some(enabled);
+        self.arm_deadline();
+        self.context.with(|ctx| {
+            if let Ok(set_fn) = ctx
+                .globals()
+                .get::<_, Function>("__vitrail_set_camera_shake")
+            {
+                let _ = set_fn.call::<_, ()>((enabled,));
+            }
+        });
+        self.disarm_deadline();
+    }
+
+    /// Synchronizes changed declarative `"user"` bindings (`object.visible`, `effect.visible`,
+    /// `alpha`, `color`, `origin`, `scale`, `angles`, `camerashake`) into the QuickJS layer
+    /// proxies and `last_output` so user sidebar controls take effect immediately even when
+    /// unrelated scripts (e.g. clocks/dates) keep `SceneScriptEngine` active.
+    pub fn sync_user_bound_state(&mut self, updates: &[SceneScriptUserUpdate]) {
+        if updates.is_empty() {
+            return;
+        }
+        self.arm_deadline();
+        self.context.with(|ctx| {
+            for upd in updates {
+                match upd {
+                    SceneScriptUserUpdate::LayerVisible {
+                        layer_index,
+                        visible,
+                    } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::LayerVisible,
+                            &ScriptVal::Bool(*visible),
+                        );
+                    }
+                    SceneScriptUserUpdate::LayerAlpha { layer_index, alpha } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::LayerAlpha,
+                            &ScriptVal::Float(*alpha),
+                        );
+                    }
+                    SceneScriptUserUpdate::LayerOrigin {
+                        layer_index,
+                        origin,
+                    } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::LayerOrigin,
+                            &ScriptVal::Vec3(*origin),
+                        );
+                    }
+                    SceneScriptUserUpdate::LayerScale { layer_index, scale } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::LayerScale,
+                            &ScriptVal::Vec3(*scale),
+                        );
+                    }
+                    SceneScriptUserUpdate::LayerAngles {
+                        layer_index,
+                        angles_deg,
+                    } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::LayerAngles,
+                            &ScriptVal::Vec3(*angles_deg),
+                        );
+                    }
+                    SceneScriptUserUpdate::LayerColor { layer_index, color } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::LayerColor,
+                            &ScriptVal::Vec3(*color),
+                        );
+                    }
+                    SceneScriptUserUpdate::EffectVisible {
+                        layer_index,
+                        effect_index,
+                        visible,
+                    } => {
+                        apply_val_to_js_layer(
+                            &ctx,
+                            *layer_index,
+                            &ScriptTarget::EffectVisible {
+                                effect_index: *effect_index,
+                            },
+                            &ScriptVal::Bool(*visible),
+                        );
+                    }
+                    SceneScriptUserUpdate::CameraShake { enabled } => {
+                        if let Ok(set_fn) = ctx
+                            .globals()
+                            .get::<_, Function>("__vitrail_set_camera_shake")
+                        {
+                            let _ = set_fn.call::<_, ()>((*enabled,));
+                        }
+                    }
+                }
+            }
+        });
+        self.disarm_deadline();
+
+        for upd in updates {
+            match upd {
+                SceneScriptUserUpdate::LayerVisible {
+                    layer_index,
+                    visible,
+                } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index) {
+                        l.visible = *visible;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(b.target, ScriptTarget::LayerVisible)
+                        {
+                            b.last_val = ScriptVal::Bool(*visible);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::LayerAlpha { layer_index, alpha } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index) {
+                        l.alpha = *alpha;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(b.target, ScriptTarget::LayerAlpha)
+                        {
+                            b.last_val = ScriptVal::Float(*alpha);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::LayerOrigin {
+                    layer_index,
+                    origin,
+                } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index) {
+                        l.origin = *origin;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(b.target, ScriptTarget::LayerOrigin)
+                        {
+                            b.last_val = ScriptVal::Vec3(*origin);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::LayerScale { layer_index, scale } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index) {
+                        l.scale = *scale;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(b.target, ScriptTarget::LayerScale)
+                        {
+                            b.last_val = ScriptVal::Vec3(*scale);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::LayerAngles {
+                    layer_index,
+                    angles_deg,
+                } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index) {
+                        l.angles = *angles_deg;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(b.target, ScriptTarget::LayerAngles)
+                        {
+                            b.last_val = ScriptVal::Vec3(*angles_deg);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::LayerColor { layer_index, color } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index) {
+                        l.color = *color;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(b.target, ScriptTarget::LayerColor)
+                        {
+                            b.last_val = ScriptVal::Vec3(*color);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::EffectVisible {
+                    layer_index,
+                    effect_index,
+                    visible,
+                } => {
+                    if let Some(l) = self.last_output.layers.get_mut(*layer_index)
+                        && let Some(ev) = l.effect_visible.get_mut(*effect_index)
+                    {
+                        *ev = *visible;
+                    }
+                    for b in &mut self.bindings {
+                        if b.layer_index == *layer_index
+                            && matches!(
+                                b.target,
+                                ScriptTarget::EffectVisible {
+                                    effect_index: ei
+                                } if ei == *effect_index
+                            )
+                        {
+                            b.last_val = ScriptVal::Bool(*visible);
+                        }
+                    }
+                }
+                SceneScriptUserUpdate::CameraShake { enabled } => {
+                    self.last_output.camerashake = Some(*enabled);
+                }
+            }
+        }
+    }
+
     pub fn update_user_properties(
         &mut self,
         user_properties: &BTreeMap<String, ScenePropertyValue>,
@@ -402,10 +663,12 @@ impl SceneScriptEngine {
         });
         self.disarm_deadline();
 
+        let mut called_any_hook = false;
         for idx in 0..self.bindings.len() {
             if self.bindings[idx].disabled || !self.bindings[idx].has_apply_user_props {
                 continue;
             }
+            called_any_hook = true;
             let id = self.bindings[idx].id;
             let layer_idx = self.bindings[idx].layer_index;
             self.arm_deadline();
@@ -428,6 +691,15 @@ impl SceneScriptEngine {
             if !ok {
                 self.bindings[idx].disabled = true;
             }
+        }
+        if called_any_hook {
+            self.arm_deadline();
+            let layer_count = self.layer_count;
+            let last_output = &mut self.last_output;
+            self.context.with(|ctx| {
+                read_flat_dump_in_ctx(&ctx, layer_count, last_output);
+            });
+            self.disarm_deadline();
         }
         self.refresh_audio_flag();
     }
@@ -572,53 +844,7 @@ impl SceneScriptEngine {
 
             // 5. Zero-JSON flat Float32Array readback of all layer transforms/effects + dirty texts
             arm();
-            if let Ok(fill_fn) = globals.get::<_, Function>("__vitrail_fill_flat_dump")
-                && let Ok(text_dirty) = fill_fn.call::<_, bool>(())
-                && let Ok(flat_ta) = globals.get::<_, TypedArray<f32>>("__vitrail_flat_dump")
-            {
-                {
-                    // SAFETY: No JS code runs while `flat` is borrowed; `flat` is dropped
-                    // before any subsequent JS property access below.
-                    let flat: &[f32] = unsafe { flat_ta.as_slice() };
-                    let stride = 14usize;
-                    let base_needed = layer_count * stride;
-                    if flat.len() >= base_needed {
-                        for (idx, dst) in
-                            last_output.layers.iter_mut().take(layer_count).enumerate()
-                        {
-                            let o = idx * stride;
-                            dst.visible = flat[o] > 0.5;
-                            dst.alpha = flat[o + 1];
-                            dst.origin = [flat[o + 2], flat[o + 3], flat[o + 4]];
-                            dst.scale = [flat[o + 5], flat[o + 6], flat[o + 7]];
-                            dst.angles = [flat[o + 8], flat[o + 9], flat[o + 10]];
-                            dst.color = [flat[o + 11], flat[o + 12], flat[o + 13]];
-                        }
-                        let mut eff_cursor = base_needed;
-                        for dst in last_output.layers.iter_mut().take(layer_count) {
-                            for ev in &mut dst.effect_visible {
-                                if eff_cursor < flat.len() {
-                                    *ev = flat[eff_cursor] > 0.5;
-                                    eff_cursor += 1;
-                                }
-                            }
-                        }
-                        if eff_cursor < flat.len() {
-                            last_output.camerashake = Some(flat[eff_cursor] > 0.5);
-                        }
-                    }
-                }
-                if text_dirty && let Ok(arr) = globals.get::<_, Object>("__vitrail_layers") {
-                    for (idx, dst) in last_output.layers.iter_mut().take(layer_count).enumerate() {
-                        if let Ok(layer_obj) = arr.get::<_, Object>(idx as u32)
-                            && let Ok(txt) = layer_obj.get::<_, String>("text")
-                            && !txt.is_empty()
-                        {
-                            dst.text = Some(txt);
-                        }
-                    }
-                }
-            }
+            read_flat_dump_in_ctx(&ctx, layer_count, last_output);
             disarm();
         });
 
@@ -1053,6 +1279,55 @@ fn extract_vec3_from_js(val: &Value<'_>) -> Option<[f32; 3]> {
     None
 }
 
+fn read_flat_dump_in_ctx(ctx: &Ctx<'_>, layer_count: usize, last_output: &mut ScriptFrameOutput) {
+    let globals = ctx.globals();
+    if let Ok(fill_fn) = globals.get::<_, Function>("__vitrail_fill_flat_dump")
+        && let Ok(text_dirty) = fill_fn.call::<_, bool>(())
+        && let Ok(flat_ta) = globals.get::<_, TypedArray<f32>>("__vitrail_flat_dump")
+    {
+        {
+            // SAFETY: No JS code runs while `flat` is borrowed; `flat` is dropped
+            // before any subsequent JS property access below.
+            let flat: &[f32] = unsafe { flat_ta.as_slice() };
+            let stride = 14usize;
+            let base_needed = layer_count * stride;
+            if flat.len() >= base_needed {
+                for (idx, dst) in last_output.layers.iter_mut().take(layer_count).enumerate() {
+                    let o = idx * stride;
+                    dst.visible = flat[o] > 0.5;
+                    dst.alpha = flat[o + 1];
+                    dst.origin = [flat[o + 2], flat[o + 3], flat[o + 4]];
+                    dst.scale = [flat[o + 5], flat[o + 6], flat[o + 7]];
+                    dst.angles = [flat[o + 8], flat[o + 9], flat[o + 10]];
+                    dst.color = [flat[o + 11], flat[o + 12], flat[o + 13]];
+                }
+                let mut eff_cursor = base_needed;
+                for dst in last_output.layers.iter_mut().take(layer_count) {
+                    for ev in &mut dst.effect_visible {
+                        if eff_cursor < flat.len() {
+                            *ev = flat[eff_cursor] > 0.5;
+                            eff_cursor += 1;
+                        }
+                    }
+                }
+                if eff_cursor < flat.len() {
+                    last_output.camerashake = Some(flat[eff_cursor] > 0.5);
+                }
+            }
+        }
+        if text_dirty && let Ok(arr) = globals.get::<_, Object>("__vitrail_layers") {
+            for (idx, dst) in last_output.layers.iter_mut().take(layer_count).enumerate() {
+                if let Ok(layer_obj) = arr.get::<_, Object>(idx as u32)
+                    && let Ok(txt) = layer_obj.get::<_, String>("text")
+                    && !txt.is_empty()
+                {
+                    dst.text = Some(txt);
+                }
+            }
+        }
+    }
+}
+
 fn apply_val_to_js_layer(ctx: &Ctx<'_>, layer_idx: usize, target: &ScriptTarget, val: &ScriptVal) {
     let Ok(apply_fn) = ctx.globals().get::<_, Function>("__vitrail_apply_target") else {
         return;
@@ -1444,6 +1719,21 @@ globalThis.__vitrail_modules = {};
 globalThis.__vitrail_current_script_props = {};
 globalThis.__vitrail_bound_script_props = [];
 
+function __vitrail_eval_user_cond(val, cond) {
+    if (cond == null || cond === '') return val;
+    const c = String(cond).trim();
+    if (!c) return val;
+    if (typeof val === 'boolean') {
+        return (val && (c === '1' || c.toLowerCase() === 'true'))
+            || (!val && (c === '0' || c.toLowerCase() === 'false'));
+    }
+    if (typeof val === 'number') {
+        const n = Number(c);
+        return Number.isFinite(n) ? Math.abs(val - n) < 1e-3 : false;
+    }
+    return String(val).trim() === c;
+}
+
 function __vitrail_coerce_script_prop(kind, val) {
     if (kind === 'checkbox') return Boolean(val);
     if (kind === 'color') return val instanceof Vec3 ? val.copy() : new Vec3(val);
@@ -1471,13 +1761,23 @@ globalThis.createScriptProperties = function() {
             for (const k of Object.keys(ov)) {
                 const v = ov[k];
                 const kind = kinds[k] || null;
-                if (v && typeof v === 'object' && typeof v.user === 'string') {
-                    const userKey = v.user;
-                    const raw = Object.prototype.hasOwnProperty.call(engine.userProperties, userKey)
-                        ? engine.userProperties[userKey]
+                let userKey = null;
+                let userCond = null;
+                if (v && typeof v === 'object') {
+                    if (typeof v.user === 'string') {
+                        userKey = v.user;
+                    } else if (v.user && typeof v.user === 'object' && typeof v.user.name === 'string') {
+                        userKey = v.user.name;
+                        userCond = v.user.condition ?? null;
+                    }
+                }
+                if (userKey) {
+                    const hasProp = Object.prototype.hasOwnProperty.call(engine.userProperties, userKey);
+                    const raw = hasProp
+                        ? __vitrail_eval_user_cond(engine.userProperties[userKey], userCond)
                         : ('value' in v ? v.value : defaults[k]);
                     merged[k] = __vitrail_coerce_script_prop(kind, raw);
-                    globalThis.__vitrail_bound_script_props.push({ target: merged, prop: k, userKey, kind });
+                    globalThis.__vitrail_bound_script_props.push({ target: merged, prop: k, userKey, userCond, kind });
                 } else {
                     const raw = (v && typeof v === 'object' && 'value' in v) ? v.value : v;
                     merged[k] = __vitrail_coerce_script_prop(kind, raw);
@@ -1790,7 +2090,8 @@ globalThis.__vitrail_set_user_props = function(jsonStr) {
     engine.userProperties = JSON.parse(jsonStr);
     for (const b of globalThis.__vitrail_bound_script_props) {
         if (Object.prototype.hasOwnProperty.call(engine.userProperties, b.userKey)) {
-            b.target[b.prop] = __vitrail_coerce_script_prop(b.kind, engine.userProperties[b.userKey]);
+            const raw = __vitrail_eval_user_cond(engine.userProperties[b.userKey], b.userCond);
+            b.target[b.prop] = __vitrail_coerce_script_prop(b.kind, raw);
         }
     }
 };
@@ -1863,6 +2164,10 @@ globalThis.__vitrail_call_cursor_click = function(id, layerIdx, x, y) {
 
 globalThis.__vitrail_set_color_scheme = function(r, g, b) {
     engine.colorScheme = new Vec3(r, g, b);
+};
+
+globalThis.__vitrail_set_camera_shake = function(enabled) {
+    globalThis.thisScene.camerashake = !!enabled;
 };
 
 globalThis.__vitrail_call_media_playback = function(id, layerIdx, state) {
@@ -2378,5 +2683,117 @@ mod tests {
             &AudioSpectrumFrame::default(),
         );
         assert_eq!(out.layers[0].text.as_deref(), Some("Resonance [HOME]"));
+    }
+
+    #[test]
+    fn sync_user_bound_state_updates_layers_and_effects_despite_active_scripts() {
+        let layers = vec![
+            ScriptLayerInit {
+                index: 0,
+                id: 45,
+                name: "background".into(),
+                visible: true,
+                alpha: 1.0,
+                origin: [1920.0, 1080.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                angles: [0.0, 0.0, 0.0],
+                size: [3840.0, 2160.0],
+                color: [1.0, 1.0, 1.0],
+                parallax_depth: [1.0, 1.0],
+                effect_names: vec![("water".into(), true), ("outsidering".into(), false)],
+                anim_layer_names: vec![],
+            },
+            ScriptLayerInit {
+                index: 1,
+                id: 733,
+                name: "Clock".into(),
+                visible: false,
+                alpha: 1.0,
+                origin: [500.0, 500.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                angles: [0.0, 0.0, 0.0],
+                size: [200.0, 80.0],
+                color: [1.0, 1.0, 1.0],
+                parallax_depth: [1.0, 1.0],
+                effect_names: vec![],
+                anim_layer_names: vec![],
+            },
+        ];
+
+        // Clock script runs every frame, keeping SceneScriptEngine active (like 3539244485).
+        let specs = vec![ScriptBindingSpec {
+            layer_index: 1,
+            target: ScriptTarget::LayerText,
+            source: r#"
+                'use strict';
+                export function update(value) {
+                    return '12:34';
+                }
+            "#
+            .into(),
+            script_properties: BTreeMap::new(),
+            initial_value: ScriptVal::String(String::new()),
+        }];
+
+        let mut eng = SceneScriptEngine::new([3840.0, 2160.0], &layers, &specs, &BTreeMap::new())
+            .expect("init quickjs");
+        eng.set_camera_shake(false);
+
+        let out0 = eng.step(
+            0.016,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!(out0.layers[0].effect_visible[0]);
+        assert!(!out0.layers[0].effect_visible[1]);
+        assert!(!out0.layers[1].visible);
+        assert_eq!(out0.camerashake, Some(false));
+
+        // Simulate toggling Water=false, OutsideRing=true, Clock=true, Scale=1.5, CameraShake=true.
+        eng.sync_user_bound_state(&[
+            SceneScriptUserUpdate::EffectVisible {
+                layer_index: 0,
+                effect_index: 0,
+                visible: false,
+            },
+            SceneScriptUserUpdate::EffectVisible {
+                layer_index: 0,
+                effect_index: 1,
+                visible: true,
+            },
+            SceneScriptUserUpdate::LayerVisible {
+                layer_index: 1,
+                visible: true,
+            },
+            SceneScriptUserUpdate::LayerScale {
+                layer_index: 0,
+                scale: [1.5, 1.5, 1.5],
+            },
+            SceneScriptUserUpdate::CameraShake { enabled: true },
+        ]);
+
+        // Reflected immediately in last_output before next step.
+        assert!(!eng.last_output().layers[0].effect_visible[0]);
+        assert!(eng.last_output().layers[0].effect_visible[1]);
+        assert!(eng.last_output().layers[1].visible);
+        assert_eq!(eng.last_output().layers[0].scale, [1.5, 1.5, 1.5]);
+        assert_eq!(eng.last_output().camerashake, Some(true));
+
+        // And persists across subsequent step() flat-dump readbacks!
+        let out1 = eng.step(
+            0.032,
+            0.016,
+            [0.0; 2],
+            [0.5; 2],
+            &AudioSpectrumFrame::default(),
+        );
+        assert!(!out1.layers[0].effect_visible[0]);
+        assert!(out1.layers[0].effect_visible[1]);
+        assert!(out1.layers[1].visible);
+        assert_eq!(out1.layers[0].scale, [1.5, 1.5, 1.5]);
+        assert_eq!(out1.camerashake, Some(true));
+        assert_eq!(out1.layers[1].text.as_deref(), Some("12:34"));
     }
 }

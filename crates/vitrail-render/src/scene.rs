@@ -10,8 +10,8 @@ use crate::particles::{
 };
 use crate::scene_audio::{SceneAudioLease, SceneSoundTrackSpec, SoundPlaybackMode};
 use crate::scenescript::{
-    ParticleOverrideField, SceneScriptEngine, ScriptBindingSpec, ScriptLayerInit, ScriptTarget,
-    ScriptVal,
+    ParticleOverrideField, SceneScriptEngine, SceneScriptUserUpdate, ScriptBindingSpec,
+    ScriptLayerInit, ScriptTarget, ScriptVal,
 };
 use crate::text::{
     RasterizedText, TextDropShadow, TextHAlign, TextLayerStyle, TextRasterizer, TextVAlign,
@@ -251,6 +251,7 @@ struct PreparedPuppet {
 }
 
 struct PreparedTextLayer {
+    template_idx: usize,
     obj_idx: usize,
     layer_idx: usize,
     tex_key: String,
@@ -3869,38 +3870,9 @@ impl SceneWallpaper {
             for (font_path, font_bytes) in &assets.vfs_fonts {
                 rast.register_vfs_font(font_path, font_bytes.clone());
             }
-            for tpl in &assets.text_templates {
+            for (ti, tpl) in assets.text_templates.iter().enumerate() {
                 let initial_text = tpl.text_prop.resolve_string("", props);
-                let pointsize = tpl.pointsize.resolve(32.0, props);
-                let bg_color = tpl.background_color.resolve_color([0.0, 0.0, 0.0], props);
-                let drop_shadow =
-                    tpl.drop_shadow
-                        .as_ref()
-                        .filter(|ds| ds.enabled)
-                        .map(|ds| TextDropShadow {
-                            alpha: ds.alpha.resolve(0.75, props),
-                            color: ds.color.resolve_color([0.0, 0.0, 0.0], props),
-                            distance: ds.distance.resolve(2.0, props),
-                            direction_deg: ds.direction.resolve(45.0, props),
-                        });
-                let padding = tpl.padding.resolve(0.0, props);
-                let limit_width = tpl.limit_width.resolve(false, props);
-                let max_width_val = tpl.max_width.resolve(0.0, props);
-                let limit_rows = tpl.limit_rows.resolve(false, props);
-                let max_rows_val = tpl.max_rows.resolve(0.0, props).max(0.0).round() as u32;
-                let opaque_background = tpl.opaque_background.resolve(false, props);
-                let style = TextLayerStyle {
-                    font: tpl.font.clone(),
-                    pointsize,
-                    horizontal_align: tpl.horizontal_align,
-                    vertical_align: tpl.vertical_align,
-                    padding,
-                    max_width: (limit_width && max_width_val > 1.0).then_some(max_width_val),
-                    max_rows: (limit_rows && max_rows_val > 0).then_some(max_rows_val),
-                    opaque_background,
-                    background_color: bg_color,
-                    drop_shadow,
-                };
+                let style = resolve_text_layer_style(tpl, props);
                 // Wallpaper Engine always auto-sizes text layer quads to the rasterized glyph
                 // bounds + padding (the `size` saved in `scene.json` is only the stale author-time
                 // placeholder box, e.g. 2x2 for empty placeholders or 1-line height before wrap).
@@ -3910,6 +3882,7 @@ impl SceneWallpaper {
                     layer.size = layer_size;
                 }
                 text_layers.push(PreparedTextLayer {
+                    template_idx: ti,
                     obj_idx: tpl.obj_idx,
                     layer_idx: tpl.layer_idx,
                     tex_key: tpl.tex_key.clone(),
@@ -3984,13 +3957,16 @@ impl SceneWallpaper {
             let visible_init = obj.visible.resolve(true, props);
             let alpha_init = obj.alpha.resolve(1.0, props);
             let color_init = obj.color.resolve_color([1.0, 1.0, 1.0], props);
+            let origin_init = obj.origin.resolve_vec3(node.origin, props);
+            let scale_init = obj.scale.resolve_vec3(node.scale, props);
+            let angles_rad_init = obj.angles.resolve_vec3(node.angles, props);
 
             // Wallpaper Engine `scene.json` stores `angles` in radians, whereas SceneScript
             // `ILayer.angles` operates in degrees (e.g. `lookAt` clamping `±25` deg).
             let angles_deg = [
-                node.angles[0].to_degrees(),
-                node.angles[1].to_degrees(),
-                node.angles[2].to_degrees(),
+                angles_rad_init[0].to_degrees(),
+                angles_rad_init[1].to_degrees(),
+                angles_rad_init[2].to_degrees(),
             ];
             script_layer_inits.push(ScriptLayerInit {
                 index: idx,
@@ -3998,8 +3974,8 @@ impl SceneWallpaper {
                 name: obj.name.clone().unwrap_or_else(|| format!("layer-{idx}")),
                 visible: visible_init,
                 alpha: alpha_init,
-                origin: node.origin,
-                scale: node.scale,
+                origin: origin_init,
+                scale: scale_init,
                 angles: angles_deg,
                 size: size_hint,
                 color: color_init,
@@ -4052,7 +4028,7 @@ impl SceneWallpaper {
                     target: ScriptTarget::LayerOrigin,
                     source: src.clone(),
                     script_properties: obj.origin.script_properties.clone(),
-                    initial_value: ScriptVal::Vec3(node.origin),
+                    initial_value: ScriptVal::Vec3(origin_init),
                 });
             }
             if let Some(src) = &obj.scale.script {
@@ -4061,7 +4037,7 @@ impl SceneWallpaper {
                     target: ScriptTarget::LayerScale,
                     source: src.clone(),
                     script_properties: obj.scale.script_properties.clone(),
-                    initial_value: ScriptVal::Vec3(node.scale),
+                    initial_value: ScriptVal::Vec3(scale_init),
                 });
             }
             if let Some(src) = &obj.angles.script {
@@ -4153,6 +4129,7 @@ impl SceneWallpaper {
                 props,
             ) {
                 Ok(mut eng) if eng.has_bindings() => {
+                    eng.set_camera_shake(assets.scene.general.camerashake.resolve(false, props));
                     if let Some(scheme) = resolve_scheme_color(props) {
                         eng.set_color_scheme(scheme);
                     }
@@ -4271,8 +4248,17 @@ impl SceneWallpaper {
                 .and_then(|l| l.text.as_deref())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| tl.text_prop.resolve_string("", &self.properties));
-            if next_text == tl.last_text {
+            let next_style = self
+                .assets
+                .text_templates
+                .get(tl.template_idx)
+                .map(|tpl| resolve_text_layer_style(tpl, &self.properties));
+            let style_changed = next_style.as_ref().is_some_and(|s| *s != tl.style);
+            if next_text == tl.last_text && !style_changed {
                 continue;
+            }
+            if let Some(s) = next_style {
+                tl.style = s;
             }
             let next_rgba = rast.rasterize(&next_text, &tl.style, [0.0, 0.0]);
             self.layers[tl.layer_idx].size = [next_rgba.width as f32, next_rgba.height as f32];
@@ -5683,27 +5669,42 @@ impl SceneWallpaper {
             && has_anim_str(&n.origin_prop)
         {
             n.origin_prop
-                .resolve_vec3_animated(default_origin, elapsed_secs)
+                .resolve_vec3_animated(default_origin, properties, elapsed_secs)
         } else {
-            script_layer.map(|s| s.origin).unwrap_or(default_origin)
+            script_layer.map(|s| s.origin).unwrap_or_else(|| {
+                node.map(|n| n.origin_prop.resolve_vec3(default_origin, properties))
+                    .unwrap_or(default_origin)
+            })
         };
         let mut scale = if let Some(n) = node
             && has_anim_str(&n.scale_prop)
         {
             n.scale_prop
-                .resolve_vec3_animated(default_scale, elapsed_secs)
+                .resolve_vec3_animated(default_scale, properties, elapsed_secs)
         } else {
-            script_layer.map(|s| s.scale).unwrap_or(default_scale)
+            script_layer.map(|s| s.scale).unwrap_or_else(|| {
+                node.map(|n| n.scale_prop.resolve_vec3(default_scale, properties))
+                    .unwrap_or(default_scale)
+            })
         };
         let mut angles_z = if let Some(n) = node
             && has_anim_str(&n.angles_prop)
         {
-            n.angles_prop
-                .resolve_vec3_animated([0.0, 0.0, default_angles_z], elapsed_secs)[2]
+            n.angles_prop.resolve_vec3_animated(
+                [0.0, 0.0, default_angles_z],
+                properties,
+                elapsed_secs,
+            )[2]
         } else {
             script_layer
                 .map(|s| s.angles[2].to_radians())
-                .unwrap_or(default_angles_z)
+                .unwrap_or_else(|| {
+                    node.map(|n| {
+                        n.angles_prop
+                            .resolve_vec3([0.0, 0.0, default_angles_z], properties)[2]
+                    })
+                    .unwrap_or(default_angles_z)
+                })
         };
         let color = script_layer.map(|s| s.color).unwrap_or(default_color);
 
@@ -5742,25 +5743,29 @@ impl SceneWallpaper {
             let p_origin = if has_anim_str(&pnode.origin_prop) {
                 pnode
                     .origin_prop
-                    .resolve_vec3_animated(pnode.origin, elapsed_secs)
+                    .resolve_vec3_animated(pnode.origin, properties, elapsed_secs)
             } else {
-                p_script.map(|s| s.origin).unwrap_or(pnode.origin)
+                p_script
+                    .map(|s| s.origin)
+                    .unwrap_or_else(|| pnode.origin_prop.resolve_vec3(pnode.origin, properties))
             };
             let p_scale = if has_anim_str(&pnode.scale_prop) {
                 pnode
                     .scale_prop
-                    .resolve_vec3_animated(pnode.scale, elapsed_secs)
+                    .resolve_vec3_animated(pnode.scale, properties, elapsed_secs)
             } else {
-                p_script.map(|s| s.scale).unwrap_or(pnode.scale)
+                p_script
+                    .map(|s| s.scale)
+                    .unwrap_or_else(|| pnode.scale_prop.resolve_vec3(pnode.scale, properties))
             };
             let p_ang_z = if has_anim_str(&pnode.angles_prop) {
                 pnode
                     .angles_prop
-                    .resolve_vec3_animated(pnode.angles, elapsed_secs)[2]
+                    .resolve_vec3_animated(pnode.angles, properties, elapsed_secs)[2]
             } else {
                 p_script
                     .map(|s| s.angles[2].to_radians())
-                    .unwrap_or(pnode.angles[2])
+                    .unwrap_or_else(|| pnode.angles_prop.resolve_vec3(pnode.angles, properties)[2])
             };
 
             visible = visible && p_vis;
@@ -5793,12 +5798,146 @@ impl SceneWallpaper {
     }
 }
 
+fn resolve_text_layer_style(
+    tpl: &PreparedTextTemplate,
+    props: &BTreeMap<String, ScenePropertyValue>,
+) -> TextLayerStyle {
+    let pointsize = tpl.pointsize.resolve(32.0, props);
+    let bg_color = tpl.background_color.resolve_color([0.0, 0.0, 0.0], props);
+    let drop_shadow = tpl
+        .drop_shadow
+        .as_ref()
+        .filter(|ds| ds.enabled)
+        .map(|ds| TextDropShadow {
+            alpha: ds.alpha.resolve(0.75, props),
+            color: ds.color.resolve_color([0.0, 0.0, 0.0], props),
+            distance: ds.distance.resolve(2.0, props),
+            direction_deg: ds.direction.resolve(45.0, props),
+        });
+    let padding = tpl.padding.resolve(0.0, props);
+    let limit_width = tpl.limit_width.resolve(false, props);
+    let max_width_val = tpl.max_width.resolve(0.0, props);
+    let limit_rows = tpl.limit_rows.resolve(false, props);
+    let max_rows_val = tpl.max_rows.resolve(0.0, props).max(0.0).round() as u32;
+    let opaque_background = tpl.opaque_background.resolve(false, props);
+    TextLayerStyle {
+        font: tpl.font.clone(),
+        pointsize,
+        horizontal_align: tpl.horizontal_align,
+        vertical_align: tpl.vertical_align,
+        padding,
+        max_width: (limit_width && max_width_val > 1.0).then_some(max_width_val),
+        max_rows: (limit_rows && max_rows_val > 0).then_some(max_rows_val),
+        opaque_background,
+        background_color: bg_color,
+        drop_shadow,
+    }
+}
+
+fn collect_script_user_updates(
+    scene: &SceneDocument,
+    hierarchy: &[ObjectHierarchyNode],
+    prev_props: &BTreeMap<String, ScenePropertyValue>,
+    next_props: &BTreeMap<String, ScenePropertyValue>,
+) -> Vec<SceneScriptUserUpdate> {
+    let mut updates = Vec::new();
+    for (idx, obj) in scene.objects.iter().enumerate() {
+        let node = &hierarchy[idx];
+        if obj.visible.user_property.is_some() {
+            let prev = obj.visible.resolve(true, prev_props);
+            let next = obj.visible.resolve(true, next_props);
+            if prev != next {
+                updates.push(SceneScriptUserUpdate::LayerVisible {
+                    layer_index: idx,
+                    visible: next,
+                });
+            }
+        }
+        if obj.alpha.user_property.is_some() {
+            let prev = obj.alpha.resolve(1.0, prev_props);
+            let next = obj.alpha.resolve(1.0, next_props);
+            if (prev - next).abs() > 1e-6 {
+                updates.push(SceneScriptUserUpdate::LayerAlpha {
+                    layer_index: idx,
+                    alpha: next,
+                });
+            }
+        }
+        if obj.color.user_property.is_some() {
+            let prev = obj.color.resolve_color([1.0, 1.0, 1.0], prev_props);
+            let next = obj.color.resolve_color([1.0, 1.0, 1.0], next_props);
+            if prev != next {
+                updates.push(SceneScriptUserUpdate::LayerColor {
+                    layer_index: idx,
+                    color: next,
+                });
+            }
+        }
+        if obj.origin.user_property.is_some() {
+            let prev = obj.origin.resolve_vec3(node.origin, prev_props);
+            let next = obj.origin.resolve_vec3(node.origin, next_props);
+            if prev != next {
+                updates.push(SceneScriptUserUpdate::LayerOrigin {
+                    layer_index: idx,
+                    origin: next,
+                });
+            }
+        }
+        if obj.scale.user_property.is_some() {
+            let prev = obj.scale.resolve_vec3(node.scale, prev_props);
+            let next = obj.scale.resolve_vec3(node.scale, next_props);
+            if prev != next {
+                updates.push(SceneScriptUserUpdate::LayerScale {
+                    layer_index: idx,
+                    scale: next,
+                });
+            }
+        }
+        if obj.angles.user_property.is_some() {
+            let prev = obj.angles.resolve_vec3(node.angles, prev_props);
+            let next = obj.angles.resolve_vec3(node.angles, next_props);
+            if prev != next {
+                updates.push(SceneScriptUserUpdate::LayerAngles {
+                    layer_index: idx,
+                    angles_deg: [
+                        next[0].to_degrees(),
+                        next[1].to_degrees(),
+                        next[2].to_degrees(),
+                    ],
+                });
+            }
+        }
+        for (ei, eff) in obj.effects.iter().enumerate() {
+            if eff.visible.user_property.is_some() {
+                let prev = eff.visible.resolve(true, prev_props);
+                let next = eff.visible.resolve(true, next_props);
+                if prev != next {
+                    updates.push(SceneScriptUserUpdate::EffectVisible {
+                        layer_index: idx,
+                        effect_index: ei,
+                        visible: next,
+                    });
+                }
+            }
+        }
+    }
+    if scene.general.camerashake.user_property.is_some() {
+        let prev = scene.general.camerashake.resolve(false, prev_props);
+        let next = scene.general.camerashake.resolve(false, next_props);
+        if prev != next {
+            updates.push(SceneScriptUserUpdate::CameraShake { enabled: next });
+        }
+    }
+    updates
+}
+
 /// Walks the parent chain to the root ancestor and returns `(root_origin_xy, root_parallax_depth)`.
 /// Child layers inherit their root ancestor's parallax displacement so parent-child groups
 /// (e.g. a rotating pendulum container with attached text and sprite layers) move rigidly together.
 fn resolve_root_parallax(
     hierarchy: &[ObjectHierarchyNode],
     script_engine: Option<&SceneScriptEngine>,
+    properties: &BTreeMap<String, ScenePropertyValue>,
     elapsed_secs: f32,
     obj_idx: usize,
     fallback_origin: [f32; 2],
@@ -5828,12 +5967,12 @@ fn resolve_root_parallax(
             .is_some_and(SceneTimelineAnimation::is_active)
     {
         cur.origin_prop
-            .resolve_vec3_animated(cur.origin, elapsed_secs)
+            .resolve_vec3_animated(cur.origin, properties, elapsed_secs)
     } else {
         script_engine
             .and_then(|e| e.last_output().layers.get(cur_idx))
             .map(|s| s.origin)
-            .unwrap_or(cur.origin)
+            .unwrap_or_else(|| cur.origin_prop.resolve_vec3(cur.origin, properties))
     };
     ([root_origin[0], root_origin[1]], cur.parallax_depth)
 }
@@ -5947,12 +6086,29 @@ impl WallpaperInstance for SceneWallpaper {
             self.align_y = align_y.clamp(0.0, 1.0);
             self.muted = *muted;
             self.volume = volume.clamp(0.0, 1.0);
-            self.properties = next_props;
+            let prev_props = std::mem::replace(&mut self.properties, next_props);
             if fit_changed && self.quality.match_monitor_resolution {
                 self.fbos_dirty = true;
             }
             if props_changed {
+                if self.assets.scene.general.bloom.resolve(false, &prev_props)
+                    != self
+                        .assets
+                        .scene
+                        .general
+                        .bloom
+                        .resolve(false, &self.properties)
+                {
+                    self.fbos_dirty = true;
+                }
                 if let Some(eng) = &mut self.script_engine {
+                    let updates = collect_script_user_updates(
+                        &self.assets.scene,
+                        &self.assets.hierarchy,
+                        &prev_props,
+                        &self.properties,
+                    );
+                    eng.sync_user_bound_state(&updates);
                     eng.update_user_properties(&self.properties);
                     if let Some(scheme) = resolve_scheme_color(&self.properties) {
                         eng.set_color_scheme(scheme);
@@ -6108,7 +6264,13 @@ impl WallpaperInstance for SceneWallpaper {
                 let base_origin = script_layers
                     .and_then(|ls| ls.get(part.obj_idx))
                     .map(|l| l.origin)
-                    .unwrap_or(part.origin);
+                    .unwrap_or_else(|| {
+                        self.assets
+                            .hierarchy
+                            .get(part.obj_idx)
+                            .map(|n| n.origin_prop.resolve_vec3(part.origin, &self.properties))
+                            .unwrap_or(part.origin)
+                    });
                 let eff_origin = [
                     base_origin[0] + part.child_offset[0],
                     base_origin[1] + part.child_offset[1],
@@ -6482,6 +6644,7 @@ impl WallpaperInstance for SceneWallpaper {
                     let (part_root_origin, part_pdepth) = resolve_root_parallax(
                         &assets.hierarchy,
                         script_engine,
+                        properties,
                         elapsed_secs,
                         part.obj_idx,
                         [part.origin[0], part.origin[1]],
@@ -6716,6 +6879,7 @@ impl WallpaperInstance for SceneWallpaper {
                         let (root_origin, layer_pdepth) = resolve_root_parallax(
                             &assets.hierarchy,
                             script_engine,
+                            properties,
                             elapsed_secs,
                             layer.obj_idx,
                             [origin[0], origin[1]],
@@ -7704,16 +7868,41 @@ mod tests {
             mk_node(Some(1), [54.12, 2000.0, 0.0], [0.0, 0.0]),
             mk_node(None, [1920.0, 1080.0, 0.0], [0.75, 0.25]),
         ];
+        let empty_props = BTreeMap::new();
         assert_eq!(
-            resolve_root_parallax(&hierarchy, None, 0.0, 1, [0.0, 0.0], [1.0, 1.0]),
+            resolve_root_parallax(
+                &hierarchy,
+                None,
+                &empty_props,
+                0.0,
+                1,
+                [0.0, 0.0],
+                [1.0, 1.0]
+            ),
             ([1920.0, -1080.0], [0.3, -0.7])
         );
         assert_eq!(
-            resolve_root_parallax(&hierarchy, None, 0.0, 2, [0.0, 0.0], [0.5, 0.5]),
+            resolve_root_parallax(
+                &hierarchy,
+                None,
+                &empty_props,
+                0.0,
+                2,
+                [0.0, 0.0],
+                [0.5, 0.5]
+            ),
             ([1920.0, -1080.0], [0.3, -0.7])
         );
         assert_eq!(
-            resolve_root_parallax(&hierarchy, None, 0.0, 3, [0.0, 0.0], [1.0, 1.0]),
+            resolve_root_parallax(
+                &hierarchy,
+                None,
+                &empty_props,
+                0.0,
+                3,
+                [0.0, 0.0],
+                [1.0, 1.0]
+            ),
             ([1920.0, 1080.0], [0.75, 0.25])
         );
 

@@ -40,7 +40,7 @@ impl TextVAlign {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextDropShadow {
     pub alpha: f32,
     pub color: [f32; 3],
@@ -48,7 +48,7 @@ pub struct TextDropShadow {
     pub direction_deg: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextLayerStyle {
     pub font: Option<String>,
     pub pointsize: f32,

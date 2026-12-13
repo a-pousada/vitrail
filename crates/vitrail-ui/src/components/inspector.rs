@@ -14,7 +14,7 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_catalog::CatalogEntry;
-use vitrail_format::properties::ProjectPropertyDef;
+use vitrail_format::properties::{ProjectPropertyDef, evaluate_property_condition};
 use vitrail_proto::{OutputTarget, VideoFitMode};
 use vitrail_steam::WorkshopWallpaperType;
 
@@ -242,17 +242,28 @@ pub fn render_inspector(
                         .into_any_element(),
                 )
             } else {
+                let visible_defs: Vec<ProjectPropertyDef> = defs
+                    .iter()
+                    .filter(|d| {
+                        d.condition
+                            .as_deref()
+                            .map(|cond| evaluate_property_condition(cond, &vals))
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
+                let visible_count = visible_defs.len();
                 let filtered_defs: Vec<ProjectPropertyDef> = if prop_filter_q.is_empty() {
-                    defs.clone()
+                    visible_defs
                 } else {
-                    defs.iter()
+                    visible_defs
+                        .into_iter()
                         .filter(|d| {
                             let lbl =
                                 sanitize_property_label(&d.key, &d.label).to_ascii_lowercase();
                             lbl.contains(&prop_filter_q)
                                 || d.key.to_ascii_lowercase().contains(&prop_filter_q)
                         })
-                        .cloned()
                         .collect()
                 };
                 let presets = app
@@ -326,7 +337,7 @@ pub fn render_inspector(
                         .child(render_scene_properties(app, &filtered_defs, &vals, cx))
                         .into_any_element()
                 };
-                (defs.len(), body)
+                (visible_count, body)
             }
         }
         WorkshopWallpaperType::Video => {

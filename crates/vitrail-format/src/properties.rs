@@ -34,6 +34,8 @@ pub struct ProjectPropertyDef {
     pub key: String,
     pub label: String,
     pub order: i32,
+    #[serde(default)]
+    pub condition: Option<String>,
     pub kind: ProjectPropertyKind,
 }
 
@@ -119,6 +121,12 @@ pub fn parse_project_properties_str(raw: &str) -> Result<Vec<ProjectPropertyDef>
             .trim()
             .to_ascii_lowercase();
         let order = obj.get("order").and_then(|o| o.as_i64()).unwrap_or(1000) as i32;
+        let condition = obj
+            .get("condition")
+            .and_then(|c| c.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
         let raw_text = obj.get("text").and_then(|t| t.as_str());
         // Skip decorative HTML-only separator items (e.g. `<img src=...>` with no visible text).
         if let Some(rt) = raw_text
@@ -141,7 +149,20 @@ pub fn parse_project_properties_str(raw: &str) -> Result<Vec<ProjectPropertyDef>
                     })
                     .unwrap_or(min as f64) as f32;
                 let span = (max - min).abs().max(0.01);
-                let step = if span <= 2.0 {
+                let explicit_step = obj
+                    .get("step")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    })
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| s as f32);
+                let is_integer = obj.get("fraction").and_then(|v| v.as_bool()) == Some(false);
+                let step = if let Some(s) = explicit_step {
+                    if is_integer { s.max(1.0).round() } else { s }
+                } else if is_integer {
+                    1.0
+                } else if span <= 2.0 {
                     0.05
                 } else if span <= 20.0 {
                     0.25
@@ -222,6 +243,7 @@ pub fn parse_project_properties_str(raw: &str) -> Result<Vec<ProjectPropertyDef>
             key: key.clone(),
             label,
             order,
+            condition,
             kind,
         });
     }
@@ -234,6 +256,252 @@ pub fn default_property_map(defs: &[ProjectPropertyDef]) -> BTreeMap<String, Sce
     defs.iter()
         .map(|d| (d.key.clone(), d.default_value()))
         .collect()
+}
+
+/// Evaluates a Wallpaper Engine `project.json` property `condition` expression
+/// (e.g. `insidering.value == true`, `style_left.value == "cycle" && mode_combo.value == "dual"`,
+/// `mouse1.value`) against the current property values.
+/// Fails open (`true`) for unrecognized syntax or missing referenced keys so valid properties
+/// are never hidden unexpectedly.
+pub fn evaluate_property_condition(
+    expr: &str,
+    values: &BTreeMap<String, ScenePropertyValue>,
+) -> bool {
+    let trimmed = strip_outer_parens(expr.trim());
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(parts) = split_top_level_op(trimmed, "||") {
+        return parts
+            .into_iter()
+            .any(|p| evaluate_property_condition(p, values));
+    }
+    if let Some(parts) = split_top_level_op(trimmed, "&&") {
+        return parts
+            .into_iter()
+            .all(|p| evaluate_property_condition(p, values));
+    }
+    if let Some(rest) = trimmed.strip_prefix('!')
+        && !rest.starts_with('=')
+    {
+        return !evaluate_property_condition(rest, values);
+    }
+
+    for op in ["==", "!=", "<=", ">=", "<", ">"] {
+        if let Some((lhs, rhs)) = split_top_level_binary(trimmed, op) {
+            return eval_condition_comparison(lhs.trim(), op, rhs.trim(), values);
+        }
+    }
+
+    // Bare truthy check: e.g. `mouse1.value` or `steamonoff`
+    let key = trimmed.strip_suffix(".value").unwrap_or(trimmed).trim();
+    match values.get(key) {
+        Some(ScenePropertyValue::Bool(b)) => *b,
+        Some(ScenePropertyValue::Float(f)) => f.abs() > 1e-6,
+        Some(ScenePropertyValue::String(s)) => {
+            let t = s.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        }
+        Some(ScenePropertyValue::Color(_)) | None => true,
+    }
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let mut depth = 0i32;
+        let mut in_quote: Option<char> = None;
+        let mut wraps_entire = true;
+        let bytes = s.as_bytes();
+        for (i, ch) in s.char_indices() {
+            if let Some(q) = in_quote {
+                if ch == q && (i == 0 || bytes[i - 1] != b'\\') {
+                    in_quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i < s.len() - 1 {
+                        wraps_entire = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_entire && depth == 0 {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn split_top_level_op<'a>(s: &'a str, op: &str) -> Option<Vec<&'a str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let bytes = s.as_bytes();
+    let op_bytes = op.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b as char == q && (i == 0 || bytes[i - 1] != b'\\') {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_quote = Some(b as char);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth == 0 && bytes[i..].starts_with(op_bytes) => {
+                parts.push(&s[start..i]);
+                i += op_bytes.len();
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.push(&s[start..]);
+        Some(parts)
+    }
+}
+
+fn split_top_level_binary<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0i32;
+    let mut in_quote: Option<char> = None;
+    let bytes = s.as_bytes();
+    let op_bytes = op.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b as char == q && (i == 0 || bytes[i - 1] != b'\\') {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_quote = Some(b as char);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ if depth == 0 && bytes[i..].starts_with(op_bytes) => {
+                // Avoid matching single `<`/`>` as prefix of `<=`/`>=`.
+                if op.len() == 1 && bytes.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    continue;
+                }
+                return Some((&s[..i], &s[i + op_bytes.len()..]));
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn unquote_literal(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn eval_condition_comparison(
+    lhs: &str,
+    op: &str,
+    rhs: &str,
+    values: &BTreeMap<String, ScenePropertyValue>,
+) -> bool {
+    let key = lhs.strip_suffix(".value").unwrap_or(lhs).trim();
+    let Some(val) = values.get(key) else {
+        return true;
+    };
+    let lit = unquote_literal(rhs);
+    match val {
+        ScenePropertyValue::Bool(b) => {
+            let rhs_bool = if lit.eq_ignore_ascii_case("true") || lit == "1" {
+                true
+            } else if lit.eq_ignore_ascii_case("false") || lit == "0" {
+                false
+            } else {
+                return true;
+            };
+            match op {
+                "==" => *b == rhs_bool,
+                "!=" => *b != rhs_bool,
+                _ => true,
+            }
+        }
+        ScenePropertyValue::Float(f) => {
+            let Ok(rhs_f) = lit.parse::<f32>() else {
+                return true;
+            };
+            match op {
+                "==" => (*f - rhs_f).abs() < 1e-4,
+                "!=" => (*f - rhs_f).abs() >= 1e-4,
+                "<" => *f < rhs_f,
+                "<=" => *f <= rhs_f + 1e-4,
+                ">" => *f > rhs_f,
+                ">=" => *f >= rhs_f - 1e-4,
+                _ => true,
+            }
+        }
+        ScenePropertyValue::String(s) => {
+            if let (Ok(lf), Ok(rf)) = (s.trim().parse::<f32>(), lit.parse::<f32>())
+                && matches!(op, "<" | "<=" | ">" | ">=")
+            {
+                return match op {
+                    "<" => lf < rf,
+                    "<=" => lf <= rf + 1e-4,
+                    ">" => lf > rf,
+                    ">=" => lf >= rf - 1e-4,
+                    _ => true,
+                };
+            }
+            match op {
+                "==" => s.trim() == lit,
+                "!=" => s.trim() != lit,
+                _ => true,
+            }
+        }
+        ScenePropertyValue::Color(_) => true,
+    }
 }
 
 #[cfg(test)]
@@ -279,5 +547,74 @@ mod tests {
             }
             other => panic!("expected Slider, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_property_conditions_and_explicit_slider_step() {
+        let json = r#"{
+            "general": {
+                "properties": {
+                    "insidering": { "order": 1, "text": "Inside Ring", "type": "bool", "value": false },
+                    "audiovisualizercolor": { "order": 2, "text": "Audio Visualizer Color", "type": "color", "value": "0.5 0 0.5", "condition": "insidering.value == true" },
+                    "volume": { "order": 3, "text": "Music", "type": "slider", "min": 0, "max": 1, "step": 0.1, "fraction": true, "value": 0.7 },
+                    "count": { "order": 4, "text": "Count", "type": "slider", "min": 1, "max": 10, "fraction": false, "value": 5 }
+                }
+            }
+        }"#;
+        let defs = parse_project_properties_str(json).unwrap();
+        assert_eq!(
+            defs[1].condition.as_deref(),
+            Some("insidering.value == true")
+        );
+        match &defs[2].kind {
+            ProjectPropertyKind::Slider { step, .. } => assert!((*step - 0.1).abs() < 1e-5),
+            other => panic!("expected Slider, got {other:?}"),
+        }
+        match &defs[3].kind {
+            ProjectPropertyKind::Slider { step, .. } => assert!((*step - 1.0).abs() < 1e-5),
+            other => panic!("expected Slider, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluates_property_conditions() {
+        let mut vals = BTreeMap::new();
+        vals.insert("insidering".into(), ScenePropertyValue::Bool(false));
+        vals.insert(
+            "mode_combo".into(),
+            ScenePropertyValue::String("dual".into()),
+        );
+        vals.insert(
+            "style_left".into(),
+            ScenePropertyValue::String("cycle".into()),
+        );
+        vals.insert("mouse1".into(), ScenePropertyValue::Bool(true));
+
+        assert!(!evaluate_property_condition(
+            "insidering.value == true",
+            &vals
+        ));
+        vals.insert("insidering".into(), ScenePropertyValue::Bool(true));
+        assert!(evaluate_property_condition(
+            "insidering.value == true",
+            &vals
+        ));
+
+        assert!(evaluate_property_condition(
+            r#"style_left.value == "cycle" && mode_combo.value == "dual""#,
+            &vals
+        ));
+        assert!(!evaluate_property_condition(
+            r#"mode_combo.value == "stretched""#,
+            &vals
+        ));
+        assert!(evaluate_property_condition(
+            r#"style_left.value != "big""#,
+            &vals
+        ));
+        assert!(evaluate_property_condition("mouse1.value", &vals));
+        assert!(!evaluate_property_condition("!mouse1.value", &vals));
+        // Unknown referenced keys fail open so valid properties are not hidden.
+        assert!(evaluate_property_condition("unknown_group.value", &vals));
     }
 }
