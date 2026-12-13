@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use vitrail_catalog::{Catalog, CatalogFilter, CatalogSort, default_catalog_paths};
 use vitrail_proto::{
     MatugenMode, MatugenScheme, MatugenSource, OutputAssignment, OutputTarget, ProceduralPreset,
-    QualityConfig, QualityPreset, Request, Response, VideoFitMode, WallpaperSpec,
+    QualityConfig, QualityPreset, Request, Response, TransitionConfig, TransitionEasing,
+    TransitionKind, TransitionOriginMode, TransitionOverride, VideoFitMode, WallpaperSpec,
     default_socket_path, parse_hex_rgb, send_request,
 };
 use vitrail_steam::WorkshopWallpaperType;
@@ -83,6 +84,21 @@ enum Command {
         primary_hex: Option<String>,
         #[arg(long)]
         accent_hex: Option<String>,
+        /// One-shot transition style override (none, crossfade, wipe, ripple, vitrail-prism, ink-draw, spinning-slats, tile-relay, glitch, sand-flow, random).
+        #[arg(long)]
+        transition: Option<TransitionKind>,
+        /// One-shot transition duration override in milliseconds (100..=3000).
+        #[arg(long, alias = "transition-duration")]
+        duration: Option<u32>,
+        /// One-shot transition easing override (linear, ease-out-cubic, ease-in-out-cubic, ease-out-expo).
+        #[arg(long, alias = "transition-easing")]
+        easing: Option<TransitionEasing>,
+        /// One-shot transition direction angle override in degrees (0..360).
+        #[arg(long, alias = "transition-angle", allow_hyphen_values = true)]
+        angle: Option<f32>,
+        /// One-shot transition origin override (cursor, center).
+        #[arg(long, alias = "transition-origin")]
+        origin: Option<TransitionOriginMode>,
     },
     /// Manage the local Steam Workshop (431960) SQLite catalog and thumbnail cache.
     Library {
@@ -124,6 +140,21 @@ enum Command {
         db: Option<PathBuf>,
         #[arg(long)]
         thumbs_dir: Option<PathBuf>,
+        /// One-shot transition style override for this apply call.
+        #[arg(long)]
+        transition: Option<TransitionKind>,
+        /// One-shot transition duration override in milliseconds (100..=3000).
+        #[arg(long, alias = "transition-duration")]
+        duration: Option<u32>,
+        /// One-shot transition easing override.
+        #[arg(long, alias = "transition-easing")]
+        easing: Option<TransitionEasing>,
+        /// One-shot transition angle override in degrees.
+        #[arg(long, alias = "transition-angle", allow_hyphen_values = true)]
+        angle: Option<f32>,
+        /// One-shot transition origin override (cursor, center).
+        #[arg(long, alias = "transition-origin")]
+        origin: Option<TransitionOriginMode>,
     },
     /// Clear (remove) Vitrail's layer-shell surface from one or all outputs.
     Clear {
@@ -245,6 +276,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, configure, or preview GPU-accelerated wallpaper transitions.
+    Transition {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<TransitionCommand>,
+    },
     /// Force-pause all outputs.
     Pause,
     /// Resume automatic compositor-driven scheduling.
@@ -262,6 +300,56 @@ enum MatugenAction {
     Enable,
     Disable,
     Set,
+}
+
+#[derive(Debug, Subcommand)]
+enum TransitionCommand {
+    /// Update the persistent wallpaper transition configuration.
+    Set {
+        /// Transition style (none, crossfade, wipe, ripple, vitrail-prism, ink-draw, spinning-slats, tile-relay, glitch, sand-flow, random).
+        kind: TransitionKind,
+        /// Duration in milliseconds (100..=3000).
+        #[arg(long)]
+        duration: Option<u32>,
+        /// Easing curve (linear, ease-out-cubic, ease-in-out-cubic, ease-out-expo).
+        #[arg(long)]
+        easing: Option<TransitionEasing>,
+        /// Direction angle in degrees (0..360).
+        #[arg(long, allow_hyphen_values = true)]
+        angle: Option<f32>,
+        /// Origin mode (cursor, center).
+        #[arg(long)]
+        origin: Option<TransitionOriginMode>,
+        /// Explicitly enable or disable transitions.
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger an instant GPU transition preview on active outputs without changing active.toml or Matugen.
+    Preview {
+        #[arg(long, default_value = "all")]
+        output: String,
+        /// Optional transition style to preview instead of the saved style.
+        #[arg(long)]
+        kind: Option<TransitionKind>,
+        /// Optional duration in milliseconds (100..=3000).
+        #[arg(long)]
+        duration: Option<u32>,
+        /// Optional easing curve.
+        #[arg(long)]
+        easing: Option<TransitionEasing>,
+        /// Optional direction angle in degrees.
+        #[arg(long, allow_hyphen_values = true)]
+        angle: Option<f32>,
+        /// Optional origin mode (cursor, center).
+        #[arg(long)]
+        origin: Option<TransitionOriginMode>,
+    },
+    /// Enable GPU wallpaper transitions using the saved style.
+    Enable,
+    /// Disable GPU wallpaper transitions (instant cut).
+    Disable,
 }
 
 #[derive(Debug, Subcommand)]
@@ -368,6 +456,16 @@ fn main() -> Result<()> {
                         q.free_vram_on_fullscreen,
                         q.free_vram_delay_secs
                     );
+                    let tr = &status.transition;
+                    println!(
+                        "transition: enabled={} kind={} duration={}ms easing={} angle={:.0}deg origin={}",
+                        tr.enabled,
+                        tr.kind,
+                        tr.duration_ms,
+                        tr.easing,
+                        tr.angle_deg,
+                        tr.origin_mode
+                    );
                     for out in &status.outputs {
                         let extra = match &out.video_backend {
                             Some(dec) => format!(" | video={dec}/{}", out.presentation_path),
@@ -419,6 +517,11 @@ fn main() -> Result<()> {
             clear_quality_override,
             primary_hex,
             accent_hex,
+            transition,
+            duration,
+            easing,
+            angle,
+            origin,
         } => {
             let status = match send_request(&socket, &Request::GetStatus)? {
                 Response::Status(s) => s,
@@ -600,7 +703,16 @@ fn main() -> Result<()> {
                 }
             }
 
-            match send_request(&socket, &Request::SetOutput { target, assignment })? {
+            let transition_override =
+                build_transition_override(transition, duration, easing, angle, origin);
+            match send_request(
+                &socket,
+                &Request::SetOutput {
+                    target,
+                    assignment,
+                    transition: transition_override,
+                },
+            )? {
                 Response::Ack => println!("Updated wallpaper configuration"),
                 Response::Error { message } => bail!("{message}"),
                 other => bail!("unexpected response: {other:?}"),
@@ -710,6 +822,11 @@ fn main() -> Result<()> {
             quality,
             db,
             thumbs_dir,
+            transition,
+            duration,
+            easing,
+            angle,
+            origin,
         } => {
             let direct_path = PathBuf::from(&item);
             let is_html_file = direct_path.is_file()
@@ -846,7 +963,16 @@ fn main() -> Result<()> {
                 quality_override: quality,
             };
 
-            match send_request(&socket, &Request::SetOutput { target, assignment })? {
+            let transition_override =
+                build_transition_override(transition, duration, easing, angle, origin);
+            match send_request(
+                &socket,
+                &Request::SetOutput {
+                    target,
+                    assignment,
+                    transition: transition_override,
+                },
+            )? {
                 Response::Ack => println!("Applied {label}"),
                 Response::Error { message } => bail!("{message}"),
                 other => bail!("unexpected response: {other:?}"),
@@ -934,6 +1060,7 @@ fn main() -> Result<()> {
                     &Request::SetOutput {
                         target: OutputTarget::Output(out.name.clone()),
                         assignment,
+                        transition: None,
                     },
                 )? {
                     Response::Ack => println!(
@@ -1334,6 +1461,174 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Transition { json, action } => {
+            let current = match send_request(&socket, &Request::GetTransitionConfig)? {
+                Response::TransitionConfig(cfg) => cfg,
+                Response::Error { message } => bail!("{message}"),
+                other => bail!("unexpected response: {other:?}"),
+            };
+
+            match action {
+                None => {
+                    if json {
+                        let available: Vec<serde_json::Value> = TransitionKind::ALL
+                            .iter()
+                            .map(|k| {
+                                serde_json::json!({
+                                    "id": k.to_string(),
+                                    "label": k.display_name(),
+                                    "description": k.short_description(),
+                                })
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "config": current,
+                                "available": available,
+                            }))?
+                        );
+                    } else {
+                        print_transition_config(&current);
+                        println!("\nAvailable transitions:");
+                        for kind in TransitionKind::ALL {
+                            let marker = if kind == current.kind { "*" } else { " " };
+                            println!(
+                                "  {marker} {:<15} {:<16} - {}",
+                                kind.to_string(),
+                                kind.display_name(),
+                                kind.short_description()
+                            );
+                        }
+                    }
+                }
+                Some(TransitionCommand::Set {
+                    kind,
+                    duration,
+                    easing,
+                    angle,
+                    origin,
+                    enabled,
+                    json: sub_json,
+                }) => {
+                    let mut next = current;
+                    next.kind = kind;
+                    next.enabled = enabled.unwrap_or(kind != TransitionKind::None);
+                    if let Some(ms) = duration {
+                        next.duration_ms = ms;
+                    }
+                    if let Some(e) = easing {
+                        next.easing = e;
+                    }
+                    if let Some(a) = angle {
+                        next.angle_deg = a;
+                    }
+                    if let Some(o) = origin {
+                        next.origin_mode = o;
+                    }
+                    let next = next.sanitized();
+                    match send_request(
+                        &socket,
+                        &Request::SetTransitionConfig {
+                            transition: next.clone(),
+                        },
+                    )? {
+                        Response::Ack => {
+                            if json || sub_json {
+                                println!("{}", serde_json::to_string_pretty(&next)?);
+                            } else {
+                                println!("Updated transition configuration:");
+                                print_transition_config(&next);
+                            }
+                        }
+                        Response::Error { message } => bail!("{message}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+                Some(TransitionCommand::Preview {
+                    output,
+                    kind,
+                    duration,
+                    easing,
+                    angle,
+                    origin,
+                }) => {
+                    let target = if output.eq_ignore_ascii_case("all") {
+                        OutputTarget::All
+                    } else {
+                        OutputTarget::Output(output)
+                    };
+                    let mut cfg = current;
+                    if let Some(k) = kind {
+                        cfg.kind = k;
+                    }
+                    if let Some(ms) = duration {
+                        cfg.duration_ms = ms;
+                    }
+                    if let Some(e) = easing {
+                        cfg.easing = e;
+                    }
+                    if let Some(a) = angle {
+                        cfg.angle_deg = a;
+                    }
+                    if let Some(o) = origin {
+                        cfg.origin_mode = o;
+                    }
+                    cfg.enabled = cfg.kind != TransitionKind::None;
+                    let cfg = cfg.sanitized();
+                    match send_request(
+                        &socket,
+                        &Request::PreviewTransition {
+                            target,
+                            transition: Some(cfg.clone()),
+                        },
+                    )? {
+                        Response::Ack => println!(
+                            "Previewed transition: {} ({}ms, {}, origin={})",
+                            cfg.kind, cfg.duration_ms, cfg.easing, cfg.origin_mode
+                        ),
+                        Response::Error { message } => bail!("{message}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+                Some(TransitionCommand::Enable) => {
+                    let mut next = current;
+                    next.enabled = true;
+                    if next.kind == TransitionKind::None {
+                        next.kind = TransitionKind::VitrailPrism;
+                    }
+                    let next = next.sanitized();
+                    match send_request(
+                        &socket,
+                        &Request::SetTransitionConfig {
+                            transition: next.clone(),
+                        },
+                    )? {
+                        Response::Ack => {
+                            println!("Enabled transitions:");
+                            print_transition_config(&next);
+                        }
+                        Response::Error { message } => bail!("{message}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+                Some(TransitionCommand::Disable) => {
+                    let mut next = current;
+                    next.enabled = false;
+                    let next = next.sanitized();
+                    match send_request(
+                        &socket,
+                        &Request::SetTransitionConfig {
+                            transition: next.clone(),
+                        },
+                    )? {
+                        Response::Ack => println!("Disabled wallpaper transitions (instant cut)."),
+                        Response::Error { message } => bail!("{message}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+            }
+        }
         Command::Pause => {
             match send_request(&socket, &Request::SetGlobalOverride { paused: Some(true) })? {
                 Response::Ack => println!("Paused all outputs"),
@@ -1361,6 +1656,44 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn build_transition_override(
+    kind: Option<TransitionKind>,
+    duration_ms: Option<u32>,
+    easing: Option<TransitionEasing>,
+    angle_deg: Option<f32>,
+    origin_mode: Option<TransitionOriginMode>,
+) -> Option<TransitionOverride> {
+    if kind.is_none()
+        && duration_ms.is_none()
+        && easing.is_none()
+        && angle_deg.is_none()
+        && origin_mode.is_none()
+    {
+        return None;
+    }
+    Some(TransitionOverride {
+        kind,
+        duration_ms,
+        easing,
+        angle_deg,
+        origin_mode,
+    })
+}
+
+fn print_transition_config(cfg: &TransitionConfig) {
+    println!(
+        "transition: enabled={} kind={} ({}) duration={}ms easing={} ({}) angle={:.0}deg origin={}",
+        cfg.enabled,
+        cfg.kind,
+        cfg.kind.display_name(),
+        cfg.duration_ms,
+        cfg.easing,
+        cfg.easing.display_name(),
+        cfg.angle_deg,
+        cfg.origin_mode,
+    );
 }
 
 fn print_matugen_summary(

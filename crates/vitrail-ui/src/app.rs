@@ -1521,6 +1521,7 @@ impl VitrailApp {
             Request::SetOutput {
                 target: self.selected_target.clone(),
                 assignment: self.editing_assignment.clone(),
+                transition: None,
             },
         );
     }
@@ -1531,6 +1532,23 @@ impl VitrailApp {
 
     pub(crate) fn push_quality(&self, quality: QualityConfig) {
         send_command_async(self.socket_path.clone(), Request::SetQuality { quality });
+    }
+
+    pub(crate) fn push_transition(&self, transition: vitrail_proto::TransitionConfig) {
+        send_command_async(
+            self.socket_path.clone(),
+            Request::SetTransitionConfig { transition },
+        );
+    }
+
+    pub(crate) fn preview_transition(&self, transition: Option<vitrail_proto::TransitionConfig>) {
+        send_command_async(
+            self.socket_path.clone(),
+            Request::PreviewTransition {
+                target: self.selected_target.clone(),
+                transition,
+            },
+        );
     }
 
     pub(crate) fn push_matugen(&self, matugen: vitrail_proto::MatugenConfig) {
@@ -2079,6 +2097,11 @@ impl Render for VitrailApp {
             .as_ref()
             .map(|s| s.quality.clone())
             .unwrap_or_default();
+        let transition = self
+            .status
+            .as_ref()
+            .map(|s| s.transition.clone())
+            .unwrap_or_default();
         let matugen = self
             .status
             .as_ref()
@@ -2101,8 +2124,16 @@ impl Render for VitrailApp {
                 self.render_library_zone(window, cx).into_any_element()
             }
             ActiveTab::Workshop => self.render_workshop_tab(window, cx).into_any_element(),
-            ActiveTab::Rules => render_rules_tab(self, rules, quality, matugen, matugen_status, cx)
-                .into_any_element(),
+            ActiveTab::Rules => render_rules_tab(
+                self,
+                rules,
+                quality,
+                transition,
+                matugen,
+                matugen_status,
+                cx,
+            )
+            .into_any_element(),
             ActiveTab::Playlists => render_playlists_tab(self, cx).into_any_element(),
         };
 

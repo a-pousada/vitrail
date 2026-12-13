@@ -1,6 +1,6 @@
 use crate::{
     MatugenConfig, OutputAssignment, PauseRules, PlaylistConfig, QualityConfig, QualityPreset,
-    ScenePropertyValue,
+    ScenePropertyValue, TransitionConfig,
 };
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,7 @@ pub struct ActiveConfig {
     pub rules: PauseRules,
     pub quality: QualityConfig,
     pub matugen: MatugenConfig,
+    pub transition: TransitionConfig,
     pub default_assignment: OutputAssignment,
     pub per_output: BTreeMap<String, OutputAssignment>,
     pub playlists: PlaylistConfig,
@@ -91,6 +92,7 @@ impl ActiveConfig {
         })?;
         parsed.quality = parsed.quality.sanitized();
         parsed.matugen = parsed.matugen.sanitized();
+        parsed.transition = parsed.transition.sanitized();
         parsed.default_assignment = parsed.default_assignment.sanitized();
         for assignment in parsed.per_output.values_mut() {
             *assignment = assignment.clone().sanitized();

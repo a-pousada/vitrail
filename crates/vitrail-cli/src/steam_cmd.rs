@@ -420,7 +420,14 @@ pub fn handle_steam_command(action: SteamCommand, socket: &Path) -> Result<()> {
                     span_region: None,
                     quality_override: None,
                 };
-                match send_request(socket, &Request::SetOutput { target, assignment })? {
+                match send_request(
+                    socket,
+                    &Request::SetOutput {
+                        target,
+                        assignment,
+                        transition: None,
+                    },
+                )? {
                     Response::Ack => println!("Applied '{}' to daemon.", entry.title),
                     Response::Error { message } => bail!("{message}"),
                     other => bail!("unexpected response: {other:?}"),

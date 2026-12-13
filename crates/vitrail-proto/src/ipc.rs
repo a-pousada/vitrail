@@ -1,6 +1,6 @@
 use crate::{
     DaemonStatus, MatugenConfig, OutputAssignment, OutputTarget, PauseRules, PlaylistConfig,
-    QualityConfig,
+    QualityConfig, TransitionConfig, TransitionOverride,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -29,6 +29,8 @@ pub enum Request {
     SetOutput {
         target: OutputTarget,
         assignment: OutputAssignment,
+        #[serde(default)]
+        transition: Option<TransitionOverride>,
     },
     ClearOutput {
         target: OutputTarget,
@@ -47,6 +49,15 @@ pub enum Request {
         output: Option<String>,
         #[serde(default)]
         force: bool,
+    },
+    GetTransitionConfig,
+    SetTransitionConfig {
+        transition: TransitionConfig,
+    },
+    PreviewTransition {
+        target: OutputTarget,
+        #[serde(default)]
+        transition: Option<TransitionConfig>,
     },
     SetGlobalOverride {
         paused: Option<bool>,
@@ -80,6 +91,7 @@ pub enum DaemonEvent {
 pub enum Response {
     Pong,
     Status(DaemonStatus),
+    TransitionConfig(TransitionConfig),
     Ack,
     Error { message: String },
     Event(DaemonEvent),

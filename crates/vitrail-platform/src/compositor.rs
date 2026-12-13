@@ -80,6 +80,15 @@ impl CompositorPolicySource for ActiveCompositor {
             Self::WaylandGeneric { .. } | Self::X11Generic { .. } => None,
         }
     }
+
+    fn query_cursor_inside_output(&self, output_name: &str) -> Option<[f32; 2]> {
+        match self {
+            Self::Hyprland(h) => h.query_cursor_inside_output(output_name),
+            Self::Sway(s) => s.query_cursor_inside_output(output_name),
+            Self::Niri(n) => n.query_cursor_inside_output(output_name),
+            Self::WaylandGeneric { .. } | Self::X11Generic { .. } => None,
+        }
+    }
 }
 
 /// Infers a clean human-readable compositor/desktop label from standard XDG env vars.

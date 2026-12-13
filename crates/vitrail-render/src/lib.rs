@@ -9,6 +9,7 @@ pub mod scene_audio;
 pub mod scenescript;
 pub mod surface;
 pub mod text;
+pub mod transition;
 pub mod video;
 pub mod vk_video;
 
@@ -20,6 +21,7 @@ pub use procedural::ProceduralWallpaper;
 pub use scene::SceneWallpaper;
 pub use scene_audio::SharedSceneAudioPool;
 pub use surface::OutputGpuSurface;
+pub use transition::{ActiveTransition, create_transition_texture};
 pub use video::{SharedVideoPool, VideoWallpaper, extract_video_first_frame_rgb};
 
 use anyhow::Result;
@@ -74,6 +76,12 @@ pub trait WallpaperInstance: Send {
     /// Procedural wallpapers always return `true` (animating at monitor VSync);
     /// video wallpapers return `true` only when a new decoded PTS frame arrives or
     /// parameters/surface size changed, avoiding redundant 180 Hz passes for 30/60 FPS videos.
+    /// Returns `true` once this wallpaper has decoded/prepared at least one real frame
+    /// (used to avoid starting GPU transitions over a black video frame 0).
+    fn has_initial_frame(&self) -> bool {
+        true
+    }
+
     fn poll_frame_ready(&mut self, _dt: Duration) -> bool {
         true
     }

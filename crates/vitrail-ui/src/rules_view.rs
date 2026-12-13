@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_proto::{
     MatugenConfig, MatugenMode, MatugenRuntimeStatus, MatugenScheme, MatugenSource, PauseRules,
-    ProceduralPreset, QualityConfig, QualityPreset, WallpaperSpec,
+    ProceduralPreset, QualityConfig, QualityPreset, TransitionConfig, TransitionEasing,
+    TransitionKind, TransitionOriginMode, WallpaperSpec,
 };
 
 struct ColorThemePreset {
@@ -44,12 +45,13 @@ const COLOR_THEMES: [ColorThemePreset; 4] = [
     },
 ];
 
-/// Renders the `Rules` tab (Wallpaper Quality + Hyprland & Power Policy + Matugen Theme Sync +
-/// Procedural Shader Studio) aligned with Vitrail's obsidian dark-glass theme.
+/// Renders the `Rules` tab (Wallpaper Quality + GPU Transitions + Hyprland & Power Policy +
+/// Matugen Theme Sync + Procedural Shader Studio) aligned with Vitrail's obsidian dark-glass theme.
 pub fn render_rules_tab(
     app: &VitrailApp,
     rules: PauseRules,
     quality: QualityConfig,
+    transition: TransitionConfig,
     matugen: MatugenConfig,
     matugen_status: MatugenRuntimeStatus,
     cx: &mut Context<VitrailApp>,
@@ -874,6 +876,7 @@ pub fn render_rules_tab(
                 .child(scale_segmented),
         );
 
+    let transitions_card = build_transitions_card(transition, cx);
     let matugen_card = build_matugen_card(app, matugen, matugen_status, cx);
 
     let procedural_card = div()
@@ -1001,12 +1004,368 @@ pub fn render_rules_tab(
                                 ),
                         )
                         .child(quality_card)
+                        .child(transitions_card)
                         .child(policy_card)
                         .child(matugen_card)
                         .child(procedural_card),
                 ),
         )
         .vertical_scrollbar(&app.rules_scroll)
+}
+
+fn build_transitions_card(
+    transition: TransitionConfig,
+    cx: &mut Context<VitrailApp>,
+) -> impl IntoElement + use<> {
+    let app_for_toggle = cx.entity().clone();
+    let tr_for_toggle = transition.clone();
+
+    let mut style_chips = div().h_flex().flex_wrap().gap_2();
+    for kind in TransitionKind::ALL {
+        let is_selected = transition.kind == kind;
+        let app_for_kind = cx.entity().clone();
+        let tr_for_kind = transition.clone();
+        let chip = VitrailButton::new(
+            SharedString::from(format!("rules-transition-kind-{kind}")),
+            kind.display_name(),
+        )
+        .variant(if is_selected {
+            ButtonVariant::Accent
+        } else {
+            ButtonVariant::Secondary
+        })
+        .size(ButtonSize::Sm)
+        .tooltip(kind.short_description())
+        .on_click(move |_, _, cx| {
+            let mut next = tr_for_kind.clone();
+            next.kind = kind;
+            next.enabled = kind != TransitionKind::None;
+            app_for_kind.update(cx, |this, cx| {
+                this.push_transition(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+        style_chips = style_chips.child(chip);
+    }
+
+    let app_for_duration = cx.entity().clone();
+    let tr_for_duration = transition.clone();
+    let duration_presets: [u32; 5] = [300, 500, 800, 1200, 2000];
+    let current_duration = duration_presets
+        .iter()
+        .copied()
+        .min_by_key(|d| d.abs_diff(transition.duration_ms))
+        .unwrap_or(800);
+    let duration_items = duration_presets
+        .into_iter()
+        .map(|ms| SegmentedItem {
+            id: SharedString::from(format!("rules-transition-dur-{ms}")),
+            value: ms,
+            label: SharedString::from(format!("{ms}ms")),
+            icon: None,
+        })
+        .collect();
+    let duration_segmented =
+        primitives::segmented_control(duration_items, &current_duration, 26.0, move |ms, _, cx| {
+            let mut next = tr_for_duration.clone();
+            next.duration_ms = ms;
+            app_for_duration.update(cx, |this, cx| {
+                this.push_transition(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+
+    let app_for_easing = cx.entity().clone();
+    let tr_for_easing = transition.clone();
+    let easing_items = TransitionEasing::ALL
+        .into_iter()
+        .map(|easing| SegmentedItem {
+            id: SharedString::from(format!("rules-transition-easing-{easing}")),
+            value: easing,
+            label: SharedString::from(easing.display_name()),
+            icon: None,
+        })
+        .collect();
+    let easing_segmented = primitives::segmented_control(
+        easing_items,
+        &transition.easing,
+        26.0,
+        move |easing, _, cx| {
+            let mut next = tr_for_easing.clone();
+            next.easing = easing;
+            app_for_easing.update(cx, |this, cx| {
+                this.push_transition(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_origin = cx.entity().clone();
+    let tr_for_origin = transition.clone();
+    let origin_items = TransitionOriginMode::ALL
+        .into_iter()
+        .map(|mode| SegmentedItem {
+            id: SharedString::from(format!("rules-transition-origin-{mode}")),
+            value: mode,
+            label: SharedString::from(mode.display_name()),
+            icon: None,
+        })
+        .collect();
+    let origin_segmented = primitives::segmented_control(
+        origin_items,
+        &transition.origin_mode,
+        26.0,
+        move |mode, _, cx| {
+            let mut next = tr_for_origin.clone();
+            next.origin_mode = mode;
+            app_for_origin.update(cx, |this, cx| {
+                this.push_transition(next.clone().sanitized());
+                cx.notify();
+            });
+        },
+    );
+
+    let app_for_angle = cx.entity().clone();
+    let tr_for_angle = transition.clone();
+    let angle_presets: [i32; 4] = [0, 45, 90, 180];
+    let norm_angle = transition.angle_deg.rem_euclid(360.0).round() as i32;
+    let current_angle = angle_presets
+        .iter()
+        .copied()
+        .min_by_key(|a| (a - norm_angle).abs())
+        .unwrap_or(0);
+    let angle_items = [
+        (0i32, "0 deg"),
+        (45, "45 deg"),
+        (90, "90 deg"),
+        (180, "180 deg"),
+    ]
+    .into_iter()
+    .map(|(deg, label)| SegmentedItem {
+        id: SharedString::from(format!("rules-transition-angle-{deg}")),
+        value: deg,
+        label: SharedString::from(label),
+        icon: None,
+    })
+    .collect();
+    let angle_segmented =
+        primitives::segmented_control(angle_items, &current_angle, 26.0, move |deg, _, cx| {
+            let mut next = tr_for_angle.clone();
+            next.angle_deg = deg as f32;
+            app_for_angle.update(cx, |this, cx| {
+                this.push_transition(next.clone().sanitized());
+                cx.notify();
+            });
+        });
+
+    let app_for_preview = cx.entity().clone();
+    let tr_for_preview = transition.clone();
+    let preview_disabled = transition.kind == TransitionKind::None;
+    let summary = format!(
+        "{} | {}ms | {} | origin: {}",
+        transition.kind.display_name(),
+        transition.duration_ms,
+        transition.easing.display_name(),
+        transition.origin_mode.display_name(),
+    );
+
+    div()
+        .v_flex()
+        .gap_4()
+        .p_5()
+        .rounded(px(theme::RADIUS_CARD))
+        .bg(theme::bg_rail())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .child(primitives::section_header(
+            "TRANSITIONS",
+            Some(LucideIcon::Sparkles),
+            None,
+            None,
+        ))
+        .child(rule_switch_row(
+            "rules-transition-enabled",
+            "Enable GPU Transitions",
+            "Animate clean-room WGSL shader transitions on wallpaper changes (0 MiB retained at idle).",
+            transition.enabled,
+            move |checked, _, cx| {
+                let mut next = tr_for_toggle.clone();
+                next.enabled = *checked;
+                if *checked && next.kind == TransitionKind::None {
+                    next.kind = TransitionKind::VitrailPrism;
+                }
+                app_for_toggle.update(cx, |this, cx| {
+                    this.push_transition(next.clone().sanitized());
+                    cx.notify();
+                });
+            },
+        ))
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_primary())
+                        .child("Transition Style"),
+                )
+                .child(style_chips)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(transition.kind.short_description()),
+                ),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Duration"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Total animation length after destination frame is ready."),
+                        ),
+                )
+                .child(duration_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Easing Curve"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Motion timing curve applied to transition progress."),
+                        ),
+                )
+                .child(easing_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Origin Point"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Start radial effects from cursor position on each monitor or screen center."),
+                        ),
+                )
+                .child(origin_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child("Direction Angle"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Sweep axis for directional effects (Wipe, Prism, Slats, Relay)."),
+                        ),
+                )
+                .child(angle_segmented),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate()
+                        .child(summary),
+                )
+                .child(
+                    VitrailButton::new("rules-transition-preview", "Preview")
+                        .variant(ButtonVariant::Primary)
+                        .size(ButtonSize::Sm)
+                        .icon(LucideIcon::Play)
+                        .disabled(preview_disabled)
+                        .tooltip("Play a live GPU transition preview without modifying active.toml or Matugen")
+                        .on_click(move |_, _, cx| {
+                            app_for_preview.update(cx, |this, cx| {
+                                this.preview_transition(Some(tr_for_preview.clone()));
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
 }
 
 fn build_matugen_card(

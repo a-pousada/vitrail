@@ -223,6 +223,27 @@ impl HyprlandSnapshot {
         let v = ((cursor.y - mon.y) as f32 / logical_h).clamp(0.0, 1.0);
         Some([u, v])
     }
+
+    /// Normalizes a global Hyprland cursor coordinate to `[0.0..=1.0; 2]` for `output_name`,
+    /// returning `None` when the cursor is outside that monitor's bounds.
+    pub fn normalize_cursor_strict(
+        &self,
+        output_name: &str,
+        cursor: HyprCursorPos,
+    ) -> Option<[f32; 2]> {
+        let mon = self.monitors.get(output_name)?;
+        let (logical_w, logical_h) = mon.logical_dimensions();
+        if logical_w <= 0.0 || logical_h <= 0.0 {
+            return None;
+        }
+        let u = (cursor.x - mon.x) as f32 / logical_w;
+        let v = (cursor.y - mon.y) as f32 / logical_h;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            Some([u, v])
+        } else {
+            None
+        }
+    }
 }
 
 pub fn query_hyprland_raw(command_socket: &Path, cmd: &str) -> Result<String> {
@@ -319,20 +340,28 @@ impl CompositorPolicySource for HyprlandPolicyState {
     }
 
     fn query_cursor_normalized(&self, output_name: &str) -> Option<[f32; 2]> {
-        let ep = self.endpoints.as_ref()?;
-        let cursor = {
-            let mut guard = self.cursor_cache.lock();
-            if let Some((at, ref pos)) = *guard
-                && at.elapsed() < Duration::from_millis(14)
-            {
-                pos.clone()
-            } else {
-                let fresh = query_cursor_pos(&ep.command_socket).ok()?;
-                *guard = Some((Instant::now(), fresh.clone()));
-                fresh
-            }
-        };
+        let cursor = self.cached_cursor_pos()?;
         self.snapshot.normalize_cursor(output_name, cursor)
+    }
+
+    fn query_cursor_inside_output(&self, output_name: &str) -> Option<[f32; 2]> {
+        let cursor = self.cached_cursor_pos()?;
+        self.snapshot.normalize_cursor_strict(output_name, cursor)
+    }
+}
+
+impl HyprlandPolicyState {
+    fn cached_cursor_pos(&self) -> Option<HyprCursorPos> {
+        let ep = self.endpoints.as_ref()?;
+        let mut guard = self.cursor_cache.lock();
+        if let Some((at, ref pos)) = *guard
+            && at.elapsed() < Duration::from_millis(14)
+        {
+            return Some(pos.clone());
+        }
+        let fresh = query_cursor_pos(&ep.command_socket).ok()?;
+        *guard = Some((Instant::now(), fresh.clone()));
+        Some(fresh)
     }
 }
 

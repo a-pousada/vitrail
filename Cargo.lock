@@ -8878,6 +8878,7 @@ dependencies = [
  "libc",
  "libpulse-binding",
  "libpulse-simple-binding",
+ "naga",
  "parking_lot",
  "pkg-config",
  "pollster",

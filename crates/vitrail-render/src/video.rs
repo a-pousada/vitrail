@@ -1930,6 +1930,10 @@ impl WallpaperInstance for VideoWallpaper {
         self.stream.shared.control_cvar.notify_all();
     }
 
+    fn has_initial_frame(&self) -> bool {
+        self.stream.latest_frame().is_some()
+    }
+
     fn poll_frame_ready(&mut self, _dt: Duration) -> bool {
         self.dirty_params || self.stream.frame_seq() != self.rendered_seq
     }

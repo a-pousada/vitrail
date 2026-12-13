@@ -86,4 +86,10 @@ pub trait CompositorPolicySource {
     /// Must only be invoked when the active wallpaper requires pointer input and direct Wayland
     /// pointer focus is not held on the background surface.
     fn query_cursor_normalized(&self, output_name: &str) -> Option<[f32; 2]>;
+
+    /// Like `query_cursor_normalized`, but returns `None` when the global cursor lies outside
+    /// `output_name`'s logical bounds instead of clamping to the monitor edge.
+    fn query_cursor_inside_output(&self, _output_name: &str) -> Option<[f32; 2]> {
+        None
+    }
 }

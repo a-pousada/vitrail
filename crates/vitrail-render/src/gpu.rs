@@ -1,4 +1,5 @@
 use crate::bc3_compress::Bc3GpuEncoder;
+use crate::transition::{SharedTransitionPipeline, TransitionShaderKey};
 use crate::vk_video::{VulkanVideoBridge, try_open_shared_vulkan_video_device};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -204,6 +205,8 @@ pub struct GpuContext {
     bc3_encoder: OnceLock<Bc3GpuEncoder>,
     scene_textures: Mutex<HashMap<SceneTextureCacheKey, Weak<SharedGpuTexture>>>,
     effect_pipelines: Mutex<HashMap<EffectPipelineCacheKey, Weak<SharedEffectPipeline>>>,
+    transition_pipelines:
+        Mutex<HashMap<(TransitionShaderKey, wgpu::TextureFormat), Weak<SharedTransitionPipeline>>>,
 }
 
 impl Drop for GpuContext {
@@ -295,12 +298,36 @@ impl GpuContext {
         }
     }
 
-    /// Drops expired `Weak` entries from the GPU scene texture and effect pipeline caches.
+    pub fn get_cached_transition_pipeline(
+        &self,
+        key: TransitionShaderKey,
+        format: wgpu::TextureFormat,
+    ) -> Option<Arc<SharedTransitionPipeline>> {
+        let guard = self.transition_pipelines.lock().ok()?;
+        guard.get(&(key, format)).and_then(Weak::upgrade)
+    }
+
+    pub fn cache_transition_pipeline(
+        &self,
+        key: TransitionShaderKey,
+        format: wgpu::TextureFormat,
+        pipe: &Arc<SharedTransitionPipeline>,
+    ) {
+        if let Ok(mut guard) = self.transition_pipelines.lock() {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            guard.insert((key, format), Arc::downgrade(pipe));
+        }
+    }
+
+    /// Drops expired `Weak` entries from the GPU scene texture, effect pipeline, and transition caches.
     pub fn prune_dead_caches(&self) {
         if let Ok(mut guard) = self.scene_textures.lock() {
             guard.retain(|_, weak| weak.strong_count() > 0);
         }
         if let Ok(mut guard) = self.effect_pipelines.lock() {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Ok(mut guard) = self.transition_pipelines.lock() {
             guard.retain(|_, weak| weak.strong_count() > 0);
         }
     }
@@ -402,6 +429,7 @@ impl GpuContext {
             bc3_encoder: OnceLock::new(),
             scene_textures: Mutex::new(HashMap::new()),
             effect_pipelines: Mutex::new(HashMap::new()),
+            transition_pipelines: Mutex::new(HashMap::new()),
         })
     }
 }

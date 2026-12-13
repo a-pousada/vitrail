@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 use vitrail_platform::audio_monitor::spawn_audio_activity_monitor;
 use vitrail_platform::compositor::ActiveCompositor;
@@ -34,13 +34,13 @@ use vitrail_platform::{CompositorPolicySource, OutputMetrics, PlatformEvent};
 use vitrail_proto::{
     ActiveConfig, CursorTrackingMode, DaemonEvent, DaemonStatus, MatugenRuntimeStatus,
     OutputAssignment, OutputPowerPolicy, OutputStatus, OutputTarget, PauseRules, QualityConfig,
-    Request, Response, WallpaperSpec, default_config_path, default_socket_path, read_frame,
-    send_request, write_frame,
+    Request, Response, TransitionConfig, TransitionKind, TransitionOriginMode, TransitionOverride,
+    WallpaperSpec, default_config_path, default_socket_path, read_frame, send_request, write_frame,
 };
 use vitrail_render::{
-    AudioMonitorLease, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface, ProceduralWallpaper,
-    SceneWallpaper, SharedVideoPool, VideoWallpaper, WallpaperInstance,
-    configure_vulkan_loader_env, trim_allocator_memory,
+    ActiveTransition, AudioMonitorLease, GpuContext, MediaPlaybackSnapshot, OutputGpuSurface,
+    ProceduralWallpaper, SceneWallpaper, SharedVideoPool, VideoWallpaper, WallpaperInstance,
+    configure_vulkan_loader_env, create_transition_texture, trim_allocator_memory,
 };
 use web_host::WebHelperController;
 
@@ -148,6 +148,14 @@ enum OutputRenderBackend {
     },
 }
 
+struct CapturedTransition {
+    from_tex: wgpu::Texture,
+    from_view: wgpu::TextureView,
+    origin: [f32; 2],
+    phys_size: [u32; 2],
+    format: wgpu::TextureFormat,
+}
+
 struct RenderOutput {
     backend: OutputRenderBackend,
     assignment: OutputAssignment,
@@ -161,12 +169,16 @@ struct RenderOutput {
     last_pointer: [f32; 2],
     cursor_tracking_mode: CursorTrackingMode,
     estimated_fps: f32,
+    transition: Option<ActiveTransition>,
 }
 
-fn spec_same_wgpu_kind(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
+fn spec_same_wgpu_source(a: &WallpaperSpec, b: &WallpaperSpec) -> bool {
     match (a, b) {
-        (WallpaperSpec::Procedural { .. }, WallpaperSpec::Procedural { .. }) => true,
-        (WallpaperSpec::Video { .. }, WallpaperSpec::Video { .. }) => true,
+        (
+            WallpaperSpec::Procedural { preset: pa, .. },
+            WallpaperSpec::Procedural { preset: pb, .. },
+        ) => pa == pb,
+        (WallpaperSpec::Video { path: pa, .. }, WallpaperSpec::Video { path: pb, .. }) => pa == pb,
         (WallpaperSpec::Scene { path: pa, .. }, WallpaperSpec::Scene { path: pb, .. }) => pa == pb,
         _ => false,
     }
@@ -255,6 +267,9 @@ struct DaemonState {
     matugen: MatugenWorker,
     matugen_status: MatugenRuntimeStatus,
     last_changed_output: Option<String>,
+    last_random_transition: Option<TransitionKind>,
+    transition_seed_counter: u64,
+    transition_reclaim_timer_scheduled: bool,
     running: bool,
     loop_handle: LoopHandle<'static, Self>,
 }
@@ -276,6 +291,113 @@ impl DaemonState {
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         }
         trim_allocator_memory();
+    }
+
+    fn next_transition_seed(&mut self) -> (u64, f32) {
+        self.transition_seed_counter = self.transition_seed_counter.wrapping_add(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        let raw = self
+            .transition_seed_counter
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ nanos;
+        let normalized = ((raw & 0xFFFF) as f32) / 65535.0;
+        (raw, normalized)
+    }
+
+    fn resolve_transition_origin(
+        &self,
+        key: &OutputKey,
+        output_name: &str,
+        mode: TransitionOriginMode,
+    ) -> [f32; 2] {
+        if mode == TransitionOriginMode::Center {
+            return [0.5, 0.5];
+        }
+        let (direct_inside, direct_norm) = self.display.direct_pointer(key);
+        if direct_inside {
+            return [
+                direct_norm[0].clamp(0.0, 1.0),
+                direct_norm[1].clamp(0.0, 1.0),
+            ];
+        }
+        if let Some(pos) = self.compositor.query_cursor_inside_output(output_name) {
+            return pos;
+        }
+        [0.5, 0.5]
+    }
+
+    fn capture_output_frame(
+        &mut self,
+        key: &OutputKey,
+        output_name: &str,
+        origin_mode: TransitionOriginMode,
+    ) -> Option<CapturedTransition> {
+        let origin = self.resolve_transition_origin(key, output_name, origin_mode);
+        let gpu = self.gpu.as_ref()?;
+        let ro = self.render_outputs.get_mut(key)?;
+        if ro.vram_unloaded_while_paused {
+            return None;
+        }
+        let OutputRenderBackend::Wgpu {
+            gpu_surface,
+            instance,
+        } = &mut ro.backend
+        else {
+            return None;
+        };
+
+        let phys = gpu_surface.size();
+        let format = gpu_surface.format();
+        if phys[0] == 0 || phys[1] == 0 {
+            return None;
+        }
+
+        let (from_tex, from_view) =
+            create_transition_texture(gpu, "vitrail-transition-from", phys, format);
+        let now = Instant::now();
+
+        // Guardrail #4: render and submit the `from_tex` capture command buffer BEFORE
+        // the caller releases the old wallpaper's GPU resources.
+        if let Some(prev_tr) = ro.transition.as_mut()
+            && prev_tr.matches_surface(phys, format)
+        {
+            prev_tr.render_composite(gpu, &from_view, now);
+        } else if let Err(err) = instance.render(gpu, &from_view, format, phys) {
+            warn!(%err, output = %output_name, "failed capturing from_tex for transition");
+            return None;
+        }
+
+        Some(CapturedTransition {
+            from_tex,
+            from_view,
+            origin,
+            phys_size: phys,
+            format,
+        })
+    }
+
+    fn schedule_post_transition_reclaim(&mut self) {
+        if self.transition_reclaim_timer_scheduled {
+            return;
+        }
+        self.transition_reclaim_timer_scheduled = true;
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(160)),
+            |_, _, state: &mut DaemonState| {
+                state.transition_reclaim_timer_scheduled = false;
+                if state
+                    .render_outputs
+                    .values()
+                    .all(|ro| ro.transition.is_none())
+                {
+                    state.reclaim_unused_memory();
+                }
+                TimeoutAction::Drop
+            },
+        );
     }
 
     fn effective_policy(&self, output_name: &str) -> OutputPowerPolicy {
@@ -418,6 +540,7 @@ impl DaemonState {
             global_paused_override: self.global_paused_override,
             rules: self.config.rules.clone(),
             quality: self.config.quality.clone(),
+            transition: self.config.transition.clone(),
             matugen: self.config.matugen.clone(),
             matugen_status: self.matugen_status.clone(),
             outputs,
@@ -542,6 +665,19 @@ impl DaemonState {
     }
 
     fn sync_output_surface(&mut self, key: &OutputKey) {
+        let fallback_cfg = TransitionConfig::default();
+        self.sync_output_surface_inner(key, None, None, &fallback_cfg, 0.0, false);
+    }
+
+    fn sync_output_surface_inner(
+        &mut self,
+        key: &OutputKey,
+        captured: Option<CapturedTransition>,
+        resolved_kind: Option<TransitionKind>,
+        transition_cfg: &TransitionConfig,
+        seed: f32,
+        switched_in_phase1: bool,
+    ) {
         if self.system_suspending {
             return;
         }
@@ -595,6 +731,7 @@ impl DaemonState {
             if let Some(mut old) = self.render_outputs.remove(key)
                 && let OutputRenderBackend::Wgpu { instance, .. } = &mut old.backend
             {
+                old.transition = None;
                 instance.release_gpu_resources();
             }
             if was_wgpu {
@@ -637,6 +774,7 @@ impl DaemonState {
                             last_pointer: [0.5, 0.5],
                             cursor_tracking_mode: CursorTrackingMode::Disabled,
                             estimated_fps: 0.0,
+                            transition: None,
                         },
                     );
                 }
@@ -672,8 +810,13 @@ impl DaemonState {
                 instance,
             } = &mut ro.backend
             {
-                if !spec_same_wgpu_kind(&ro.assignment.wallpaper, &assignment.wallpaper) {
-                    instance.release_gpu_resources();
+                if switched_in_phase1
+                    || !spec_same_wgpu_source(&ro.assignment.wallpaper, &assignment.wallpaper)
+                {
+                    if !switched_in_phase1 {
+                        ro.transition = None;
+                        instance.release_gpu_resources();
+                    }
                     *instance = create_wgpu_wallpaper_instance(
                         &assignment.wallpaper,
                         &self.video_pool,
@@ -681,7 +824,7 @@ impl DaemonState {
                         &eff_quality,
                     );
                     instance.update_media_state(&self.last_media);
-                    switched_wgpu_instance = true;
+                    switched_wgpu_instance = !switched_in_phase1;
                 } else {
                     instance.apply_spec(&assignment.wallpaper);
                     instance.apply_quality(&eff_quality);
@@ -690,6 +833,7 @@ impl DaemonState {
                 ro.policy = policy;
                 if paused {
                     ro.paused_since.get_or_insert_with(Instant::now);
+                    ro.transition = None;
                 } else {
                     ro.paused_since = None;
                     ro.vram_unloaded_while_paused = false;
@@ -698,6 +842,24 @@ impl DaemonState {
                 ro.force_redraw = true;
                 if let Some(gpu) = &self.gpu {
                     gpu_surface.resize(gpu, physical_size);
+                    if !paused
+                        && let (Some(cap), Some(kind)) = (captured, resolved_kind)
+                        && gpu_surface.size() == cap.phys_size
+                        && gpu_surface.format() == cap.format
+                    {
+                        ro.transition = ActiveTransition::new(
+                            gpu,
+                            cap.from_tex,
+                            cap.from_view,
+                            cap.format,
+                            cap.phys_size,
+                            kind,
+                            transition_cfg,
+                            cap.origin,
+                            seed,
+                            false,
+                        );
+                    }
                 }
             }
         } else {
@@ -758,6 +920,7 @@ impl DaemonState {
                     last_pointer: [0.5, 0.5],
                     cursor_tracking_mode: CursorTrackingMode::Disabled,
                     estimated_fps: 0.0,
+                    transition: None,
                 },
             );
         }
@@ -823,12 +986,14 @@ impl DaemonState {
             ro.paused_since.get_or_insert_with(Instant::now);
             ro.estimated_fps = 0.0;
             ro.cursor_tracking_mode = CursorTrackingMode::Disabled;
+            ro.transition = None;
             return;
         }
         ro.paused_since = None;
         if ro.vram_unloaded_while_paused {
             ro.vram_unloaded_while_paused = false;
             ro.force_redraw = true;
+            ro.transition = None;
         }
         instance.set_paused(false);
 
@@ -836,10 +1001,21 @@ impl DaemonState {
             return;
         }
 
+        let format = gpu_surface.format();
+        let phys = gpu_surface.size();
+        if ro
+            .transition
+            .as_ref()
+            .is_some_and(|t| !t.matches_surface(phys, format))
+        {
+            ro.transition = None;
+        }
+        let transition_active = ro.transition.is_some();
+
         let now = Instant::now();
         let dt_check = now.saturating_duration_since(ro.last_frame_at);
 
-        if !ro.force_redraw && !instance.poll_frame_ready(dt_check) {
+        if !transition_active && !ro.force_redraw && !instance.poll_frame_ready(dt_check) {
             if !ro.throttle_timer_scheduled {
                 ro.throttle_timer_scheduled = true;
                 let delay = instance
@@ -862,8 +1038,17 @@ impl DaemonState {
         ro.force_redraw = false;
 
         let quality_fps_cap = self.config.effective_quality_for(&ro.assignment).fps_cap;
-        if let Some(cap) =
-            Self::effective_fps_cap(new_policy, ro.assignment.fps_limit, quality_fps_cap)
+        let effective_cap =
+            Self::effective_fps_cap(new_policy, ro.assignment.fps_limit, quality_fps_cap).map(
+                |cap| {
+                    if transition_active && cap > 0 {
+                        cap.max(60)
+                    } else {
+                        cap
+                    }
+                },
+            );
+        if let Some(cap) = effective_cap
             && cap > 0
         {
             let min_interval = Duration::from_secs_f64(1.0 / (cap as f64));
@@ -961,7 +1146,21 @@ impl DaemonState {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let format = gpu_surface.format();
         let phys = gpu_surface.size();
-        if let Err(err) = instance.render(gpu, &view, format, phys) {
+        let mut transition_finished = false;
+        if let Some(tr) = ro.transition.as_mut() {
+            if let Err(err) = instance.render(gpu, tr.to_view(), format, phys) {
+                error!(%err, output = %metrics.name, "wallpaper render into transition target failed");
+                ro.transition = None;
+                drop(frame);
+                return;
+            }
+            // Guardrail #1: start animation clock AFTER the destination wallpaper finishes its
+            // first render (including cold 4K scene ensure_gpu() and video first frame).
+            let render_done_at = Instant::now();
+            tr.mark_destination_rendered(instance.has_initial_frame(), render_done_at);
+            tr.render_composite(gpu, &view, render_done_at);
+            transition_finished = tr.is_finished(render_done_at);
+        } else if let Err(err) = instance.render(gpu, &view, format, phys) {
             error!(%err, output = %metrics.name, "wallpaper render failed");
             drop(frame);
             return;
@@ -1000,6 +1199,12 @@ impl DaemonState {
             _ => {
                 gpu.queue.present(frame);
             }
+        }
+
+        if transition_finished {
+            ro.transition = None;
+            gpu.prune_dead_caches();
+            self.schedule_post_transition_reclaim();
         }
     }
 
@@ -1077,6 +1282,7 @@ impl DaemonState {
                 .is_some_and(|since| since.elapsed() >= delay)
                 && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
             {
+                ro.transition = None;
                 instance.release_gpu_resources();
                 ro.vram_unloaded_while_paused = true;
                 unloaded_any = true;
@@ -1158,9 +1364,109 @@ impl DaemonState {
     }
 
     fn apply_config_to_outputs(&mut self) {
+        self.apply_config_to_outputs_with_override(None);
+    }
+
+    fn apply_config_to_outputs_with_override(
+        &mut self,
+        transition_override: Option<TransitionOverride>,
+    ) {
         let keys = self.display.output_keys();
-        for key in keys {
-            self.sync_output_surface(&key);
+        let eff_transition = match transition_override {
+            Some(ov) => ov.apply_to(&self.config.transition),
+            None => self.config.transition.clone().sanitized(),
+        };
+
+        // Phase 1 (anti-VRAM double-peak): for EVERY output switching to a visually distinct
+        // Wgpu wallpaper, capture `from_tex` (submitting before drop per Guardrail #4), drop its
+        // old transition, release old GPU resources, and drop the old WallpaperInstance BEFORE
+        // loading any new wallpaper in Phase 2.
+        let mut captured: Vec<Option<CapturedTransition>> = (0..keys.len()).map(|_| None).collect();
+        let mut switched_flags: Vec<bool> = vec![false; keys.len()];
+        let mut any_switched = false;
+        let mut any_captured = false;
+
+        if !self.system_suspending {
+            for (idx, key) in keys.iter().enumerate() {
+                if !self.display.output_ready(key) {
+                    continue;
+                }
+                let Some(metrics) = self.display.output_metrics(key) else {
+                    continue;
+                };
+                let assignment = self
+                    .config
+                    .assignment_for(&metrics.name, &metrics.description);
+                if matches!(assignment.wallpaper, WallpaperSpec::Web { .. }) {
+                    continue;
+                }
+                let policy = self.effective_policy(&metrics.name);
+                let paused = matches!(
+                    policy,
+                    OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                );
+
+                let needs_switch = self.render_outputs.get(key).is_some_and(|ro| {
+                    matches!(ro.backend, OutputRenderBackend::Wgpu { .. })
+                        && !spec_same_wgpu_source(&ro.assignment.wallpaper, &assignment.wallpaper)
+                });
+                if !needs_switch {
+                    continue;
+                }
+
+                if eff_transition.is_active()
+                    && !paused
+                    && let Some(cap) =
+                        self.capture_output_frame(key, &metrics.name, eff_transition.origin_mode)
+                {
+                    captured[idx] = Some(cap);
+                    any_captured = true;
+                }
+
+                if let Some(ro) = self.render_outputs.get_mut(key)
+                    && let OutputRenderBackend::Wgpu { instance, .. } = &mut ro.backend
+                {
+                    ro.transition = None;
+                    instance.release_gpu_resources();
+                    // Drop the old Box<dyn WallpaperInstance> (and all its Arc<SharedGpuTexture> /
+                    // SharedVideoStream handles) immediately by swapping in a zero-allocation stub.
+                    *instance = Box::new(ProceduralWallpaper::from_spec(&WallpaperSpec::default()));
+                    switched_flags[idx] = true;
+                    any_switched = true;
+                }
+            }
+        }
+
+        // Single GPU poll + cache prune + malloc_trim BEFORE Phase 2 uploads any new wallpaper.
+        if any_switched {
+            self.reclaim_unused_memory();
+        }
+
+        // Phase 2: resolve one shared transition kind & seed for synchronized multi-monitor playback,
+        // create new wallpaper instances, and attach `ActiveTransition` where captured.
+        let (resolved_kind, seed_norm) = if any_captured {
+            let (raw_seed, seed_f) = self.next_transition_seed();
+            let kind = if eff_transition.kind == TransitionKind::Random {
+                let picked = TransitionKind::pick_random(self.last_random_transition, raw_seed);
+                self.last_random_transition = Some(picked);
+                picked
+            } else {
+                eff_transition.kind
+            };
+            (Some(kind), seed_f)
+        } else {
+            (None, 0.0)
+        };
+
+        for ((key, cap), switched) in keys.into_iter().zip(captured).zip(switched_flags) {
+            self.sync_output_surface_inner(
+                &key,
+                cap,
+                resolved_kind,
+                &eff_transition,
+                seed_norm,
+                switched,
+            );
         }
         self.refresh_all_policies();
     }
@@ -1302,7 +1608,11 @@ impl DaemonState {
         match request {
             Request::Ping => Response::Pong,
             Request::GetStatus => Response::Status(self.build_status()),
-            Request::SetOutput { target, assignment } => {
+            Request::SetOutput {
+                target,
+                assignment,
+                transition,
+            } => {
                 let sanitized = assignment.sanitized();
                 let bind_filter = match &target {
                     OutputTarget::All => {
@@ -1325,9 +1635,85 @@ impl DaemonState {
                 if let Err(err) = self.config.save_atomic(&self.config_path) {
                     warn!(%err, "failed to persist active.toml");
                 }
-                self.apply_config_to_outputs();
+                self.apply_config_to_outputs_with_override(transition);
                 self.reclaim_unused_memory();
                 self.notify_matugen_change(&target);
+                Response::Ack
+            }
+            Request::GetTransitionConfig => {
+                Response::TransitionConfig(self.config.transition.clone())
+            }
+            Request::SetTransitionConfig { transition } => {
+                self.config.transition = transition.sanitized();
+                if let Err(err) = self.config.save_atomic(&self.config_path) {
+                    warn!(%err, "failed to persist active.toml");
+                }
+                self.broadcast_status();
+                Response::Ack
+            }
+            Request::PreviewTransition { target, transition } => {
+                // Guardrail #3: PreviewTransition NEVER saves active.toml, NEVER triggers Matugen,
+                // and NEVER reloads the underlying wallpaper.
+                let preview_cfg = transition
+                    .unwrap_or_else(|| self.config.transition.clone())
+                    .sanitized();
+                if preview_cfg.kind == TransitionKind::None || self.system_suspending {
+                    return Response::Ack;
+                }
+                let (raw_seed, seed_f) = self.next_transition_seed();
+                let resolved_kind = if preview_cfg.kind == TransitionKind::Random {
+                    let picked = TransitionKind::pick_random(self.last_random_transition, raw_seed);
+                    self.last_random_transition = Some(picked);
+                    picked
+                } else {
+                    preview_cfg.kind
+                };
+
+                let keys = self.display.output_keys();
+                for key in keys {
+                    let Some(metrics) = self.display.output_metrics(&key) else {
+                        continue;
+                    };
+                    let matches_target = match &target {
+                        OutputTarget::All => true,
+                        OutputTarget::Output(name) => {
+                            metrics.name == *name || metrics.description == *name
+                        }
+                    };
+                    if !matches_target {
+                        continue;
+                    }
+                    let policy = self.effective_policy(&metrics.name);
+                    if matches!(
+                        policy,
+                        OutputPowerPolicy::Paused | OutputPowerPolicy::Suspended
+                    ) {
+                        continue;
+                    }
+                    let Some(cap) =
+                        self.capture_output_frame(&key, &metrics.name, preview_cfg.origin_mode)
+                    else {
+                        continue;
+                    };
+                    if let (Some(gpu), Some(ro)) =
+                        (self.gpu.as_ref(), self.render_outputs.get_mut(&key))
+                    {
+                        ro.transition = ActiveTransition::new(
+                            gpu,
+                            cap.from_tex,
+                            cap.from_view,
+                            cap.format,
+                            cap.phys_size,
+                            resolved_kind,
+                            &preview_cfg,
+                            cap.origin,
+                            seed_f,
+                            true,
+                        );
+                        ro.force_redraw = true;
+                    }
+                    self.render_or_schedule_output(&key);
+                }
                 Response::Ack
             }
             Request::ClearOutput { target } => {
@@ -2066,6 +2452,9 @@ fn main() -> Result<()> {
         matugen: matugen_worker,
         matugen_status: initial_matugen_status,
         last_changed_output: None,
+        last_random_transition: None,
+        transition_seed_counter: 0,
+        transition_reclaim_timer_scheduled: false,
         running: true,
         loop_handle: loop_handle.clone(),
     };

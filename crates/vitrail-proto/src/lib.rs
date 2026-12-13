@@ -2,6 +2,7 @@ pub mod config;
 pub mod ipc;
 pub mod matugen;
 pub mod playlist;
+pub mod transition;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -19,6 +20,10 @@ pub use playlist::{
     DEFAULT_PLAYLIST_INTERVAL_SECS, MIN_PLAYLIST_INTERVAL_SECS, OutputPlaylist,
     OutputPlaylistStatus, PlaylistConfig, PlaylistFilterRule, PlaylistItem, PlaylistOrder,
     PlaylistRuntimeStatus, PlaylistTrigger, TimeOfDaySlot,
+};
+pub use transition::{
+    DEFAULT_TRANSITION_DURATION_MS, MAX_TRANSITION_DURATION_MS, MIN_TRANSITION_DURATION_MS,
+    TransitionConfig, TransitionEasing, TransitionKind, TransitionOriginMode, TransitionOverride,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +695,8 @@ pub struct DaemonStatus {
     pub matugen: MatugenConfig,
     #[serde(default)]
     pub matugen_status: MatugenRuntimeStatus,
+    #[serde(default)]
+    pub transition: TransitionConfig,
     pub outputs: Vec<OutputStatus>,
     #[serde(default)]
     pub playlists: PlaylistRuntimeStatus,
