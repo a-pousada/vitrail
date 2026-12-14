@@ -22,6 +22,9 @@ case "$MODE" in
   inspector)
     OUT_FILE="$OUT_DIR/vitrail-ui-inspector.png"
     ;;
+  rules)
+    OUT_FILE="$OUT_DIR/vitrail-ui-rules.png"
+    ;;
   custom)
     if [[ -z "${2:-}" ]]; then
       echo "Usage: $0 custom <filename.png>" >&2
@@ -30,7 +33,7 @@ case "$MODE" in
     OUT_FILE="$OUT_DIR/$2"
     ;;
   *)
-    echo "Usage: $0 <library|inspector|custom filename.png>" >&2
+    echo "Usage: $0 <library|inspector|rules|custom filename.png>" >&2
     echo "Tip: open vitrail first, switch to the desired view/tab, then run this script." >&2
     exit 1
     ;;
@@ -39,12 +42,12 @@ esac
 command -v grim >/dev/null || { echo "Error: grim is required on Wayland." >&2; exit 1; }
 
 GEOM=""
-if command -v hyprctl >/dev/null && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-  GEOM="$(hyprctl clients -j | awk '
-    /"at": \[/ { getline; x=$1; gsub(/,/, "", x); getline; y=$1; gsub(/,/, "", y); }
-    /"size": \[/ { getline; w=$1; gsub(/,/, "", w); getline; h=$1; gsub(/,/, "", h); }
-    /"class": "vitrail"/ { printf "%s,%s %sx%s\n", x, y, w, h; exit }
-  ')"
+if command -v hyprctl >/dev/null && command -v jq >/dev/null && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  GEOM="$(hyprctl clients -j | jq -r '
+    [.[] | select((.class == "vitrail" or .initialClass == "vitrail") and .mapped == true)]
+    | .[0]
+    | if . then "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])" else "" end
+  ' 2>/dev/null || true)"
 fi
 
 if [[ -z "$GEOM" ]] && command -v slurp >/dev/null; then

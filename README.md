@@ -39,17 +39,9 @@ Vitrail runs Wallpaper Engine 2D/3D scenes, hardware-decoded videos, interactive
 
 The desktop manager (`vitrail`, built with `gpui-kit`) follows a **Grisaille & Refraction + Swiss Brutalism** design system: pure obsidian surfaces (`#09090B`), `1px` lead-came borders (`#222228`), dry rectangular geometry, monospace technical telemetry, and selective Chartres cobalt (`#2563EB` / `#3B82F6`) and amber (`#D97706` / `#F59E0B`) accents so moving wallpaper artwork stays completely unobstructed.
 
-<!--
-Showcase screenshots can be captured on Wayland with `./scripts/capture-ui.sh library`
-and `./scripts/capture-ui.sh inspector`, then embedded here once saved under `assets/brand/`:
-
 <p align="center">
-  <img src="assets/brand/vitrail-ui-library.png" alt="Vitrail Library Contact Sheet and Displays Dock" width="100%" />
+  <img src="assets/brand/vitrail-ui-library.png" alt="Vitrail — Grisaille & Refraction GPUI Desktop Interface" width="100%" />
 </p>
-<p align="center">
-  <img src="assets/brand/vitrail-ui-inspector.png" alt="Vitrail Right Inspector with Live Properties" width="100%" />
-</p>
--->
 
 | Workspace / Panel | Capabilities |
 | :--- | :--- |
