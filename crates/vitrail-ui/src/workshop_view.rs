@@ -1165,9 +1165,9 @@ impl VitrailApp {
                     .h_flex()
                     .items_center()
                     .gap_1p5()
-                    .h(px(30.0))
+                    .h(px(28.0))
                     .px_2p5()
-                    .rounded_full()
+                    .rounded(px(theme::RADIUS_SM))
                     .bg(theme::bg_elevated())
                     .border_1()
                     .border_color(theme::border_subtle())
@@ -1427,10 +1427,10 @@ impl VitrailApp {
                                 let pct_txt =
                                     prog.percent.map(|p| format!("{p}% · ")).unwrap_or_default();
                                 div()
-                                    .px_2()
+                                    .px_1p5()
                                     .py_0p5()
-                                    .rounded_full()
-                                    .bg(theme::pill_frosted_bg())
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::border_strong())
                                     .text_size(px(10.0))
@@ -1441,9 +1441,9 @@ impl VitrailApp {
                                 let view_apply = view_entity.clone();
                                 div()
                                     .id(SharedString::from(format!("ws-apply-{wid_str}")))
-                                    .px_2p5()
+                                    .px_2()
                                     .py_0p5()
-                                    .rounded_full()
+                                    .rounded(px(theme::RADIUS_XS))
                                     .bg(theme::cta_primary_bg())
                                     .text_size(px(10.0))
                                     .font_semibold()
@@ -1455,7 +1455,7 @@ impl VitrailApp {
                                             this.apply_catalog_item(&entry, false, window, cx);
                                         });
                                     })
-                                    .child("Apply")
+                                    .child("APPLY")
                                     .into_any_element()
                             } else {
                                 let view_dl = view_entity.clone();
@@ -1468,17 +1468,20 @@ impl VitrailApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("ws-dl-{wid_str}")))
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .rounded_full()
-                                            .bg(theme::pill_frosted_bg())
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_elevated())
                                             .border_1()
                                             .border_color(theme::border_subtle())
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .hover(|s| {
+                                                s.bg(theme::bg_hover())
+                                                    .border_color(theme::border_strong())
+                                            })
                                             .on_click(move |_, window, cx| {
                                                 view_dl.update(cx, |this, cx| {
                                                     this.start_workshop_download(
@@ -1500,9 +1503,9 @@ impl VitrailApp {
                                             .id(SharedString::from(format!(
                                                 "ws-dl-apply-{wid_str}"
                                             )))
-                                            .h(px(24.0))
-                                            .px_2p5()
-                                            .rounded_full()
+                                            .h(px(22.0))
+                                            .px_2()
+                                            .rounded(px(theme::RADIUS_XS))
                                             .bg(theme::cta_primary_bg())
                                             .flex()
                                             .items_center()
@@ -1521,27 +1524,34 @@ impl VitrailApp {
                                                     );
                                                 });
                                             })
-                                            .child("Get & Apply"),
+                                            .child("GET"),
                                     )
                                     .into_any_element()
                             };
 
-                            let vignette_h = (card_h * 0.44).max(62.0);
+                            let thumb_h = (card_h - theme::CARD_FOOTER_HEIGHT).max(80.0);
                             let is_ws_selected = selected_wid == Some(item.published_file_id);
                             let select_wid = item.published_file_id;
                             let view_select = view_entity.clone();
+                            let card_mono = theme::mono_font(cx);
+                            let ws_meta = format!(
+                                "{} · {}",
+                                primitives::media_label_upper(item.inferred_type),
+                                format_size(item.file_size_bytes)
+                            );
                             let card = div()
                                 .id(SharedString::from(format!("ws-card-{wid_str}")))
                                 .relative()
+                                .v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .h(px(card_h))
                                 .rounded(px(theme::RADIUS_CARD))
                                 .overflow_hidden()
-                                .bg(theme::bg_elevated())
-                                .border(if is_ws_selected { px(1.5) } else { px(1.0) })
+                                .bg(theme::bg_card_footer())
+                                .border_1()
                                 .border_color(if is_ws_selected {
-                                    theme::selection_ring()
+                                    theme::accent_cobalt()
                                 } else {
                                     theme::border_subtle()
                                 })
@@ -1552,60 +1562,62 @@ impl VitrailApp {
                                         cx.notify();
                                     });
                                 })
-                                .child(preview_el)
-                                .when(is_installed, |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(8.0))
-                                            .left(px(8.0))
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(theme::pill_frosted_bg())
-                                            .border_1()
-                                            .border_color(theme::tint_border(theme::status_ok()))
-                                            .child(theme::lucide(
-                                                LucideIcon::Check,
-                                                theme::ICON_XS,
-                                                theme::status_ok(),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(theme::FONT_CAPTION))
-                                                    .font_medium()
-                                                    .text_color(theme::text_primary())
-                                                    .child("Installed"),
-                                            ),
-                                    )
-                                })
                                 .child(
                                     div()
-                                        .absolute()
-                                        .top(px(8.0))
-                                        .right(px(8.0))
-                                        .child(primitives::media_badge(item.inferred_type, true)),
+                                        .relative()
+                                        .w_full()
+                                        .h(px(thumb_h))
+                                        .overflow_hidden()
+                                        .bg(theme::bg_elevated())
+                                        .child(preview_el)
+                                        .when(is_installed, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(6.0))
+                                                    .left(px(6.0))
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::pill_frosted_bg())
+                                                    .border_1()
+                                                    .border_color(theme::tint_border(
+                                                        theme::accent_cobalt(),
+                                                    ))
+                                                    .child(theme::lucide(
+                                                        LucideIcon::Check,
+                                                        10.0,
+                                                        theme::accent_cobalt(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .font_family(card_mono.clone())
+                                                            .text_size(px(9.5))
+                                                            .font_medium()
+                                                            .text_color(theme::text_primary())
+                                                            .child("INSTALLED"),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(px(vignette_h))
-                                        .bg(theme::card_vignette_bg())
                                         .v_flex()
-                                        .justify_end()
-                                        .px_3()
-                                        .pb_2p5()
-                                        .gap_1()
+                                        .w_full()
+                                        .h(px(theme::CARD_FOOTER_HEIGHT))
+                                        .justify_center()
+                                        .px_2p5()
+                                        .gap_0p5()
+                                        .bg(theme::bg_card_footer())
+                                        .border_t_1()
+                                        .border_color(theme::border_subtle())
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_semibold()
+                                                .text_size(px(theme::FONT_BODY_SM))
+                                                .font_medium()
                                                 .text_color(theme::text_primary())
                                                 .truncate()
                                                 .child(item.title.clone()),
@@ -1618,9 +1630,11 @@ impl VitrailApp {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_size(px(theme::FONT_CAPTION))
-                                                        .text_color(theme::text_secondary())
-                                                        .child(format_size(item.file_size_bytes)),
+                                                        .font_family(card_mono)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme::text_muted())
+                                                        .truncate()
+                                                        .child(ws_meta),
                                                 )
                                                 .child(actions),
                                         ),

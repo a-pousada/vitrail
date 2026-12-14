@@ -15,27 +15,28 @@ use vitrail_steam::WorkshopWallpaperType;
 
 pub fn sort_label(sort: CatalogSort) -> &'static str {
     match sort {
-        CatalogSort::NewestFirst => "Recent",
-        CatalogSort::TitleAsc => "Name A–Z",
-        CatalogSort::SizeDesc => "Size",
-        CatalogSort::FavoritesFirst => "Favorites",
+        CatalogSort::NewestFirst => "RECENT",
+        CatalogSort::TitleAsc => "NAME A–Z",
+        CatalogSort::SizeDesc => "SIZE",
+        CatalogSort::FavoritesFirst => "FAVORITES",
     }
 }
 
-/// Renders Zone B's lean top bar:
-/// - Smoked-glass search input with `/` shortcut badge
-/// - Borderless type filters (`All`, `Scenes`, `Videos`, `Web`)
-/// - Sort popover (`Recent`, `Name A–Z`, `Size`, `Favorites`)
-/// - NSFW / Mature blur toggle
-/// - Inspector collapse/expand button
+/// Renders Zone B's unified Swiss Brutalist top bar (~48px, `border-b 1px #222228`):
+/// - Dark search box with monospace `/` keycap
+/// - Rectangular inverted segmented type filter (`ALL | SCENES | VIDEOS | WEB`)
+/// - Monospace item counter (`211 ITEMS`) + `Filters` drawer toggle
+/// - Sort popover (`RECENT v`), `S · M · L` grid density, NSFW veil, and Inspector toggle
 pub fn render_gallery_topbar(
     app: &VitrailApp,
-    _compact: bool,
+    compact: bool,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
+    let mono = theme::mono_font(cx);
     let has_search = !app.search_input.read(cx).value().trim().is_empty();
     let active_facet_count = app.library_selected_tags.len()
-        + usize::from(app.library_age_rating != AgeRatingFilter::All);
+        + usize::from(app.library_age_rating != AgeRatingFilter::All)
+        + usize::from(app.library_orientation.is_some());
     let has_filters = app.type_filter.is_some() || has_search || active_facet_count > 0;
     let item_count = app.catalog_entries.len();
 
@@ -43,11 +44,11 @@ pub fn render_gallery_topbar(
         .h_flex()
         .items_center()
         .gap_2()
-        .h(px(36.0))
-        .px_3()
+        .h(px(30.0))
+        .px_2p5()
         .flex_1()
-        .min_w(px(160.0))
-        .max_w(px(520.0))
+        .min_w(px(150.0))
+        .max_w(px(400.0))
         .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_input())
         .border_1()
@@ -65,7 +66,7 @@ pub fn render_gallery_topbar(
         )
         .child(if has_search {
             IconButton::new("gal-search-clear", LucideIcon::X, "Clear search")
-                .size(22.0, theme::ICON_XS)
+                .size(20.0, theme::ICON_XS)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.search_input
                         .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -74,98 +75,65 @@ pub fn render_gallery_topbar(
                 }))
                 .into_any_element()
         } else {
-            primitives::keycap("/").into_any_element()
+            primitives::keycap_mono("/", cx).into_any_element()
         });
 
-    let filter_pills = [
-        (None, LucideIcon::LayoutGrid, "All"),
-        (
-            Some(WorkshopWallpaperType::Scene),
-            LucideIcon::Layers,
-            "Scenes",
-        ),
-        (
-            Some(WorkshopWallpaperType::Video),
-            LucideIcon::Film,
-            "Videos",
-        ),
-        (Some(WorkshopWallpaperType::Web), LucideIcon::Globe, "Web"),
+    let type_items = [
+        (None, "ALL"),
+        (Some(WorkshopWallpaperType::Scene), "SCENES"),
+        (Some(WorkshopWallpaperType::Video), "VIDEOS"),
+        (Some(WorkshopWallpaperType::Web), "WEB"),
     ]
     .into_iter()
-    .fold(
-        div().h_flex().items_center().gap_1(),
-        |row, (kind, icon, label)| {
-            let active = app.type_filter == kind;
-            row.child(
-                div()
-                    .id(SharedString::from(format!("gal-filter-{label}")))
-                    .h(px(30.0))
-                    .px_2p5()
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .rounded(px(theme::RADIUS_SM))
-                    .text_size(px(theme::FONT_BODY_SM))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .font_medium()
-                            .text_color(theme::text_primary())
-                    })
-                    .when(!active, |d| {
-                        d.text_color(theme::text_secondary())
-                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.type_filter != kind {
-                            this.type_filter = kind;
-                            this.reload_catalog_view(cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child(theme::lucide(
-                        icon,
-                        theme::ICON_XS,
-                        if active {
-                            theme::accent_cobalt()
-                        } else {
-                            theme::text_muted()
-                        },
-                    ))
-                    .child(label),
-            )
-        },
-    );
-
-    let filter_row_left = div()
-        .h_flex()
-        .items_center()
-        .gap_2()
-        .child(filter_pills)
-        .child(
-            div()
-                .text_size(px(theme::FONT_CAPTION))
-                .text_color(theme::text_muted())
-                .child(format!("{item_count} items")),
-        )
-        .when(has_filters, |d| {
-            d.child(
-                VitrailButton::new("gal-clear-filters", "Clear")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Sm)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.type_filter = None;
-                        this.library_selected_tags.clear();
-                        this.library_age_rating = AgeRatingFilter::All;
-                        this.search_input
-                            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    .map(|(kind, label)| SegmentedItem {
+        id: SharedString::from(format!("gal-filter-{label}")),
+        value: kind,
+        label: SharedString::from(label),
+        icon: None,
+    })
+    .collect();
+    let app_for_type = cx.entity().clone();
+    let type_segmented = div()
+        .font_family(mono.clone())
+        .child(primitives::segmented_control(
+            type_items,
+            &app.type_filter,
+            24.0,
+            move |kind, _, cx| {
+                app_for_type.update(cx, |this, cx| {
+                    if this.type_filter != kind {
+                        this.type_filter = kind;
                         this.reload_catalog_view(cx);
                         cx.notify();
-                    })),
-            )
-        });
+                    }
+                });
+            },
+        ));
+
+    let count_label = div()
+        .font_family(mono.clone())
+        .text_size(px(theme::FONT_CAPTION))
+        .text_color(theme::text_muted())
+        .flex_shrink_0()
+        .child(format!("{item_count} ITEMS"));
+
+    let filters_btn_label = if active_facet_count > 0 {
+        format!("Filters ({active_facet_count})")
+    } else {
+        "Filters".to_string()
+    };
+    let filters_toggle = VitrailButton::new("gal-filters-drawer-toggle", filters_btn_label)
+        .variant(if app.library_filters_open || active_facet_count > 0 {
+            ButtonVariant::Accent
+        } else {
+            ButtonVariant::Secondary
+        })
+        .size(ButtonSize::Sm)
+        .icon(LucideIcon::SlidersHorizontal)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.library_filters_open = !this.library_filters_open;
+            cx.notify();
+        }));
 
     let app_for_sort = cx.entity().clone();
     let current_sort = app.catalog_sort;
@@ -175,23 +143,25 @@ pub fn render_gallery_topbar(
             .h_flex()
             .items_center()
             .gap_1p5()
-            .h(px(30.0))
+            .h(px(28.0))
             .px_2p5()
             .rounded(px(theme::RADIUS_SM))
             .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border_subtle())
-            .text_size(px(theme::FONT_BODY_SM))
-            .text_color(theme::text_secondary())
+            .font_family(mono.clone())
+            .text_size(px(theme::FONT_CAPTION))
+            .font_medium()
+            .text_color(theme::text_primary())
             .cursor_pointer()
             .tooltip(primitives::tooltip_fn("Sort wallpapers"))
-            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+            .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
+            .child(sort_label(current_sort))
             .child(theme::lucide(
-                LucideIcon::ArrowUpDown,
+                LucideIcon::ChevronDown,
                 theme::ICON_XS,
                 theme::text_muted(),
-            ))
-            .child(sort_label(current_sort)),
+            )),
     );
 
     let sort_popover = Popover::new("gallery-sort-popover")
@@ -202,6 +172,7 @@ pub fn render_gallery_topbar(
         .content(move |state, _window, cx| {
             let active_sort = app_for_sort.read(cx).catalog_sort;
             let state_entity = cx.entity().clone();
+            let pop_mono = theme::mono_font(cx);
             let options = [
                 CatalogSort::NewestFirst,
                 CatalogSort::TitleAsc,
@@ -212,8 +183,8 @@ pub fn render_gallery_topbar(
             options.into_iter().fold(
                 div()
                     .v_flex()
-                    .w(px(152.0))
-                    .p_1p5()
+                    .w(px(148.0))
+                    .p_1()
                     .gap_0p5()
                     .rounded(px(theme::RADIUS_MD))
                     .bg(theme::bg_popover())
@@ -232,10 +203,11 @@ pub fn render_gallery_topbar(
                             .h_flex()
                             .items_center()
                             .justify_between()
-                            .h(px(28.0))
-                            .px_2p5()
+                            .h(px(26.0))
+                            .px_2()
                             .rounded(px(theme::RADIUS_SM))
-                            .text_xs()
+                            .font_family(pop_mono.clone())
+                            .text_size(px(theme::FONT_CAPTION))
                             .cursor_pointer()
                             .when(is_sel, |d| {
                                 d.bg(theme::bg_elevated())
@@ -259,14 +231,40 @@ pub fn render_gallery_topbar(
                             .when(is_sel, |d| {
                                 d.child(theme::lucide(
                                     LucideIcon::Check,
-                                    12.0,
-                                    theme::text_primary(),
+                                    theme::ICON_XS,
+                                    theme::accent_cobalt(),
                                 ))
                             }),
                     )
                 },
             )
         });
+
+    let app_for_density = cx.entity().clone();
+    let density_items = [
+        GridDensity::Compact,
+        GridDensity::Comfortable,
+        GridDensity::Large,
+    ]
+    .into_iter()
+    .map(|d| SegmentedItem {
+        id: SharedString::from(format!("gal-density-{}", d.label())),
+        value: d,
+        label: SharedString::from(d.label()),
+        icon: None,
+    })
+    .collect();
+    let density_control = div().font_family(mono).child(primitives::segmented_control(
+        density_items,
+        &app.grid_density,
+        24.0,
+        move |density, _, cx| {
+            app_for_density.update(cx, |this, cx| {
+                this.grid_density = density;
+                cx.notify();
+            });
+        },
+    ));
 
     let blur_active = app.blur_nsfw;
     let nsfw_toggle = IconButton::new(
@@ -282,7 +280,7 @@ pub fn render_gallery_topbar(
             "Hide mature wallpapers"
         },
     )
-    .size(30.0, theme::ICON_SM)
+    .size(28.0, theme::ICON_SM)
     .active(blur_active)
     .on_click(cx.listener(|this, _, _, cx| {
         this.blur_nsfw = !this.blur_nsfw;
@@ -299,89 +297,56 @@ pub fn render_gallery_topbar(
         },
         "Toggle Inspector (I)",
     )
-    .size(30.0, theme::ICON_SM)
+    .size(28.0, theme::ICON_SM)
     .on_click(cx.listener(|this, _, _, cx| {
         this.inspector_open = !this.inspector_open;
         cx.notify();
     }));
 
-    let filters_btn_label = if active_facet_count > 0 {
-        format!("Filters ({active_facet_count})")
-    } else {
-        "Filters".to_string()
-    };
-    let filters_toggle = VitrailButton::new("gal-filters-drawer-toggle", filters_btn_label)
-        .variant(if app.library_filters_open || active_facet_count > 0 {
-            ButtonVariant::Accent
-        } else {
-            ButtonVariant::Secondary
-        })
-        .size(ButtonSize::Sm)
-        .icon(LucideIcon::SlidersHorizontal)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.library_filters_open = !this.library_filters_open;
-            cx.notify();
-        }));
-
-    let app_for_density = cx.entity().clone();
-    let density_items = [
-        GridDensity::Compact,
-        GridDensity::Comfortable,
-        GridDensity::Large,
-    ]
-    .into_iter()
-    .map(|d| SegmentedItem {
-        id: SharedString::from(format!("gal-density-{}", d.label())),
-        value: d,
-        label: SharedString::from(d.label()),
-        icon: None,
-    })
-    .collect();
-    let density_control = primitives::segmented_control(
-        density_items,
-        &app.grid_density,
-        24.0,
-        move |density, _, cx| {
-            app_for_density.update(cx, |this, cx| {
-                this.grid_density = density;
+    let clear_btn = has_filters.then(|| {
+        VitrailButton::new("gal-clear-filters", "Clear")
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.type_filter = None;
+                this.library_selected_tags.clear();
+                this.library_age_rating = AgeRatingFilter::All;
+                this.library_orientation = None;
+                this.search_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                this.reload_catalog_view(cx);
                 cx.notify();
-            });
-        },
-    );
+            }))
+    });
 
-    let top_row_controls = div()
+    let right_controls = div()
         .h_flex()
         .items_center()
-        .gap_1p5()
+        .gap_2()
         .flex_shrink_0()
+        .child(type_segmented)
+        .child(count_label)
+        .when_some(clear_btn, |d, b| d.child(b))
         .child(filters_toggle)
         .child(sort_popover)
+        .child(density_control)
         .child(nsfw_toggle)
         .child(inspector_toggle);
 
-    let top_row = div()
-        .h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(search_box)
-        .child(top_row_controls);
-
-    let filters_row = div()
-        .h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .flex_wrap()
-        .child(filter_row_left)
-        .child(density_control);
-
     div()
-        .v_flex()
+        .h_flex()
         .w_full()
+        .min_h(px(48.0))
+        .px(px(theme::GALLERY_PADDING))
+        .py_2()
+        .items_center()
+        .justify_between()
         .gap_2p5()
-        .child(top_row)
-        .child(filters_row)
+        .when(compact, |d| d.flex_wrap())
+        .bg(theme::bg_canvas())
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .flex_shrink_0()
+        .child(search_box)
+        .child(right_controls)
 }

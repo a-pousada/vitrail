@@ -1,6 +1,11 @@
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::{
+    LogicalStyledExt as _, Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack,
+    Switch as BaseSwitch, SwitchThumb, SwitchTrack,
+};
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::slider::SliderState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,6 +21,7 @@ pub fn tooltip_fn(
 }
 
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub type BoolChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,8 +43,8 @@ pub enum ButtonSize {
 impl ButtonSize {
     fn height_px(self) -> f32 {
         match self {
-            Self::Sm => 28.0,
-            Self::Md => 32.0,
+            Self::Sm => 26.0,
+            Self::Md => 30.0,
             Self::Lg => 36.0,
         }
     }
@@ -52,7 +58,7 @@ impl ButtonSize {
     }
 }
 
-/// Standard pill/rounded button with consistent hover, active, and disabled states.
+/// Swiss Brutalist rectangular button (`RADIUS_SM = 3px`) with consistent hover, active, and disabled states.
 #[derive(IntoElement)]
 pub struct VitrailButton {
     id: SharedString,
@@ -62,7 +68,7 @@ pub struct VitrailButton {
     icon: Option<LucideIcon>,
     disabled: bool,
     full_width: bool,
-    rounded_full: bool,
+    mono: bool,
     tooltip: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
@@ -77,7 +83,7 @@ impl VitrailButton {
             icon: None,
             disabled: false,
             full_width: false,
-            rounded_full: true,
+            mono: false,
             tooltip: None,
             on_click: None,
         }
@@ -109,8 +115,13 @@ impl VitrailButton {
     }
 
     #[allow(dead_code)]
-    pub fn rounded_md(mut self) -> Self {
-        self.rounded_full = false;
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn rounded_md(self) -> Self {
         self
     }
 
@@ -130,10 +141,11 @@ impl VitrailButton {
 }
 
 impl RenderOnce for VitrailButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let h_px = self.size.height_px();
         let icon_px = self.size.icon_px();
         let disabled = self.disabled;
+        let mono_family = theme::mono_font(cx);
 
         let (bg, hover_bg, border_col, text_col) = match self.variant {
             ButtonVariant::Primary => (
@@ -145,7 +157,7 @@ impl RenderOnce for VitrailButton {
             ButtonVariant::Secondary => (
                 theme::bg_elevated(),
                 theme::bg_hover(),
-                theme::border_medium(),
+                theme::border_subtle(),
                 theme::text_primary(),
             ),
             ButtonVariant::Ghost => (
@@ -175,14 +187,14 @@ impl RenderOnce for VitrailButton {
             .h(px(h_px))
             .when(self.full_width, |d| d.w_full())
             .when(self.size == ButtonSize::Sm, |d| d.px_2p5())
-            .when(self.size != ButtonSize::Sm, |d| d.px_3p5())
-            .when(self.rounded_full, |d| d.rounded_full())
-            .when(!self.rounded_full, |d| d.rounded(px(theme::RADIUS_SM)))
+            .when(self.size != ButtonSize::Sm, |d| d.px_3())
+            .rounded(px(theme::RADIUS_SM))
             .h_flex()
             .items_center()
             .justify_center()
             .gap_1p5()
             .text_size(px(theme::FONT_BODY_SM))
+            .when(self.mono, |d| d.font_family(mono_family))
             .when(variant == ButtonVariant::Primary, |d| d.font_semibold())
             .when(variant != ButtonVariant::Primary, |d| d.font_medium())
             .bg(bg)
@@ -196,6 +208,8 @@ impl RenderOnce for VitrailButton {
                     .hover(move |s| {
                         if variant == ButtonVariant::Ghost {
                             s.bg(hover_bg).text_color(theme::text_primary())
+                        } else if variant == ButtonVariant::Secondary {
+                            s.bg(hover_bg).border_color(theme::border_strong())
                         } else {
                             s.bg(hover_bg)
                         }
@@ -213,7 +227,7 @@ impl RenderOnce for VitrailButton {
     }
 }
 
-/// Square/circular icon-only button that enforces a tooltip and explicit disabled state.
+/// Square architectural icon-only button (`RADIUS_SM = 3px`) enforcing a tooltip and disabled state.
 #[derive(IntoElement)]
 pub struct IconButton {
     id: SharedString,
@@ -223,7 +237,6 @@ pub struct IconButton {
     icon_px: f32,
     active: bool,
     disabled: bool,
-    rounded_full: bool,
     frosted: bool,
     accent_color: Option<Hsla>,
     on_click: Option<ClickHandler>,
@@ -239,11 +252,10 @@ impl IconButton {
             id: id.into(),
             icon,
             tooltip: tooltip.into(),
-            size_px: 30.0,
+            size_px: 28.0,
             icon_px: theme::ICON_SM,
             active: false,
             disabled: false,
-            rounded_full: false,
             frosted: false,
             accent_color: None,
             on_click: None,
@@ -266,8 +278,9 @@ impl IconButton {
         self
     }
 
-    pub fn rounded_full(mut self) -> Self {
-        self.rounded_full = true;
+    #[allow(dead_code)]
+    pub fn rounded_full(self) -> Self {
+        // Retained as a compatibility no-op: Swiss Brutalist controls always use dry RADIUS_SM.
         self
     }
 
@@ -300,15 +313,15 @@ impl RenderOnce for IconButton {
                 (theme::tint_bg(acc), theme::tint_border(acc), acc)
             } else {
                 (
-                    theme::bg_elevated(),
-                    theme::border_strong(),
-                    theme::text_primary(),
+                    theme::tint_bg(theme::accent_cobalt()),
+                    theme::tint_border(theme::accent_cobalt()),
+                    theme::accent_cobalt(),
                 )
             }
         } else if self.frosted {
             (
                 theme::pill_frosted_bg(),
-                theme::border_medium(),
+                theme::border_subtle(),
                 accent.unwrap_or_else(theme::text_primary),
             )
         } else {
@@ -327,8 +340,7 @@ impl RenderOnce for IconButton {
             .justify_center()
             .w(px(self.size_px))
             .h(px(self.size_px))
-            .when(self.rounded_full, |d| d.rounded_full())
-            .when(!self.rounded_full, |d| d.rounded(px(theme::RADIUS_SM)))
+            .rounded(px(theme::RADIUS_SM))
             .bg(bg)
             .border_1()
             .border_color(border_col)
@@ -354,7 +366,7 @@ pub struct SegmentedItem<T> {
     pub icon: Option<LucideIcon>,
 }
 
-/// Reusable pill segmented control (`bg_canvas` track, `bg_elevated` active segment).
+/// Rectangular Swiss segmented control (`#16161A` track, inverted `#F4F4F5`/`#09090B` active segment).
 pub fn segmented_control<T: Clone + PartialEq + 'static>(
     items: Vec<SegmentedItem<T>>,
     current: &T,
@@ -367,8 +379,8 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
             .h_flex()
             .p(px(2.0))
             .gap_0p5()
-            .rounded_full()
-            .bg(theme::bg_canvas())
+            .rounded(px(theme::RADIUS_SM))
+            .bg(theme::bg_elevated())
             .border_1()
             .border_color(theme::border_subtle()),
         |track, item| {
@@ -376,7 +388,7 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
             let val = item.value;
             let cb_clone = Rc::clone(&cb);
             let text_col = if active {
-                theme::text_primary()
+                theme::cta_primary_text()
             } else {
                 theme::text_secondary()
             };
@@ -385,7 +397,7 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
                     .id(item.id)
                     .h(px(height_px))
                     .px_2p5()
-                    .rounded_full()
+                    .rounded(px(theme::RADIUS_XS))
                     .h_flex()
                     .items_center()
                     .justify_center()
@@ -393,15 +405,13 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
                     .text_size(px(theme::FONT_CAPTION))
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .font_medium()
-                            .text_color(theme::text_primary())
+                        d.bg(theme::cta_primary_bg())
+                            .font_semibold()
+                            .text_color(theme::cta_primary_text())
                     })
                     .when(!active, |d| {
                         d.text_color(theme::text_secondary())
-                            .hover(|s| s.text_color(theme::text_primary()))
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                     })
                     .on_click(move |_, window, cx| cb_clone(val.clone(), window, cx))
                     .when_some(item.icon, |d, ic| {
@@ -413,7 +423,181 @@ pub fn segmented_control<T: Clone + PartialEq + 'static>(
     )
 }
 
+/// Dry rectangular toggle switch (`#2563EB` cobalt ON, `#16161A` + `1px #27272A` OFF, `3px` radius).
+#[derive(IntoElement)]
+pub struct VitrailSwitch {
+    id: SharedString,
+    checked: bool,
+    disabled: bool,
+    on_change: Option<BoolChangeHandler>,
+}
+
+impl VitrailSwitch {
+    pub fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            checked: false,
+            disabled: false,
+            on_change: None,
+        }
+    }
+
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_change(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for VitrailSwitch {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let checked = self.checked;
+        let disabled = self.disabled;
+        let on_change = self.on_change;
+        let track_bg = if checked {
+            theme::accent_cobalt_fill()
+        } else {
+            theme::bg_elevated()
+        };
+        let track_border = if checked {
+            theme::accent_cobalt_fill()
+        } else {
+            theme::border_medium()
+        };
+
+        BaseSwitch::new(self.id.clone())
+            .checked(checked)
+            .disabled(disabled)
+            .when_some(on_change, |sw, cb| {
+                sw.on_change(move |next, _, window, cx| cb(&next, window, cx))
+            })
+            .h_flex()
+            .items_center()
+            .when(disabled, |d| d.opacity(0.42).cursor_not_allowed())
+            .when(!disabled, |d| d.cursor_pointer())
+            .child(
+                SwitchTrack::new(SharedString::from(format!("{}-track", self.id)))
+                    .checked(checked)
+                    .disabled(disabled)
+                    .w(px(30.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(track_bg)
+                    .border_1()
+                    .border_color(track_border)
+                    .p(px(1.0))
+                    .flex()
+                    .items_center()
+                    .when(checked, |d| d.justify_end())
+                    .when(!checked, |d| d.justify_start())
+                    .child(
+                        SwitchThumb::new(checked)
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::text_primary()),
+                    ),
+            )
+    }
+}
+
+/// Swiss Brutalist slider: 2px `#27272A` track, `#F4F4F5` active bar, `6x14px` vertical rectangular thumb (`1px` radius).
+#[derive(IntoElement)]
+pub struct VitrailSlider {
+    state: Entity<SliderState>,
+    disabled: bool,
+}
+
+impl VitrailSlider {
+    pub fn new(state: &Entity<SliderState>) -> Self {
+        Self {
+            state: state.clone(),
+            disabled: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+impl RenderOnce for VitrailSlider {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let percentage = self.state.read(cx).percentage();
+        let bar_start = relative(percentage.start);
+        let bar_end = relative(1.0 - percentage.end);
+        let thumb_pos = relative(percentage.end);
+
+        BaseSlider::new(&self.state)
+            .axis(Axis::Horizontal)
+            .disabled(self.disabled)
+            .flex()
+            .flex_1()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .when(self.disabled, |d| d.opacity(0.42))
+            .child(
+                SliderTrack::new(&self.state)
+                    .axis(Axis::Horizontal)
+                    .disabled(self.disabled)
+                    .flex()
+                    .items_center()
+                    .h(px(18.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .child(
+                        SliderIndicator::new(&self.state)
+                            .relative()
+                            .w_full()
+                            .h(px(2.0))
+                            .rounded(px(theme::RADIUS_MICRO))
+                            .bg(theme::border_medium())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .h_full()
+                                    .inset_s(bar_start, cx)
+                                    .inset_e(bar_end, cx)
+                                    .rounded(px(theme::RADIUS_MICRO))
+                                    .bg(theme::text_primary()),
+                            )
+                            .child(
+                                SliderThumb::new(&self.state)
+                                    .axis(Axis::Horizontal)
+                                    .start(false)
+                                    .disabled(self.disabled)
+                                    .absolute()
+                                    .top(px(-6.0))
+                                    .inset_s(thumb_pos, cx)
+                                    .ms(px(-3.0), cx)
+                                    .w(px(6.0))
+                                    .h(px(14.0))
+                                    .rounded(px(theme::RADIUS_MICRO))
+                                    .bg(theme::text_primary())
+                                    .hover(|s| s.bg(theme::accent_cobalt())),
+                            ),
+                    ),
+            )
+    }
+}
+
 /// Canonical Lucide icon for each wallpaper media type.
+#[allow(dead_code)]
 pub fn media_icon(kind: WorkshopWallpaperType) -> LucideIcon {
     match kind {
         WorkshopWallpaperType::Scene => LucideIcon::Layers,
@@ -424,6 +608,7 @@ pub fn media_icon(kind: WorkshopWallpaperType) -> LucideIcon {
 }
 
 /// Short display label for each wallpaper media type.
+#[allow(dead_code)]
 pub fn media_label(kind: WorkshopWallpaperType) -> &'static str {
     match kind {
         WorkshopWallpaperType::Scene => "Scene",
@@ -434,33 +619,49 @@ pub fn media_label(kind: WorkshopWallpaperType) -> &'static str {
     }
 }
 
-/// Semantic Cathedral Glass badge for wallpaper media types (`Scene`, `Video`, `Web`, `Other`).
+/// Uppercase technical label for contact-sheet monospace metadata (`SCENE`, `VIDEO`, `WEB`).
+pub fn media_label_upper(kind: WorkshopWallpaperType) -> &'static str {
+    match kind {
+        WorkshopWallpaperType::Scene => "SCENE",
+        WorkshopWallpaperType::Video => "VIDEO",
+        WorkshopWallpaperType::Web => "WEB",
+        WorkshopWallpaperType::Application => "APP",
+        WorkshopWallpaperType::Unknown => "OTHER",
+    }
+}
+
+/// Rectangular technical badge for wallpaper media types (used in Workshop / secondary views).
+#[allow(dead_code)]
 pub fn media_badge(kind: WorkshopWallpaperType, frosted: bool) -> impl IntoElement {
     let accent = theme::media_accent(kind);
     let bg = if frosted {
         theme::pill_frosted_bg()
     } else {
-        theme::tint_bg(accent)
+        theme::bg_elevated()
     };
-    let border = theme::tint_border(accent);
+    let border = if frosted {
+        theme::border_subtle()
+    } else {
+        theme::tint_border(accent)
+    };
     div()
         .h_flex()
         .items_center()
         .gap_1()
-        .px_2()
+        .px_1p5()
         .py_0p5()
-        .rounded_full()
+        .rounded(px(theme::RADIUS_XS))
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(theme::FONT_CAPTION))
+        .text_size(px(10.0))
         .font_medium()
         .text_color(theme::text_primary())
         .child(theme::lucide(media_icon(kind), theme::ICON_XS, accent))
-        .child(media_label(kind))
+        .child(media_label_upper(kind))
 }
 
-/// Standardized uppercase section header with optional icon, count, and right-aligned action.
+/// Standardized uppercase section header with optional icon, rectangular count badge, and right-aligned action.
 pub fn section_header(
     title: impl Into<SharedString>,
     icon: Option<LucideIcon>,
@@ -491,7 +692,7 @@ pub fn section_header(
                     d.child(
                         div()
                             .px_1p5()
-                            .rounded_full()
+                            .rounded(px(theme::RADIUS_XS))
                             .bg(theme::bg_elevated())
                             .border_1()
                             .border_color(theme::border_subtle())
@@ -544,7 +745,7 @@ pub fn notice_banner(
     let border = if is_tinted {
         theme::tint_border(accent)
     } else {
-        theme::border_medium()
+        theme::border_subtle()
     };
 
     let mut row = div()
@@ -597,7 +798,7 @@ pub fn notice_banner(
     row
 }
 
-/// Centered empty / offline state with icon medallion, title, description, and optional actions.
+/// Centered empty / offline state with architectural icon frame, title, description, and optional actions.
 pub fn empty_state(
     icon: LucideIcon,
     title: impl Into<SharedString>,
@@ -614,12 +815,12 @@ pub fn empty_state(
         .gap_3()
         .child(
             div()
-                .w(px(56.0))
-                .h(px(56.0))
-                .rounded_full()
+                .w(px(52.0))
+                .h(px(52.0))
+                .rounded(px(theme::RADIUS_MD))
                 .bg(theme::bg_elevated())
                 .border_1()
-                .border_color(theme::border_medium())
+                .border_color(theme::border_subtle())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -650,7 +851,7 @@ pub fn empty_state(
         })
 }
 
-/// Styled keyboard shortcut keycap (`/` / `Space` / `Enter` / `Esc`).
+/// Styled monospace keyboard shortcut keycap (`/` / `Space` / `Enter` / `Esc`).
 pub fn keycap(label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .h(px(20.0))
@@ -669,13 +870,33 @@ pub fn keycap(label: impl Into<SharedString>) -> impl IntoElement {
         .child(label.into())
 }
 
+/// Monospace variant of `keycap` with explicit resolved mono font family.
+pub fn keycap_mono(label: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    div()
+        .h(px(20.0))
+        .min_w(px(20.0))
+        .px_1p5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme::RADIUS_XS))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_medium())
+        .font_family(theme::mono_font(cx))
+        .text_size(px(theme::FONT_CAPTION))
+        .font_medium()
+        .text_color(theme::text_muted())
+        .child(label.into())
+}
+
 /// Compact semantic status dot + label.
 pub fn status_indicator(color: Hsla, label: impl Into<SharedString>) -> impl IntoElement {
     div()
         .h_flex()
         .items_center()
         .gap_1p5()
-        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(color))
+        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
         .child(
             div()
                 .text_size(px(theme::FONT_CAPTION))

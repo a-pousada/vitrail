@@ -15,6 +15,7 @@ pub fn render_diagnostics_content(
     app_entity: Entity<VitrailApp>,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let mono = theme::mono_font(cx);
     let app = app_entity.read(cx);
     let status = app.status.clone();
     let disconnect_reason = app.disconnect_reason.clone();
@@ -107,7 +108,8 @@ pub fn render_diagnostics_content(
                             .h_flex()
                             .justify_between()
                             .items_center()
-                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
                             .text_color(theme::text_secondary())
                             .child(format!(
                                 "{}×{} → {}×{} ({:.2}×)",

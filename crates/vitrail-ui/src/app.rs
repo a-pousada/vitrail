@@ -49,6 +49,13 @@ pub(crate) enum ActiveTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InspectorTab {
+    #[default]
+    Display,
+    Properties,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum GridDensity {
     Compact,
     #[default]
@@ -102,6 +109,7 @@ pub struct VitrailApp {
     pub(crate) catalog_sort: CatalogSort,
     pub(crate) blur_nsfw: bool,
     pub(crate) inspector_open: bool,
+    pub(crate) inspector_tab: InspectorTab,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) display_dock_expanded: bool,
     pub(crate) shortcuts_modal_open: bool,
@@ -423,6 +431,7 @@ impl VitrailApp {
             sidebar_collapsed: false,
             display_dock_expanded: true,
             shortcuts_modal_open: false,
+            inspector_tab: InspectorTab::Display,
             grid_density: GridDensity::Comfortable,
             library_filters_open: false,
             library_selected_tags: Vec::new(),
@@ -2161,7 +2170,8 @@ impl VitrailApp {
             as usize)
             .clamp(2, 5);
         let card_w = (avail_w - theme::GRID_GAP * (cols.saturating_sub(1) as f32)) / cols as f32;
-        let card_h = (card_w * 9.0 / 16.0).round().clamp(112.0, 260.0);
+        let thumb_h = (card_w * 9.0 / 16.0).round().clamp(108.0, 240.0);
+        let card_h = thumb_h + theme::CARD_FOOTER_HEIGHT;
         (cols, card_h)
     }
 
@@ -2275,6 +2285,7 @@ impl VitrailApp {
                                         hover_gif_cache: hover_gif_cache.clone(),
                                     },
                                     view_entity.clone(),
+                                    cx,
                                 ));
                             }
 
@@ -2429,38 +2440,43 @@ impl VitrailApp {
             }),
         );
 
-        div()
-            .v_flex()
-            .flex_1()
-            .min_h_0()
-            .gap_3p5()
-            .child(topbar)
-            .when_some(filter_drawer, |d, drawer| d.child(drawer))
-            .when_some(active_chips, |d, chips| d.child(chips))
-            .when_some(preview_banner, |d, (msg, actions)| {
-                d.child(primitives::notice_banner(
-                    NoticeTone::Preview,
-                    msg,
-                    actions,
-                    None,
-                    None,
-                ))
-            })
-            .when_some(self.info_notice.clone(), |d, notice| {
-                d.child(primitives::notice_banner(
-                    NoticeTone::Info,
-                    notice,
-                    Vec::new(),
-                    Some("dismiss-notice"),
-                    Some(Rc::new(move |_, _, cx| {
-                        app_for_dismiss.update(cx, |this, cx| {
-                            this.info_notice = None;
-                            cx.notify();
-                        });
-                    })),
-                ))
-            })
-            .child(grid)
+        div().v_flex().flex_1().min_h_0().child(topbar).child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .px(px(theme::GALLERY_PADDING))
+                .pt(px(theme::GALLERY_PADDING))
+                .pb(px(theme::SPACE_1))
+                .gap_3()
+                .when_some(filter_drawer, |d, drawer| d.child(drawer))
+                .when_some(active_chips, |d, chips| d.child(chips))
+                .when_some(preview_banner, |d, (msg, actions)| {
+                    d.child(primitives::notice_banner(
+                        NoticeTone::Preview,
+                        msg,
+                        actions,
+                        None,
+                        None,
+                    ))
+                })
+                .when_some(self.info_notice.clone(), |d, notice| {
+                    d.child(primitives::notice_banner(
+                        NoticeTone::Info,
+                        notice,
+                        Vec::new(),
+                        Some("dismiss-notice"),
+                        Some(Rc::new(move |_, _, cx| {
+                            app_for_dismiss.update(cx, |this, cx| {
+                                this.info_notice = None;
+                                cx.notify();
+                            });
+                        })),
+                    ))
+                })
+                .child(grid),
+        )
     }
 }
 
@@ -2498,6 +2514,8 @@ impl Render for VitrailApp {
         let show_workshop_inspector =
             self.active_tab == ActiveTab::Workshop && self.workshop.selected_workshop_id.is_some();
 
+        let center_is_library =
+            matches!(self.active_tab, ActiveTab::Library | ActiveTab::Favorites);
         let center_body: AnyElement = match self.active_tab {
             ActiveTab::Library | ActiveTab::Favorites => {
                 self.render_library_zone(window, cx).into_any_element()
@@ -2552,9 +2570,11 @@ impl Render for VitrailApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_hidden()
-                            .px(px(theme::GALLERY_PADDING))
-                            .pt(px(theme::GALLERY_PADDING))
-                            .pb(px(theme::INSPECTOR_INSET))
+                            .when(!center_is_library, |d| {
+                                d.px(px(theme::GALLERY_PADDING))
+                                    .pt(px(theme::GALLERY_PADDING))
+                                    .pb(px(theme::SPACE_3))
+                            })
                             .child(center_body),
                     )
                     .child(display_dock),

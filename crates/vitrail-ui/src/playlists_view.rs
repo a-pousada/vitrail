@@ -132,7 +132,7 @@ fn chip_button(
         .id(id.into())
         .h(px(26.0))
         .px_2p5()
-        .rounded_full()
+        .rounded(px(theme::RADIUS_SM))
         .h_flex()
         .items_center()
         .text_size(px(theme::FONT_CAPTION))

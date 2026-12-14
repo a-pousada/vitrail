@@ -1,13 +1,12 @@
 use crate::app::VitrailApp;
 use crate::components::PopoverTrigger;
+use crate::components::primitives::{VitrailSlider, VitrailSwitch};
 use crate::property_sanitizer::{sanitize_option_label, sanitize_property_label};
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::slider::Slider;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,11 +15,11 @@ use vitrail_format::properties::{ProjectPropertyDef, ProjectPropertyKind};
 use vitrail_proto::ScenePropertyValue;
 
 const QUICK_COLOR_PRESETS: [(&str, [f32; 3]); 5] = [
-    ("White", [0.95, 0.96, 0.97]),
-    ("Cyan", [0.13, 0.83, 0.93]),
-    ("Amber", [0.96, 0.62, 0.04]),
-    ("Violet", [0.55, 0.36, 0.96]),
-    ("Rose", [0.96, 0.25, 0.37]),
+    ("Obsidian", [0.035, 0.035, 0.043]),
+    ("White", [0.957, 0.957, 0.961]),
+    ("Slate", [0.153, 0.153, 0.165]),
+    ("Cobalt", [0.145, 0.388, 0.922]),
+    ("Amber", [0.851, 0.467, 0.024]),
 ];
 
 fn rgb_close(a: [f32; 3], b: [f32; 3]) -> bool {
@@ -38,10 +37,10 @@ fn format_slider_value(val: f32, step: f32) -> String {
 }
 
 /// Renders the vertical list of sanitized scene properties inside the Inspector:
-/// - Boolean -> label + slim Switch
-/// - Slider -> label + formatted numeric value + real draggable Slider
-/// - Color -> label + circular preset swatches + interactive ColorPicker popover
-/// - Combo -> label + compact dropdown Popover
+/// - Boolean -> label + dry cobalt `VitrailSwitch` (`3px` radius)
+/// - Slider -> label + monospace numeric value + thin `2px` track `VitrailSlider` (`6x14px` vertical thumb)
+/// - Color -> label + crisp `16x16px` square swatches (`2px` radius) + interactive ColorPicker popover
+/// - Combo -> label + dry rectangular dropdown Popover
 /// - Text -> label + compact Input
 pub fn render_scene_properties(
     app: &VitrailApp,
@@ -49,7 +48,8 @@ pub fn render_scene_properties(
     values: &BTreeMap<String, ScenePropertyValue>,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
-    let mut col = div().v_flex().gap_3p5();
+    let mono = theme::mono_font(cx);
+    let mut col = div().v_flex().gap_3();
 
     for def in defs {
         let label = sanitize_property_label(&def.key, &def.label);
@@ -70,17 +70,15 @@ pub fn render_scene_properties(
                         .gap_3()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
                                 .truncate()
                                 .flex_1()
                                 .child(label),
                         )
                         .child(
-                            Switch::new(SharedString::from(format!("insp-bool-{key}")))
-                                .small()
+                            VitrailSwitch::new(SharedString::from(format!("insp-bool-{key}")))
                                 .checked(checked)
-                                .color(theme::status_ok())
                                 .on_change(cx.listener(move |this, val, _, cx| {
                                     this.set_inspected_scene_property(
                                         k.clone(),
@@ -101,7 +99,7 @@ pub fn render_scene_properties(
                     col = col.child(
                         div()
                             .v_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
                                     .h_flex()
@@ -110,20 +108,21 @@ pub fn render_scene_properties(
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme::text_primary())
+                                            .text_size(px(theme::FONT_BODY_SM))
+                                            .text_color(theme::text_secondary())
                                             .truncate()
                                             .flex_1()
                                             .child(label),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
+                                            .font_family(mono.clone())
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .text_color(theme::text_primary())
                                             .child(format_slider_value(cur, *step)),
                                     ),
                             )
-                            .child(Slider::new(slider_state)),
+                            .child(VitrailSlider::new(slider_state)),
                     );
                 }
             }
@@ -135,7 +134,7 @@ pub fn render_scene_properties(
 
                 let mut swatches = div().h_flex().items_center().gap_1p5();
 
-                // Default swatch from project.json + 5 curated quick presets (skip near-duplicates).
+                // Default swatch from project.json + curated Grisaille/Refraction presets (skip near-duplicates).
                 let mut presets: Vec<(&'static str, [f32; 3])> = vec![("Default", *default)];
                 for (name, rgb) in QUICK_COLOR_PRESETS {
                     if !presets
@@ -152,11 +151,11 @@ pub fn render_scene_properties(
                     swatches = swatches.child(
                         div()
                             .id(SharedString::from(format!("insp-sw-{key}-{name}")))
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .rounded_full()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(theme::RADIUS_XS))
                             .bg(theme::rgb_f32_to_hsla(rgb))
-                            .border(if is_active { px(2.0) } else { px(1.0) })
+                            .border_1()
                             .border_color(if is_active {
                                 theme::selection_ring()
                             } else {
@@ -183,8 +182,8 @@ pub fn render_scene_properties(
                         .gap_1p5()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
                                 .truncate()
                                 .child(label),
                         )
@@ -214,17 +213,17 @@ pub fn render_scene_properties(
                         .items_center()
                         .justify_between()
                         .gap_1p5()
-                        .h(px(28.0))
-                        .max_w(px(148.0))
-                        .px_2p5()
+                        .h(px(26.0))
+                        .max_w(px(152.0))
+                        .px_2()
                         .rounded(px(theme::RADIUS_SM))
                         .bg(theme::bg_elevated())
                         .border_1()
                         .border_color(theme::border_subtle())
-                        .text_xs()
+                        .text_size(px(theme::FONT_CAPTION))
                         .text_color(theme::text_primary())
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_hover()))
+                        .hover(|s| s.bg(theme::bg_hover()).border_color(theme::border_strong()))
                         .child(div().truncate().child(cur_label))
                         .child(theme::lucide(
                             LucideIcon::ChevronDown,
@@ -245,7 +244,7 @@ pub fn render_scene_properties(
                                 .v_flex()
                                 .min_w(px(150.0))
                                 .max_w(px(230.0))
-                                .p_1p5()
+                                .p_1()
                                 .gap_0p5()
                                 .rounded(px(theme::RADIUS_MD))
                                 .bg(theme::bg_popover())
@@ -267,8 +266,8 @@ pub fn render_scene_properties(
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
-                                        .h(px(28.0))
-                                        .px_2p5()
+                                        .h(px(26.0))
+                                        .px_2()
                                         .rounded(px(theme::RADIUS_SM))
                                         .text_xs()
                                         .cursor_pointer()
@@ -315,8 +314,8 @@ pub fn render_scene_properties(
                         .gap_3()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
                                 .truncate()
                                 .flex_1()
                                 .child(label),
@@ -329,11 +328,11 @@ pub fn render_scene_properties(
                     col = col.child(
                         div()
                             .v_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::text_primary())
+                                    .text_size(px(theme::FONT_BODY_SM))
+                                    .text_color(theme::text_secondary())
                                     .truncate()
                                     .child(label),
                             )
@@ -364,13 +363,14 @@ pub fn render_video_properties(
     volume: f32,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
+    let mono = theme::mono_font(cx);
     div()
         .v_flex()
-        .gap_3p5()
+        .gap_3()
         .child(
             div()
                 .v_flex()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     div()
                         .h_flex()
@@ -378,18 +378,19 @@ pub fn render_video_properties(
                         .items_center()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
                                 .child("Playback Speed"),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!("{speed:.2}×")),
+                                .font_family(mono.clone())
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_primary())
+                                .child(format!("{speed:.2}x")),
                         ),
                 )
-                .child(Slider::new(&app.speed_slider)),
+                .child(VitrailSlider::new(&app.speed_slider)),
         )
         .child(
             div()
@@ -408,20 +409,18 @@ pub fn render_video_properties(
                                 LucideIcon::Volume2
                             },
                             theme::ICON_SM,
-                            theme::text_secondary(),
+                            theme::text_muted(),
                         ))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
                                 .child("Mute Audio"),
                         ),
                 )
                 .child(
-                    Switch::new("insp-video-mute")
-                        .small()
+                    VitrailSwitch::new("insp-video-mute")
                         .checked(muted)
-                        .color(theme::status_ok())
                         .on_change(cx.listener(|this, checked, _, cx| {
                             this.set_inspected_video_muted(*checked, cx);
                         })),
@@ -430,7 +429,7 @@ pub fn render_video_properties(
         .child(
             div()
                 .v_flex()
-                .gap_1p5()
+                .gap_1()
                 .when(muted, |d| d.opacity(0.45))
                 .child(
                     div()
@@ -439,17 +438,18 @@ pub fn render_video_properties(
                         .items_center()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_primary())
+                                .text_size(px(theme::FONT_BODY_SM))
+                                .text_color(theme::text_secondary())
                                 .child("Volume"),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
+                                .font_family(mono)
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_primary())
                                 .child(format!("{}%", (volume * 100.0).round() as u32)),
                         ),
                 )
-                .child(Slider::new(&app.volume_slider)),
+                .child(VitrailSlider::new(&app.volume_slider)),
         )
 }

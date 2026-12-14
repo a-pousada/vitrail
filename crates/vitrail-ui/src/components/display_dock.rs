@@ -8,14 +8,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_proto::{OutputPowerPolicy, OutputStatus, OutputTarget, Request, WallpaperSpec};
 
-/// Renders the friendly Bottom Display Dock across the center column:
-/// - Expanded (`display_dock_expanded == true`): generous proportional monitor silhouettes
-///   with live wallpaper thumbnails, resolution/Hz, semantic policy dot, and clear action.
-/// - Collapsed (`display_dock_expanded == false`): slim 34px bar with inline clickable pills.
+fn policy_short_label(policy: OutputPowerPolicy) -> (&'static str, Hsla) {
+    match policy {
+        OutputPowerPolicy::Active => ("Active", theme::accent_cobalt()),
+        OutputPowerPolicy::Throttled { .. } => ("Throttled", theme::status_warn()),
+        OutputPowerPolicy::Suspended => ("Suspended", theme::status_warn()),
+        OutputPowerPolicy::Paused => ("Idle", theme::text_muted()),
+    }
+}
+
+/// Renders the compact flush Bottom Display Bar (`~54px` expanded / `34px` collapsed):
+/// - Left: monospace `DISPLAYS · N` header + rectangular inverted `ALL MONITORS` button
+/// - Center: horizontal compact monitor chips with thumbnail + monospace `DP-1 · 144Hz · Active`
+/// - Right: collapse/expand toggle (`D`)
 pub fn render_display_dock(
     app: &VitrailApp,
     cx: &mut Context<VitrailApp>,
 ) -> impl IntoElement + use<> {
+    let mono = theme::mono_font(cx);
     let all_selected = app.selected_target == OutputTarget::All;
     let outputs: Vec<OutputStatus> = app
         .status
@@ -33,31 +43,22 @@ pub fn render_display_dock(
             .overflow_hidden()
             .child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(theme::lucide(
-                        LucideIcon::Monitor,
-                        theme::ICON_XS,
-                        theme::text_muted(),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(theme::FONT_CAPTION))
-                            .font_semibold()
-                            .text_color(theme::text_muted())
-                            .child("DISPLAYS"),
-                    ),
+                    .font_family(mono.clone())
+                    .text_size(px(10.5))
+                    .font_semibold()
+                    .text_color(theme::text_muted())
+                    .child(format!("DISPLAYS · {}", outputs.len())),
             )
             .child(
                 div()
                     .id("dock-slim-all")
-                    .h(px(24.0))
-                    .px_2p5()
-                    .rounded_full()
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded(px(theme::RADIUS_SM))
                     .flex()
                     .items_center()
-                    .text_size(px(theme::FONT_CAPTION))
+                    .font_family(mono.clone())
+                    .text_size(px(10.5))
                     .cursor_pointer()
                     .when(all_selected, |d| {
                         d.bg(theme::cta_primary_bg())
@@ -69,12 +70,12 @@ pub fn render_display_dock(
                             .border_1()
                             .border_color(theme::border_subtle())
                             .text_color(theme::text_secondary())
-                            .hover(|s| s.bg(theme::bg_hover()))
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.select_target(OutputTarget::All, window, cx);
                     }))
-                    .child("All"),
+                    .child("ALL MONITORS"),
             );
 
         for out in &outputs {
@@ -82,29 +83,21 @@ pub fn render_display_dock(
                 matches!(&app.selected_target, OutputTarget::Output(n) if n == &out.name);
             let selected = all_selected || selected_single;
             let out_name = out.name.clone();
-            let active_title = app.resolve_wallpaper_title(&out.assignment.wallpaper);
-            let policy_dot = match out.policy {
-                OutputPowerPolicy::Active => theme::status_ok(),
-                OutputPowerPolicy::Throttled { .. } | OutputPowerPolicy::Suspended => {
-                    theme::status_warn()
-                }
-                OutputPowerPolicy::Paused => theme::text_muted(),
-            };
+            let (state_lbl, policy_dot) = policy_short_label(out.policy);
             left = left.child(
                 div()
                     .id(SharedString::from(format!("dock-slim-{}", out.name)))
-                    .h(px(24.0))
-                    .px_2p5()
-                    .rounded_full()
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded(px(theme::RADIUS_SM))
                     .h_flex()
                     .items_center()
                     .gap_1p5()
-                    .max_w(px(210.0))
                     .cursor_pointer()
                     .when(selected, |d| {
                         d.bg(theme::bg_elevated())
                             .border_1()
-                            .border_color(theme::selection_ring())
+                            .border_color(theme::accent_cobalt())
                             .text_color(theme::text_primary())
                     })
                     .when(!selected, |d| {
@@ -112,72 +105,63 @@ pub fn render_display_dock(
                             .border_1()
                             .border_color(theme::border_subtle())
                             .text_color(theme::text_secondary())
-                            .hover(|s| s.bg(theme::bg_hover()))
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_target(OutputTarget::Output(out_name.clone()), window, cx);
                     }))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(policy_dot))
+                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(policy_dot))
                     .child(
                         div()
-                            .text_size(px(theme::FONT_CAPTION))
-                            .font_medium()
-                            .child(out.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .child(active_title),
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .child(format!(
+                                "{} · {:.0}Hz · {}",
+                                out.name, out.refresh_hz, state_lbl
+                            )),
                     ),
             );
         }
 
         return div()
+            .h_flex()
             .w_full()
-            .px(px(theme::INSPECTOR_INSET))
-            .pb(px(theme::INSPECTOR_INSET))
+            .h(px(theme::BOTTOM_BAR_COLLAPSED_HEIGHT))
+            .px(px(theme::GALLERY_PADDING))
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .bg(theme::bg_rail())
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex_shrink_0()
+            .child(left)
             .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .h(px(40.0))
-                    .px_3p5()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .rounded(px(theme::RADIUS_INSPECTOR))
-                    .bg(theme::bg_inspector())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .child(left)
-                    .child(
-                        IconButton::new(
-                            "dock-expand-btn",
-                            LucideIcon::ChevronUp,
-                            "Expand Display Dock (D)",
-                        )
-                        .size(26.0, theme::ICON_SM)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.display_dock_expanded = true;
-                            cx.notify();
-                        })),
-                    ),
+                IconButton::new(
+                    "dock-expand-btn",
+                    LucideIcon::ChevronUp,
+                    "Expand Display Dock (D)",
+                )
+                .size(24.0, theme::ICON_XS)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.display_dock_expanded = true;
+                    cx.notify();
+                })),
             )
             .into_any_element();
     }
 
-    // Expanded Display Dock
+    // Expanded Compact Display Bar (~58px)
     let all_btn = div()
         .id("dock-all-toggle")
-        .h(px(28.0))
-        .px_3()
-        .rounded_full()
+        .h(px(24.0))
+        .px_2p5()
+        .rounded(px(theme::RADIUS_SM))
         .h_flex()
         .items_center()
-        .gap_1p5()
-        .text_size(px(theme::FONT_BODY_SM))
+        .justify_center()
+        .font_family(mono.clone())
+        .text_size(px(10.5))
         .cursor_pointer()
         .when(all_selected, |d| {
             d.bg(theme::cta_primary_bg())
@@ -194,32 +178,25 @@ pub fn render_display_dock(
         .on_click(cx.listener(|this, _, window, cx| {
             this.select_target(OutputTarget::All, window, cx);
         }))
-        .child(theme::lucide(
-            LucideIcon::Monitor,
-            theme::ICON_XS,
-            if all_selected {
-                theme::cta_primary_text()
-            } else {
-                theme::text_secondary()
-            },
-        ))
-        .child("All Monitors");
+        .child("ALL MONITORS");
 
     let left_col = div()
         .v_flex()
         .flex_shrink_0()
-        .gap_2()
-        .child(primitives::section_header(
-            "DISPLAYS",
-            Some(LucideIcon::Monitor),
-            (!outputs.is_empty()).then_some(outputs.len()),
-            None,
-        ))
+        .gap_1()
+        .child(
+            div()
+                .font_family(mono.clone())
+                .text_size(px(10.0))
+                .font_semibold()
+                .text_color(theme::text_muted())
+                .child(format!("DISPLAYS · {}", outputs.len())),
+        )
         .child(all_btn);
 
     let monitors_row: AnyElement = if outputs.is_empty() {
         div()
-            .h(px(68.0))
+            .h(px(46.0))
             .flex_1()
             .rounded(px(theme::RADIUS_MD))
             .bg(theme::bg_elevated())
@@ -229,17 +206,18 @@ pub fn render_display_dock(
             .items_center()
             .justify_center()
             .gap_2()
-            .text_size(px(theme::FONT_BODY_SM))
+            .font_family(mono)
+            .text_size(px(theme::FONT_CAPTION))
             .text_color(theme::text_muted())
             .child(theme::lucide(
                 LucideIcon::MonitorOff,
-                theme::ICON_SM,
+                theme::ICON_XS,
                 theme::text_muted(),
             ))
             .child(if app.status.is_some() {
                 "No active outputs detected"
             } else {
-                "Daemon offline — connect vitraild to manage displays"
+                "Daemon offline — start vitraild to manage displays"
             })
             .into_any_element()
     } else {
@@ -248,15 +226,10 @@ pub fn render_display_dock(
             .flex_1()
             .min_w_0()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .overflow_hidden();
-        for out in &outputs {
-            let w = out.logical_size[0].max(1) as f32;
-            let h = out.logical_size[1].max(1) as f32;
-            let aspect = (w / h).clamp(0.65, 2.5);
-            let card_h: f32 = 64.0;
-            let card_w = (card_h * aspect).clamp(96.0, 168.0);
 
+        for out in &outputs {
             let selected_single =
                 matches!(&app.selected_target, OutputTarget::Output(n) if n == &out.name);
             let selected = all_selected || selected_single;
@@ -265,15 +238,9 @@ pub fn render_display_dock(
             let sock_for_clear = app.socket_path.clone();
             let thumb_path = app.resolve_wallpaper_thumb(&out.assignment.wallpaper);
             let active_title = app.resolve_wallpaper_title(&out.assignment.wallpaper);
-            let policy_dot = match out.policy {
-                OutputPowerPolicy::Active => theme::status_ok(),
-                OutputPowerPolicy::Throttled { .. } | OutputPowerPolicy::Suspended => {
-                    theme::status_warn()
-                }
-                OutputPowerPolicy::Paused => theme::text_muted(),
-            };
+            let (state_lbl, policy_dot) = policy_short_label(out.policy);
             let tip_text = format!(
-                "{} ({}x{} @ {:.0} Hz) - {}",
+                "{} ({}x{} @ {:.0} Hz) — {}",
                 out.name, out.logical_size[0], out.logical_size[1], out.refresh_hz, active_title
             );
 
@@ -307,7 +274,7 @@ pub fn render_display_dock(
                     .justify_center()
                     .child(theme::lucide(
                         LucideIcon::Monitor,
-                        theme::ICON_MD,
+                        theme::ICON_SM,
                         theme::text_muted(),
                     ))
                     .into_any_element()
@@ -317,18 +284,20 @@ pub fn render_display_dock(
                 div()
                     .id(SharedString::from(format!("dock-mon-{}", out.name)))
                     .relative()
-                    .w(px(card_w))
-                    .min_w(px(88.0))
-                    .h(px(card_h))
+                    .w(px(164.0))
+                    .min_w(px(124.0))
+                    .h(px(46.0))
                     .flex_shrink(1.0)
                     .rounded(px(theme::RADIUS_MD))
                     .overflow_hidden()
                     .bg(theme::bg_elevated())
-                    .border(if selected { px(1.5) } else { px(1.0) })
-                    .border_color(if selected {
-                        theme::selection_ring()
+                    .border_1()
+                    .border_color(if selected_single {
+                        theme::accent_cobalt()
+                    } else if selected {
+                        theme::border_strong()
                     } else {
-                        theme::border_medium()
+                        theme::border_subtle()
                     })
                     .cursor_pointer()
                     .tooltip(primitives::tooltip_fn(tip_text))
@@ -336,35 +305,12 @@ pub fn render_display_dock(
                         this.select_target(OutputTarget::Output(out_name.clone()), window, cx);
                     }))
                     .child(screen_fill)
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(6.0))
-                            .left(px(6.0))
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme::pill_frosted_bg())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(policy_dot))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_semibold()
-                                    .text_color(theme::text_primary())
-                                    .child(out.name.clone()),
-                            ),
-                    )
                     .when(selected_single, |d| {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(5.0))
-                                .right(px(5.0))
+                                .top(px(3.0))
+                                .right(px(3.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -374,8 +320,7 @@ pub fn render_display_dock(
                                         LucideIcon::MonitorOff,
                                         format!("Clear wallpaper on {clear_name}"),
                                     )
-                                    .size(22.0, theme::ICON_XS)
-                                    .rounded_full()
+                                    .size(18.0, 10.0)
                                     .frosted()
                                     .on_click(
                                         move |_, _, cx| {
@@ -399,28 +344,31 @@ pub fn render_display_dock(
                             .bottom_0()
                             .left_0()
                             .right_0()
-                            .h(px(34.0))
-                            .bg(theme::card_vignette_bg())
-                            .v_flex()
-                            .justify_end()
-                            .px_2()
-                            .pb_1p5()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(2.0))
+                            .bg(theme::pill_frosted_bg())
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .font_medium()
-                                    .text_color(theme::text_primary())
-                                    .truncate()
-                                    .child(active_title),
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(policy_dot),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.0))
-                                    .text_color(theme::text_secondary())
+                                    .font_family(mono.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(theme::text_primary())
                                     .truncate()
                                     .child(format!(
-                                        "{}x{} · {:.0} Hz",
-                                        out.logical_size[0], out.logical_size[1], out.refresh_hz
+                                        "{} · {:.0}Hz · {}",
+                                        out.name, out.refresh_hz, state_lbl
                                     )),
                             ),
                     ),
@@ -430,37 +378,31 @@ pub fn render_display_dock(
     };
 
     div()
+        .h_flex()
         .w_full()
-        .px(px(theme::INSPECTOR_INSET))
-        .pb(px(theme::INSPECTOR_INSET))
+        .h(px(theme::BOTTOM_BAR_HEIGHT))
+        .px(px(theme::GALLERY_PADDING))
+        .gap_3()
+        .items_center()
+        .bg(theme::bg_rail())
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .flex_shrink_0()
+        .child(left_col)
+        .child(monitors_row)
         .child(
-            div()
-                .h_flex()
-                .w_full()
-                .px_4()
-                .py_2p5()
-                .gap_3()
-                .items_center()
-                .rounded(px(theme::RADIUS_INSPECTOR))
-                .bg(theme::bg_inspector())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .child(left_col)
-                .child(monitors_row)
-                .child(
-                    div().flex_shrink_0().child(
-                        IconButton::new(
-                            "dock-collapse-btn",
-                            LucideIcon::ChevronDown,
-                            "Collapse Display Dock (D)",
-                        )
-                        .size(28.0, theme::ICON_SM)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.display_dock_expanded = false;
-                            cx.notify();
-                        })),
-                    ),
-                ),
+            div().flex_shrink_0().child(
+                IconButton::new(
+                    "dock-collapse-btn",
+                    LucideIcon::ChevronDown,
+                    "Collapse Display Dock (D)",
+                )
+                .size(24.0, theme::ICON_XS)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.display_dock_expanded = false;
+                    cx.notify();
+                })),
+            ),
         )
         .into_any_element()
 }

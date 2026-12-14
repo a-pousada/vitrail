@@ -157,6 +157,7 @@ pub fn render_shortcuts_modal(
                 .border_color(theme::border_strong())
                 .overflow_hidden()
                 .on_click(|_, _, cx| cx.stop_propagation())
+                .child(div().w_full().h(px(1.0)).bg(theme::specular_top_line()))
                 .child(
                     div()
                         .h_flex()
@@ -186,8 +187,7 @@ pub fn render_shortcuts_modal(
                         )
                         .child(
                             IconButton::new("shortcuts-modal-close", LucideIcon::X, "Close (Esc)")
-                                .size(28.0, theme::ICON_SM)
-                                .rounded_full()
+                                .size(26.0, theme::ICON_SM)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.shortcuts_modal_open = false;
                                     cx.notify();

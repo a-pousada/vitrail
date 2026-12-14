@@ -1,13 +1,12 @@
 use crate::app::VitrailApp;
 use crate::components::primitives::{
-    self, ButtonSize, ButtonVariant, NoticeTone, SegmentedItem, VitrailButton,
+    self, ButtonSize, ButtonVariant, NoticeTone, SegmentedItem, VitrailButton, VitrailSlider,
+    VitrailSwitch,
 };
 use crate::theme;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::slider::Slider;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use vitrail_proto::{
@@ -709,12 +708,12 @@ pub fn render_rules_tab(
                     .h_flex()
                     .items_center()
                     .gap_2()
-                    .h(px(30.0))
+                    .h(px(28.0))
                     .px_2p5()
-                    .rounded_full()
+                    .rounded(px(theme::RADIUS_SM))
                     .cursor_pointer()
                     .bg(theme::bg_elevated())
-                    .border(if active { px(1.5) } else { px(1.0) })
+                    .border_1()
                     .border_color(if active {
                         theme::selection_ring()
                     } else {
@@ -750,7 +749,7 @@ pub fn render_rules_tab(
                         div()
                             .w(px(14.0))
                             .h(px(14.0))
-                            .rounded_full()
+                            .rounded(px(theme::RADIUS_XS))
                             .bg(linear_gradient(
                                 135.0,
                                 linear_color_stop(theme::rgb_f32_to_hsla(primary), 0.0),
@@ -926,7 +925,7 @@ pub fn render_rules_tab(
                                 .child(format!("{active_speed:.2}×")),
                         ),
                 )
-                .child(Slider::new(&app.speed_slider)),
+                .child(VitrailSlider::new(&app.speed_slider)),
         )
         .child(
             div()
@@ -948,7 +947,7 @@ pub fn render_rules_tab(
                                 .child(format!("{active_intensity:.2}")),
                         ),
                 )
-                .child(Slider::new(&app.intensity_slider)),
+                .child(VitrailSlider::new(&app.intensity_slider)),
         )
         .child(rule_switch_row(
             "wallpaper-parallax",
@@ -1508,7 +1507,7 @@ fn build_matugen_card(
                         .id(SharedString::from(format!("rules-matugen-scheme-{scheme}")))
                         .px_2p5()
                         .py_1()
-                        .rounded_full()
+                        .rounded(px(theme::RADIUS_SM))
                         .cursor_pointer()
                         .bg(if is_active {
                             theme::tint_bg(theme::accent_cobalt())
@@ -1821,11 +1820,5 @@ fn rule_switch_row(
                 )
                 .child(div().text_xs().text_color(theme::text_muted()).child(desc)),
         )
-        .child(
-            Switch::new(id)
-                .small()
-                .checked(checked)
-                .color(theme::status_ok())
-                .on_change(on_change),
-        )
+        .child(VitrailSwitch::new(id).checked(checked).on_change(on_change))
 }

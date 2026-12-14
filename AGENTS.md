@@ -56,28 +56,29 @@ All UI work must follow [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) and [`d
   - Icons: `ICON_XS` (12), `ICON_SM` (14), `ICON_MD` (16), `ICON_LG` (20), `ICON_XL` (28)
   - Typography: `FONT_CAPTION` (11), `FONT_BODY_SM` (12), `FONT_BODY` (13), `FONT_TITLE_SM` (15), `FONT_TITLE_LG` (18)
   - Spacing: `SPACE_1` (4), `SPACE_2` (8), `SPACE_3` (12), `SPACE_4` (16), `SPACE_5` (20), `SPACE_6` (24)
-  - Radii: `RADIUS_XS` (4), `RADIUS_SM` (6), `RADIUS_MD` (10), `RADIUS_CARD` (12), `RADIUS_INSPECTOR` (16)
+  - Radii: `RADIUS_MICRO` (1), `RADIUS_XS` (2), `RADIUS_SM` (3), `RADIUS_MD` (4), `RADIUS_CARD` (5), `RADIUS_INSPECTOR` (6)
 
-### 2.3 The 88 / 10 / 2 Color Rule (*Lead-Came Obsidian & Refracted Light*)
-- **88%** Obsidian & smoked-glass neutral surfaces (`bg_canvas`, `bg_rail`, `bg_inspector`, `bg_elevated`).
-- **10%** Neutral typography, monochrome Lucide icons, and hairline lead-came borders (`border_subtle`, `border_medium`, `border_strong`).
-- **2%** Cathedral Glass chromatic accents (`accent_cobalt`, `accent_gold`, `accent_ruby`, `accent_amethyst`) and semantic statuses (`status_ok`, `status_warn`, `status_err`, `status_preview`, `favorite_heart`).
-- **Never** paint large backgrounds or cards with saturated brand colors; reserve chromatic accents for media-type badges, active/focus/preview indicators, and the subtle `1px` specular refraction rim or thumbnail ambient glow.
+### 2.3 The 88 / 10 / 2 Color Rule (*Grisaille & Refraction + Swiss Brutalism*)
+- **88%** Pure Zinc / Obsidian neutral surfaces (`bg_canvas` `#09090B`, `bg_rail` `#0D0D10`, `bg_inspector` `#0F0F12`, `bg_card_footer` `#111114`, `bg_elevated` `#16161A`).
+- **10%** Neutral typography, monospace telemetry (`theme::mono_font`), monochrome Lucide icons, and `1px` structural lead borders (`border_subtle` `#222228`, `border_medium` `#27272A`, `border_strong` `#3F3F46`).
+- **2%** Selective Refraction chromatic accents: Chartres Cobalt (`accent_cobalt` `#3B82F6`, `accent_cobalt_fill` `#2563EB`) and Cathedral Amber (`accent_gold` `#F59E0B`, `accent_amber_fill` `#D97706`) plus semantic error/favorite statuses (`status_err`, `favorite_heart`). Mint-green (`#34D399`) and pill buttons (`rounded_full` on CTAs/chips/switches) are retired.
+- **Never** paint large backgrounds or cards with saturated brand colors; keep grid thumbnails unobstructed with opaque `#111114` footers and reserve chromatic accents for active/focus/preview indicators, ON switches, and the `1px` Cobalt-to-Amber specular top hairline (`specular_top_line`).
 
 ### 2.4 Mandatory Primitive Reuse
 Always compose UI from `crates/vitrail-ui/src/components/primitives/` instead of duplicating inline `div()` styling:
-- `VitrailButton` (`Primary`, `Secondary`, `Ghost`, `Danger`, `Accent`; `Sm`, `Md`, `Lg`)
-- `IconButton` (requires `tooltip`)
-- `SegmentedControl` (pill track + active pill)
-- `MediaBadge` (Scene / Video / Web / Procedural with semantic Cathedral Glass tint)
-- `SectionHeader` (uppercase overline + optional icon, count, and right action)
-- `NoticeBanner` (`Info`, `Success`, `Warning`, `Error`, `Preview`)
-- `EmptyState` (icon medallion + title + description + CTA actions)
-- `Keycap` (keyboard shortcut cap)
-- `StatusIndicator` (semantic status dot + label)
+- `VitrailButton` (dry `3px` corners; `Primary` inverted `#F4F4F5`/`#09090B`, `Secondary`, `Ghost`, `Danger`, `Accent`; `Sm`, `Md`, `Lg`)
+- `IconButton` (square `3px` corners; requires `tooltip`)
+- `segmented_control` (rectangular `3px` track + inverted `#F4F4F5`/`#09090B` active segment)
+- `VitrailSwitch` (`30×16px`, `3px` radius; `#2563EB` cobalt ON, `#16161A` + `#27272A` OFF)
+- `VitrailSlider` (`2px` `#27272A` track, `#F4F4F5` fill, `6×14px` vertical rectangular thumb)
+- `section_header` (uppercase overline + optional icon, rectangular `2px` count, and right action)
+- `notice_banner` (`Info`, `Success`, `Warning`, `Error`, `Preview`)
+- `empty_state` (square `4px` icon frame + title + description + CTA actions)
+- `keycap` / `keycap_mono` (rectangular `2px` keyboard shortcut cap)
+- `status_indicator` (semantic status dot + label)
 
 ### 2.5 Accessibility & Interactivity Contract
-- **Contrast:** All readable text must meet WCAG AA (`>= 4.5:1`). Never use a muted text token darker than `theme::text_muted()` (`#7A8294`).
+- **Contrast:** All readable text must meet WCAG AA (`>= 4.5:1`). Never use a muted text token darker than `theme::text_muted()` (`#7E7E8A`).
 - **Tooltips:** Every icon-only button (`IconButton`) and terse control must provide a clear tooltip (including its keyboard shortcut when one exists, e.g. `"Instant Live Preview (Space)"`).
 - **Disabled States:** Every disableable control must implement real disabled styling (`opacity(0.42)`, `cursor_not_allowed()`) and ignore click handlers when disabled.
 - **Keyboard Focus:** Keep `theme.focus_ring = true` with `accent_cobalt()` ring so keyboard navigation stays visible.
