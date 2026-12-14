@@ -1,6 +1,6 @@
 # Vitrail Brand & Visual Identity
 
-**Vitrail** (French for *stained glass*) is a native Rust live wallpaper engine for Wayland and Linux. Its visual identity translates the craft of stained glass into modern GPU-native desktop software: luminous Cathedral Glass prisms suspended on deep obsidian glass.
+**Vitrail** (French for *stained glass*) is a native Rust live wallpaper engine for Wayland and Linux. Its visual identity combines **Grisaille & Refraction** with **Swiss Brutalism**: dark obsidian stone, matte lead-came geometry, precise Gothic rose tracery, and selective light refracted in Chartres cobalt blue and cathedral amber.
 
 For the complete UI component specification, spacing/typography scales, and interactive rules, see [`docs/DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) and [`AGENTS.md`](../AGENTS.md).
 
@@ -9,87 +9,89 @@ For the complete UI component specification, spacing/typography scales, and inte
 ## 1. Logo System
 
 <p align="center">
-  <img src="../assets/brand/vitrail-icon.svg" alt="Vitrail App Icon" width="144" />
+  <img src="../assets/brand/vitrail-icon.svg" alt="Vitrail App Icon (Subtle Refraction)" width="144" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="../assets/brand/vitrail-mark.svg" alt="Vitrail Color Mark" width="144" />
+  <img src="../assets/brand/vitrail-mark-dark.svg" alt="Vitrail Pure Wireframe Mark (Dark)" width="144" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="../assets/brand/vitrail-mono.svg" alt="Vitrail Monochrome Mark" width="144" />
+  <img src="../assets/brand/vitrail-mark-light.svg" alt="Vitrail Pure Wireframe Mark (Light)" width="144" />
 </p>
 
 | Asset | File | Use Case |
 | :--- | :--- | :--- |
-| **App Icon** | [`assets/brand/vitrail-icon.svg`](../assets/brand/vitrail-icon.svg) | Desktop launcher (`.desktop`), application dock, packaging, avatars |
-| **Color Mark** | [`assets/brand/vitrail-mark.svg`](../assets/brand/vitrail-mark.svg) | Transparent prism **V** for dark or light headers, slides, and docs |
-| **Monochrome Mark** | [`assets/brand/vitrail-mono.svg`](../assets/brand/vitrail-mono.svg) | Sidebar header (`vitrail-ui`), tray icons, CLI docs, favicons (`16px–24px`) |
-| **Hero Banner (Dark)** | [`assets/brand/vitrail-banner-dark.svg`](../assets/brand/vitrail-banner-dark.svg) | GitHub README dark mode, release headers (`1200×320`) |
-| **Hero Banner (Light)** | [`assets/brand/vitrail-banner-light.svg`](../assets/brand/vitrail-banner-light.svg) | GitHub README light mode, light documentation sites (`1200×320`) |
+| **App Icon (Scalable)** | [`packaging/icons/vitrail.svg`](../packaging/icons/vitrail.svg) / [`assets/brand/vitrail-icon.svg`](../assets/brand/vitrail-icon.svg) | Desktop launcher (`.desktop`), application dock, packaging, avatars (`256×256` viewBox) |
+| **App Icon (Raster)** | [`packaging/icons/vitrail-128.png`](../packaging/icons/vitrail-128.png), [`packaging/icons/vitrail-256.png`](../packaging/icons/vitrail-256.png) | Hicolor PNG icons and X11 `_NET_WM_ICON` window icon |
+| **Symbolic Icon** | [`packaging/icons/vitrail-symbolic.svg`](../packaging/icons/vitrail-symbolic.svg) | Tray, Waybar, GNOME symbolic slot (`16×16` pixel-grid optimized, `currentColor`) |
+| **Transparent Color Mark** | [`assets/brand/vitrail-mark.svg`](../assets/brand/vitrail-mark.svg) / [`assets/brand/vitrail-mark-128.png`](../assets/brand/vitrail-mark-128.png) | Transparent `02 · Subtle Refraction` mark embedded in `vitrail-ui` sidebar |
+| **Pure Wireframe (Dark)** | [`assets/brand/vitrail-mark-dark.svg`](../assets/brand/vitrail-mark-dark.svg) | Monochrome dark-surface emblem (`#F2F2F2` V + `#52525B` / `#3F3F46` rosette) |
+| **Pure Wireframe (Light)** | [`assets/brand/vitrail-mark-light.svg`](../assets/brand/vitrail-mark-light.svg) | Monochrome light-surface emblem (`#09090B` V + `#71717A` / `#A1A1AA` rosette) |
+| **Scalable Symbolic Mark** | [`assets/brand/vitrail-mono.svg`](../assets/brand/vitrail-mono.svg) | Scalable `currentColor` monochrome mark for docs and high-DPI layouts |
+| **Hero Banner (Dark)** | [`assets/brand/vitrail-banner-dark.png`](../assets/brand/vitrail-banner-dark.png) | GitHub README dark mode, release headers (`2560×720`, opaque RGB PNG) |
+| **Hero Banner (Light)** | [`assets/brand/vitrail-banner-light.png`](../assets/brand/vitrail-banner-light.png) | GitHub README light mode, light documentation sites (`2560×720`, opaque RGB PNG) |
 
 ### Anatomy & Geometry
 
-- **Monogram + Metaphor:** Four glass shards compose an unmistakable geometric **`V`** while evoking light refracting through leaded glass (*vitrail*).
-- **60° Isometric Facet Grid:** Both wings and the lower crystal follow exact `60°` / `-60°` angles with uniform `12px` lead-came negative-space channels (`512×512` viewBox).
-- **Crown Prism:** The upper kite facet uses a `45°` upper bevel transitioning into `60°` lower edges, anchoring optical weight at the top of the `V` with luminous Cathedral Gold specular light.
-- **Optical Small-Size Variant (`vitrail-mono.svg`):** Widens the lead-came channels to `18px` (`~0.75px` at `20px` UI size) and steps opacity across `1.00 / 0.90 / 0.78 / 0.64` so all four shards stay cleanly separated at `16px–24px`.
+- **Gothic Octagram (*Ad Quadratum*):** An 8-pointed star formed by an exact diamond (`R = 106`) and upright square (`150×150`) centered at `(128, 128)` inside a `256×256` viewBox, interlaced with 8-fold symmetric pointed Gothic lancets and two concentric rose rings.
+- **Hollow Double-Stroke `V`:** A single closed 6-vertex contour (`M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z`) with sharp mitered joins, anchoring its outer apex directly on the lower diamond vertex `(128, 234)`.
+- **Selective Refraction (`02 · Subtle Refraction`):** Strictly two internal lancet panes clipped inside the hollow `V` arms glow with radial Chartres Cobalt (`#2563EB` / `#1D4ED8`) on the left and Cathedral Amber (`#F59E0B` / `#D97706`) on the right. No rainbow gradients or glossy squircle plates.
+- **Cross-Theme Contrast (`vitrail.svg`):** The matte `#09090B` obsidian backing is confined strictly to the octagram crest and V casing, keeping the exterior canvas transparent while guaranteeing sharp contrast on both light and dark Linux launchers.
+- **Small-Size Symbolic Variant (`vitrail-symbolic.svg`):** Hand-tuned in `viewBox="0 0 16 16"` with a simplified diamond frame, cleft lancet, and bold `1.35px` hollow `V` using `currentColor` (`#bebebe` default) so `16px` and `24px` renders stay crisp without blurring.
 
 ### Clear Space & Minimum Sizes
 
-- **Minimum clear space:** Keep at least **12.5%** of the mark's width free on all sides (already baked into `vitrail-mark.svg` and `vitrail-icon.svg`).
+- **Minimum clear space:** Keep at least **8.5%** of the mark's width free on all sides (baked into all `256×256` assets).
 - **Minimum display sizes:**
-  - App Icon (`vitrail-icon.svg`): `24×24 px`
-  - Color Mark (`vitrail-mark.svg`): `20×20 px`
-  - Monochrome Mark (`vitrail-mono.svg`): `16×16 px`
+  - App Icon (`vitrail.svg`): `24×24 px`
+  - Transparent Mark (`vitrail-mark.svg`, `vitrail-mark-dark.svg`, `vitrail-mark-light.svg`): `20×20 px`
+  - Symbolic Icon (`vitrail-symbolic.svg`): `16×16 px`
 
 ---
 
-## 2. Color Palette (*Cathedral Glass*)
+## 2. Color Palette (*Grisaille & Refraction*)
 
-All brand tokens are synchronized directly with the GPUI desktop theme in [`crates/vitrail-ui/src/theme.rs`](../crates/vitrail-ui/src/theme.rs).
-
-### Obsidian Surfaces
+### Stone & Lead-Came Neutrals
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
-| **Canvas Obsidian** | `#090A0E` | Primary app canvas & dark banner base |
-| **Rail Deep** | `#0E1016` | Sidebar rail & icon midtone |
-| **Inspector Glass** | `#12151C` | Floating translucent panels (`96%` alpha) |
-| **Elevated Slate** | `#1A1E28` | Cards, controls, icon top highlight |
-| **Hover Slate** | `#232836` | Interactive hover surface |
+| **Obsidian Stone** | `#09090B` | Dark banner canvas, architectural crest backing, light-mode foreground V |
+| **Matte Zinc** | `#18181B` | Elevated neutral badges and secondary dark surfaces |
+| **Lead-Came Dark** | `#3F3F46` | Secondary Gothic rosette tracery (dark theme) |
+| **Lead-Came Slate** | `#52525B` | Primary octagram wireframe (dark theme), light-mode metadata copy |
+| **Stone Muted** | `#71717A` | Primary octagram wireframe (light theme), dark-mode eyebrow & specs |
+| **Limestone Hairline** | `#A1A1AA` | Secondary Gothic rosette tracery (light theme) |
+| **Ice White** | `#F2F2F2` / `#F4F4F5` | Foreground double-stroke V and dark-mode primary typography |
+| **Alabaster Paper** | `#F8F8F9` | Light banner canvas |
 
-### Cathedral Glass Spectrum (Brand & Media Accents)
-
-| Token | Hex | Role |
-| :--- | :--- | :--- |
-| **Cathedral Cobalt** | `#6E9BFF` (shard `#7FA8FF` → `#3F6FDB` → `#1C3D8F`) | Left wing, 2D Scene badge, focus ring, Live Preview, `AMBIENT_FALLBACK_RGB` |
-| **Crown Gold** | `#F2C45A` (shard `#FFF6DA` → `#F2C45A` → `#B07A1A`) | Upper crown kite, Web wallpaper badge |
-| **Cathedral Ruby** | `#F06A7E` (shard `#FF7F8F` → `#D23452` → `#8E1430`) | Right wing, Video wallpaper badge |
-| **Murrey Amethyst** | `#A887E6` (shard `#C3A6F2` → `#8456C2` → `#4A2370`) | Lower crystal, Procedural shader badge |
-
-### Typography & Semantic Status
+### Selective Refraction Accents
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
-| **Text Primary** | `#F2F4F8` | Headings, labels, high-contrast UI copy |
-| **Text Secondary** | `#949CAD` | Descriptions, metadata, subtitles |
-| **Text Muted** | `#7A8294` | Hints, keycaps, section headers (WCAG AA `>= 4.5:1`) |
-| **Active / OK** | `#34D399` | Active output status, zero-idle badges, Applied state |
-| **Warning / Throttled** | `#F59E0B` | Throttled FPS or partial shader fallback |
-| **Error / Offline** | `#F87171` | Daemon offline or validation errors |
+| **Chartres Cobalt** | `#1D4ED8` / `#2563EB` (highlight `#93C5FD`) | Left refracted V petal, left rose beam, subtle brand accent |
+| **Cathedral Amber** | `#D97706` / `#F59E0B` (highlight `#FDE68A`) | Right refracted V petal, right rose beam, warm specular highlight |
+
+> Note: Runtime GPUI desktop UI tokens live in [`crates/vitrail-ui/src/theme.rs`](../crates/vitrail-ui/src/theme.rs) and are documented in [`docs/DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md).
 
 ---
 
 ## 3. Typography
 
-- **Wordmark & UI Sans:** `Inter` (fallback stack: `-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`)
-  - Wordmark weight: **Bold (700)** with tight tracking (`-0.03em`)
-  - Subtitles & body: **Regular (400)** / **Medium (500)**
-- **Technical / CLI / Shaders:** `JetBrains Mono` (fallback: `ui-monospace, monospace`)
+- **Primary Technical & Brand Display:** `JetBrains Mono` (fallback: `ui-monospace, monospace`)
+  - Hero wordmark (`vitrail`): **SemiBold (600)** with tight tracking
+  - Eyebrow, subtitle, specs, CLI, shaders: **Regular (400)**
+- **UI Body Sans (`vitrail-ui`):** `Inter` (fallback stack: `-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`)
 
 ---
 
-## 4. Usage & Zero-Emoji Guidelines
+## 4. Usage & Regeneration
+
+Icons and banners can be regenerated deterministically via [`scripts/gen-brand.sh`](../scripts/gen-brand.sh) using `resvg` and ImageMagick 7:
+
+```bash
+# Re-rasterize PNG icons from canonical SVGs
+./scripts/gen-brand.sh --icons-only
+```
 
 | Do | Don't |
 | :--- | :--- |
-| Use `vitrail-icon.svg` on dark, light, or photo backgrounds (the squircle guarantees contrast). | Stretch, skew, rotate, or alter the `60°` angles between shards. |
-| Use `vitrail-mono.svg` with `currentColor` at `16px–24px` in UI chrome and monochrome docs. | Use Unicode emojis in UI, CLI, README, or docs — always use Lucide vector icons or clean typography. |
-| Pair dark/light banners via `<picture>` `prefers-color-scheme` in Markdown. | Recolor individual shards outside the Cathedral Glass spectrum (Cobalt, Gold, Ruby, Amethyst). |
+| Use `packaging/icons/vitrail.svg` (and its PNG exports) for desktop launchers, docks, and packaging. | Wrap the mark inside a glossy macOS-style squircle or apply rainbow gradients. |
+| Use `vitrail-symbolic.svg` (`16×16`, `currentColor`) for tray, Waybar, and monochrome slots. | Use Unicode emojis in UI, CLI, README, or docs — always use Lucide vector icons or clean typography. |
+| Pair dark/light opaque PNG banners via `<picture>` `prefers-color-scheme` in Markdown. | Use raw SVGs with unembedded system fonts for GitHub README hero banners. |

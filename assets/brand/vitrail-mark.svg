@@ -1,63 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <!-- Cathedral Glass shard gradients -->
-    <linearGradient id="wing-left" x1="98" y1="130" x2="248" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7FA8FF" />
-      <stop offset="52%" stop-color="#3F6FDB" />
-      <stop offset="100%" stop-color="#1C3D8F" />
-    </linearGradient>
+    <!-- Interior of the hollow double-stroke V -->
+    <clipPath id="v-interior">
+      <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z" />
+    </clipPath>
 
-    <linearGradient id="wing-right" x1="414" y1="130" x2="264" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF7F8F" />
-      <stop offset="52%" stop-color="#D23452" />
-      <stop offset="100%" stop-color="#8E1430" />
-    </linearGradient>
+    <radialGradient id="cobalt-glass" cx="116" cy="144" r="76" fx="120" fy="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.95" />
+      <stop offset="28%" stop-color="#2563EB" stop-opacity="0.92" />
+      <stop offset="68%" stop-color="#1D4ED8" stop-opacity="0.82" />
+      <stop offset="100%" stop-color="#1E3A8A" stop-opacity="0.12" />
+    </radialGradient>
 
-    <linearGradient id="prism-bottom" x1="256" y1="258" x2="256" y2="404" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C3A6F2" />
-      <stop offset="50%" stop-color="#8456C2" />
-      <stop offset="100%" stop-color="#4A2370" />
-    </linearGradient>
-
-    <linearGradient id="prism-top" x1="256" y1="112" x2="256" y2="234" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFF6DA" />
-      <stop offset="50%" stop-color="#F2C45A" />
-      <stop offset="100%" stop-color="#B07A1A" />
-    </linearGradient>
-
-    <linearGradient id="glass-rim" x1="256" y1="112" x2="256" y2="404" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#93B4FF" stop-opacity="0.38" />
-      <stop offset="55%" stop-color="#C3A6F2" stop-opacity="0.24" />
-      <stop offset="100%" stop-color="#4A2370" stop-opacity="0.18" />
-    </linearGradient>
+    <radialGradient id="amber-glass" cx="140" cy="144" r="76" fx="136" fy="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.95" />
+      <stop offset="28%" stop-color="#F59E0B" stop-opacity="0.92" />
+      <stop offset="68%" stop-color="#D97706" stop-opacity="0.82" />
+      <stop offset="100%" stop-color="#92400E" stop-opacity="0.12" />
+    </radialGradient>
   </defs>
 
-  <!-- Scaled transparent mark (centered, ~12% safe padding) -->
-  <g transform="translate(256 256) scale(1.26) translate(-256 -258)">
-    <g>
-      <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" fill="url(#wing-left)" />
-      <path d="M 98 130 L 182 130 L 215.5 188 L 152.5 224.4 Z" fill="#FFFFFF" fill-opacity="0.18" />
-      <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" stroke="url(#glass-rim)" stroke-width="1.4" stroke-linejoin="round" />
+  <!-- Transparent 02 · Subtle Refraction mark for dark UI chrome & docs -->
+  <g stroke-linecap="round" stroke-linejoin="miter" stroke-miterlimit="10">
+    <g stroke="#3F3F46" stroke-width="2.0">
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(45 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(90 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(135 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(180 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(225 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(270 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(315 128 128)" />
+      <circle cx="128" cy="128" r="75" />
+      <circle cx="128" cy="128" r="42" />
     </g>
-
-    <g>
-      <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" fill="url(#wing-right)" />
-      <path d="M 330 130 L 414 130 L 359.5 224.4 L 296.5 188 Z" fill="#FFFFFF" fill-opacity="0.15" />
-      <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" stroke="url(#glass-rim)" stroke-width="1.4" stroke-linejoin="round" />
-    </g>
-
-    <g>
-      <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" fill="url(#prism-bottom)" />
-      <path d="M 256 259 L 256 404.5 L 214 331.7 Z" fill="#FFFFFF" fill-opacity="0.20" />
-      <path d="M 256 259 L 298 331.7 L 256 404.5 Z" fill="#07080B" fill-opacity="0.15" />
-      <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" stroke="url(#glass-rim)" stroke-width="1.4" stroke-linejoin="round" />
-    </g>
-
-    <g>
-      <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" fill="url(#prism-top)" />
-      <path d="M 256 112 L 256 232.2 L 212 156 Z" fill="#FFFFFF" fill-opacity="0.24" />
-      <path d="M 256 112 L 300 156 L 256 232.2 Z" fill="#1E1B4B" fill-opacity="0.12" />
-      <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" stroke="url(#glass-rim)" stroke-width="1.4" stroke-linejoin="round" />
+    <g stroke="#52525B" stroke-width="2.6">
+      <polygon points="128,22 234,128 128,234 22,128" />
+      <rect x="53" y="53" width="150" height="150" />
     </g>
   </g>
+
+  <g clip-path="url(#v-interior)">
+    <path d="M 128 152 L 86 70 C 66 94 68 126 88 142 C 102 151 116 153 128 152 Z"
+          fill="url(#cobalt-glass)" />
+    <path d="M 128 152 L 170 70 C 190 94 188 126 168 142 C 154 151 140 153 128 152 Z"
+          fill="url(#amber-glass)" />
+  </g>
+
+  <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z"
+        stroke="#F2F2F2" stroke-width="7.2" stroke-linejoin="miter" stroke-miterlimit="10" />
 </svg>

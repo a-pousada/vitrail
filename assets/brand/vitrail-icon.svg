@@ -1,108 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <!-- Obsidian plate aligned with Vitrail UI (#090A0E / #0E1016 / #1A1E28) -->
-    <linearGradient id="bg-grad" x1="44" y1="20" x2="468" y2="496" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A1E28" />
-      <stop offset="52%" stop-color="#0E1016" />
-      <stop offset="100%" stop-color="#07080B" />
-    </linearGradient>
+    <!-- Interior of the hollow double-stroke V (clips stained-glass refraction cleanly) -->
+    <clipPath id="v-interior">
+      <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z" />
+    </clipPath>
 
-    <linearGradient id="bg-border" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24" />
-      <stop offset="42%" stop-color="#93B4FF" stop-opacity="0.10" />
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03" />
-    </linearGradient>
-
-    <!-- Cathedral Glass backlit caustics -->
-    <radialGradient id="glow-cobalt" cx="30%" cy="38%" r="48%">
-      <stop offset="0%" stop-color="#6E9BFF" stop-opacity="0.22" />
-      <stop offset="65%" stop-color="#3F6FDB" stop-opacity="0.05" />
-      <stop offset="100%" stop-color="#6E9BFF" stop-opacity="0" />
-    </radialGradient>
-    <radialGradient id="glow-ruby" cx="72%" cy="42%" r="48%">
-      <stop offset="0%" stop-color="#F06A7E" stop-opacity="0.20" />
-      <stop offset="65%" stop-color="#8E1430" stop-opacity="0.05" />
-      <stop offset="100%" stop-color="#F06A7E" stop-opacity="0" />
-    </radialGradient>
-    <radialGradient id="glow-amethyst" cx="50%" cy="68%" r="42%">
-      <stop offset="0%" stop-color="#8456C2" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#4A2370" stop-opacity="0" />
+    <!-- Chartres Cobalt Blue selective refraction (left petal) -->
+    <radialGradient id="cobalt-glass" cx="118" cy="140" r="74" fx="122" fy="144" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.96" />
+      <stop offset="30%" stop-color="#2563EB" stop-opacity="0.92" />
+      <stop offset="72%" stop-color="#1D4ED8" stop-opacity="0.80" />
+      <stop offset="100%" stop-color="#1E3A8A" stop-opacity="0.14" />
     </radialGradient>
 
-    <!-- Cathedral Glass shard gradients -->
-    <linearGradient id="wing-left" x1="98" y1="130" x2="248" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7FA8FF" />
-      <stop offset="52%" stop-color="#3F6FDB" />
-      <stop offset="100%" stop-color="#1C3D8F" />
-    </linearGradient>
+    <!-- Cathedral Amber Gold selective refraction (right petal) -->
+    <radialGradient id="amber-glass" cx="138" cy="140" r="74" fx="134" fy="144" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A" stop-opacity="0.96" />
+      <stop offset="30%" stop-color="#F59E0B" stop-opacity="0.92" />
+      <stop offset="72%" stop-color="#D97706" stop-opacity="0.80" />
+      <stop offset="100%" stop-color="#92400E" stop-opacity="0.14" />
+    </radialGradient>
 
-    <linearGradient id="wing-right" x1="414" y1="130" x2="264" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF7F8F" />
-      <stop offset="52%" stop-color="#D23452" />
-      <stop offset="100%" stop-color="#8E1430" />
-    </linearGradient>
-
-    <linearGradient id="prism-bottom" x1="256" y1="258" x2="256" y2="404" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C3A6F2" />
-      <stop offset="50%" stop-color="#8456C2" />
-      <stop offset="100%" stop-color="#4A2370" />
-    </linearGradient>
-
-    <linearGradient id="prism-top" x1="256" y1="112" x2="256" y2="234" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFF6DA" />
-      <stop offset="50%" stop-color="#F2C45A" />
-      <stop offset="100%" stop-color="#B07A1A" />
-    </linearGradient>
-
-    <!-- Specular bevel rim -->
-    <linearGradient id="glass-rim" x1="256" y1="112" x2="256" y2="404" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#93B4FF" stop-opacity="0.38" />
-      <stop offset="55%" stop-color="#C3A6F2" stop-opacity="0.24" />
-      <stop offset="100%" stop-color="#4A2370" stop-opacity="0.18" />
-    </linearGradient>
-
-    <!-- Subtle floating glass shadow -->
-    <filter id="shard-shadow" x="-15%" y="-15%" width="130%" height="135%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#040508" flood-opacity="0.55" />
-    </filter>
+    <!-- Soft internal refraction bloom right behind the inner V cleft -->
+    <radialGradient id="cleft-bloom-cobalt" cx="106" cy="134" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="cleft-bloom-amber" cx="150" cy="134" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0" />
+    </radialGradient>
   </defs>
 
-  <!-- Squircle obsidian container -->
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg-grad)" />
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-cobalt)" />
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-ruby)" />
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow-amethyst)" />
-  <rect x="17" y="17" width="478" height="478" rx="111" stroke="url(#bg-border)" stroke-width="2" />
+  <!-- Architectural matte obsidian backing confined strictly to the octagram crest + V casing
+       (transparent outside, zero glossy squircle; guarantees crisp contrast on both light and dark launchers) -->
+  <path d="M 128 22 L 159 53 L 203 53 L 203 97 L 234 128 L 203 159 L 203 203 L 159 203 L 128 234 L 97 203 L 53 203 L 53 159 L 22 128 L 53 97 L 53 53 L 97 53 Z"
+        fill="#09090B" />
+  <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z"
+        fill="#09090B" stroke="#09090B" stroke-width="11.5" stroke-linejoin="miter" stroke-miterlimit="10" />
 
-  <g filter="url(#shard-shadow)">
-    <!-- Left Cobalt wing (60° isometric cuts, uniform 12px lead-came gap) -->
-    <g>
-      <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" fill="url(#wing-left)" />
-      <path d="M 98 130 L 182 130 L 215.5 188 L 152.5 224.4 Z" fill="#FFFFFF" fill-opacity="0.18" />
-      <path d="M 98 130 L 182 130 L 249 246 L 207 318.7 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
+  <!-- Gothic Octagram Rose Window (Grisaille Wireframe) -->
+  <g stroke-linecap="round" stroke-linejoin="miter" stroke-miterlimit="10">
+    <!-- Secondary inner ogival petals (8-fold symmetric Gothic lancets) -->
+    <g stroke="#3F3F46" stroke-width="1.8">
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(45 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(90 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(135 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(180 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(225 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(270 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(315 128 128)" />
+      <circle cx="128" cy="128" r="75" />
+      <circle cx="128" cy="128" r="42" />
     </g>
 
-    <!-- Right Ruby wing -->
-    <g>
-      <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" fill="url(#wing-right)" />
-      <path d="M 330 130 L 414 130 L 359.5 224.4 L 296.5 188 Z" fill="#FFFFFF" fill-opacity="0.15" />
-      <path d="M 330 130 L 414 130 L 305 318.7 L 263 246 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
-    </g>
-
-    <!-- Lower Amethyst crystal diamond -->
-    <g>
-      <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" fill="url(#prism-bottom)" />
-      <path d="M 256 259 L 256 404.5 L 214 331.7 Z" fill="#FFFFFF" fill-opacity="0.20" />
-      <path d="M 256 259 L 298 331.7 L 256 404.5 Z" fill="#07080B" fill-opacity="0.18" />
-      <path d="M 256 259 L 298 331.7 L 256 404.5 L 214 331.7 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
-    </g>
-
-    <!-- Upper Gold crown prism kite -->
-    <g>
-      <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" fill="url(#prism-top)" />
-      <path d="M 256 112 L 256 232.2 L 212 156 Z" fill="#FFFFFF" fill-opacity="0.24" />
-      <path d="M 256 112 L 300 156 L 256 232.2 Z" fill="#1E1B4B" fill-opacity="0.11" />
-      <path d="M 256 112 L 300 156 L 256 232.2 L 212 156 Z" stroke="url(#glass-rim)" stroke-width="1.5" stroke-linejoin="round" />
+    <!-- Primary ad quadratum Gothic octagram frame -->
+    <g stroke="#52525B" stroke-width="2.4">
+      <polygon points="128,22 234,128 128,234 22,128" />
+      <rect x="53" y="53" width="150" height="150" />
     </g>
   </g>
+
+  <!-- Selective Stained-Glass Refraction: strictly two inner petals (Cobalt left, Amber right) -->
+  <g clip-path="url(#v-interior)">
+    <!-- Subtle dark backing inside the V channel for clean luminous depth -->
+    <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z" fill="#09090B" fill-opacity="0.72" />
+
+    <!-- Left Chartres Cobalt refracted lancet -->
+    <path d="M 128 152 L 86 70 C 66 94 68 126 88 142 C 102 151 116 153 128 152 Z"
+          fill="url(#cobalt-glass)" />
+    <circle cx="106" cy="134" r="44" fill="url(#cleft-bloom-cobalt)" />
+
+    <!-- Right Cathedral Amber refracted lancet -->
+    <path d="M 128 152 L 170 70 C 190 94 188 126 168 142 C 154 151 140 153 128 152 Z"
+          fill="url(#amber-glass)" />
+    <circle cx="150" cy="134" r="44" fill="url(#cleft-bloom-amber)" />
+
+    <!-- Fine lead-came rib lines passing subtly behind the stained panes -->
+    <g stroke="#3F3F46" stroke-width="1.4" stroke-opacity="0.55">
+      <circle cx="128" cy="128" r="75" />
+      <circle cx="128" cy="128" r="42" />
+      <line x1="53" y1="203" x2="203" y2="203" />
+    </g>
+  </g>
+
+  <!-- Foreground Hollow Double-Stroke Geometric V (Ice White #F2F2F2) -->
+  <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z"
+        stroke="#09090B" stroke-width="11" stroke-linejoin="miter" stroke-miterlimit="10" />
+  <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z"
+        stroke="#F2F2F2" stroke-width="6.5" stroke-linejoin="miter" stroke-miterlimit="10" />
 </svg>

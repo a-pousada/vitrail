@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <!-- 01 · Pure Wireframe (Light Theme: #09090B V + #71717A / #A1A1AA Gothic Rosette) -->
+  <g stroke-linecap="round" stroke-linejoin="miter" stroke-miterlimit="10">
+    <!-- Secondary Gothic ogival tracery -->
+    <g stroke="#A1A1AA" stroke-width="1.9">
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(45 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(90 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(135 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(180 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(225 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(270 128 128)" />
+      <path d="M 128 128 C 96 100 96 58 128 22 C 160 58 160 100 128 128 Z" transform="rotate(315 128 128)" />
+      <circle cx="128" cy="128" r="75" />
+      <circle cx="128" cy="128" r="42" />
+    </g>
+
+    <!-- Primary ad quadratum Gothic octagram -->
+    <g stroke="#71717A" stroke-width="2.6">
+      <polygon points="128,22 234,128 128,234 22,128" />
+      <rect x="53" y="53" width="150" height="150" />
+    </g>
+
+    <!-- Foreground Hollow Double-Stroke V -->
+    <path d="M 36 54 L 78 54 L 128 152 L 178 54 L 220 54 L 128 234 Z"
+          stroke="#09090B" stroke-width="6.5" />
+  </g>
+</svg>
